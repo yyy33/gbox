@@ -79,27 +79,65 @@ jobs:
           set -euo pipefail
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
-          rlib="$(ls -t target/x86_64-unknown-linux-musl/release/deps/libring-*.rlib | head -n1)"
-          (cd "$tmpdir" && ar x "$GITHUB_WORKSPACE/$rlib")
-          for obj in "$tmpdir"/*.o; do
-            case "$(basename "$obj")" in
-              *-elf.o|*_adx*.o)
-                # ring pregenerated CPUID-dispatched assembly (guarded by OPENSSL_ia32cap_P / adx_bmi2_available)
-                continue
-                ;;
-            esac
-            if objdump -d "$obj" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
-              echo "ERROR: unguarded BMI1/AVX2 instruction found in $(basename "$obj")"
-              exit 1
-            fi
+          shopt -s nullglob
+          archives=(
+            target/x86_64-unknown-linux-musl/release/build/ring-*/out/*.a
+            target/x86_64-unknown-linux-musl/release/deps/libring-*.rlib
+          )
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "ERROR: no ring build archives found under target/x86_64-unknown-linux-musl/release"
+            find target/x86_64-unknown-linux-musl/release -maxdepth 3
+            exit 1
+          fi
+          gated_andn=0
+          idx=0
+          for archive in "${archives[@]}"; do
+            subdir="$tmpdir/a_$idx"
+            idx=$((idx + 1))
+            mkdir -p "$subdir"
+            (cd "$subdir" && ar x "$GITHUB_WORKSPACE/$archive")
+            for obj in "$subdir"/*.o; do
+              case "$(basename "$obj")" in
+                *-elf.o|*_adx*.o)
+                  # ring pregenerated CPUID-dispatched assembly (guarded by OPENSSL_ia32cap_P / adx_bmi2_available)
+                  cnt="$(objdump -d "$obj" | grep -cE '\bandn[a-z]?\b' || true)"
+                  gated_andn=$((gated_andn + cnt))
+                  continue
+                  ;;
+              esac
+              if objdump -d "$obj" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
+                echo "ERROR: unguarded BMI1/AVX2 instruction found in $(basename "$archive"):$(basename "$obj")"
+                exit 1
+              fi
+            done
           done
-          # Verify final binary disassembly has zero unguarded curve25519 AVX2/BMI1 instructions
-          # (note: CPUID-gated ring *-elf.o and memchr #[target_feature(enable="avx2")] remain gated at runtime)
-          if objdump -d target/x86_64-unknown-linux-musl/release/gbox | grep -B 12 -A 12 'imul[[:space:]]*\$0x300' | grep -E '\b(andn|vpbroadcast[bwdq]|vpand|vpxor)\b'; then
+          bin="target/x86_64-unknown-linux-musl/release/gbox"
+          bin_asm="$tmpdir/gbox.asm"
+          objdump -d "$bin" > "$bin_asm"
+          bin_andn="$(grep -cE '\bandn[a-z]?\b' "$bin_asm" || true)"
+          bin_vpcmpeqb="$(grep -cE '\bvpcmpeqb\b' "$bin_asm" || true)"
+          bin_bmi2="$(grep -cE '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" || true)"
+          echo "gbox ISA audit: andn=$bin_andn (CPUID-gated ring asm limit=$gated_andn), vpcmpeqb=$bin_vpcmpeqb, other_bmi=$bin_bmi2"
+          if [ "$bin_bmi2" -ne 0 ]; then
+            grep -E '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" | head -n 20
+            echo "ERROR: unexpected BMI1/BMI2 instructions in gbox"
+            exit 1
+          fi
+          if [ "$bin_andn" -gt "$gated_andn" ]; then
+            grep -B 3 -A 3 -E '\bandn[a-z]?\b' "$bin_asm" | head -n 40
+            echo "ERROR: unguarded andn found in gbox ($bin_andn > $gated_andn)"
+            exit 1
+          fi
+          if [ "$bin_vpcmpeqb" -gt 4 ]; then
+            grep -B 3 -A 3 -E '\bvpcmpeqb\b' "$bin_asm" | head -n 40
+            echo "ERROR: unexpected unguarded vpcmpeqb instructions in gbox (possibly amd64v3 libc.a?)"
+            exit 1
+          fi
+          if grep -B 12 -A 12 'imul[[:space:]]*\$0x300' "$bin_asm" | grep -E '\b(andn|vpbroadcast[bwdq]|vpand|vpxor)\b'; then
             echo "ERROR: unguarded BMI1/AVX2 instruction found in gbox curve25519 table_select"
             exit 1
           fi
-          echo "Baseline ISA check passed: all non-CPUID-gated objects are clean x86-64"
+          echo "Baseline ISA check passed: all non-CPUID-gated objects and linked gbox binary are clean x86-64"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4

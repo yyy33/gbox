@@ -1,0 +1,25 @@
+[package]
+name = "vnt-jni"
+version = "2.0.13"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vnt-core = { workspace = true, features = ["quic", "dynamic-http", "fec"] }
+
+jni = "0.21"
+tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+hex = "0.4"
+ipnet.workspace = true
+lazy_static = "1.5"
+hostname.workspace = true

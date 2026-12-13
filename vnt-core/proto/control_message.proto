@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package protocol.control_message;
+
+message SelectiveBroadcast {
+  repeated fixed32 ips = 1;
+  bytes data = 2;
+}

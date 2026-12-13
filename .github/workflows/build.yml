@@ -1,0 +1,182 @@
+name: gbox Build & Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check, Clippy & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify lockfile & formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --bin gbox --no-default-features --features route-manager,fec -- -D warnings
+
+      - name: Run unit tests
+        run: |
+          cargo test --locked --workspace --all-targets
+          cargo test --locked -p vnt-core --no-default-features --features route-manager,fec
+
+  build-linux-x86_64:
+    name: Build Linux (x86_64-unknown-linux-musl)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64-musl
+
+      - name: Build static Linux binary
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin gbox
+          ls -lh target/x86_64-unknown-linux-musl/release/gbox
+          stat -c "SIZE_BYTES=%s" target/x86_64-unknown-linux-musl/release/gbox
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gbox-linux-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/gbox
+
+  build-k2p-mipsel:
+    name: Build K2P OpenWrt (mipsel-unknown-linux-musl)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system & mipsel cross dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang llvm musl-tools
+          sudo mkdir -p /opt/musl_gcc
+          curl -fSL https://github.com/rustp2p/musl-cross/releases/download/0.0.1/mipsel-linux-muslsf-cross.tgz -o /tmp/mipsel-cross.tgz
+          sudo tar -xzf /tmp/mipsel-cross.tgz -C /opt/musl_gcc
+          rm -f /tmp/mipsel-cross.tgz
+          sudo ln -sf /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/*gcc /usr/bin/
+          sudo cp /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1/libgcc_eh.a \
+            /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1/libunwind.a
+
+      - name: Install Nightly toolchain with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: k2p-mipsel-muslsf
+
+      - name: Prepare rust-src lockfile & build static K2P binary
+        run: |
+          RUST_LIB_SRC="$(rustc +nightly --print sysroot)/lib/rustlib/src/rust"
+          if [ -f "$RUST_LIB_SRC/library/Cargo.lock" ] && [ ! -f "$RUST_LIB_SRC/Cargo.lock" ]; then
+            cp "$RUST_LIB_SRC/library/Cargo.lock" "$RUST_LIB_SRC/Cargo.lock"
+          fi
+          CARGO_PROFILE_RELEASE_PANIC=immediate-abort cargo +nightly build --locked \
+            -Z build-std=std,panic_abort \
+            -Z panic-immediate-abort \
+            -Z build-std-features=panic-unwind,optimize_for_size \
+            --release \
+            --target mipsel-unknown-linux-musl \
+            --bin gbox \
+            --no-default-features \
+            --features route-manager,fec
+          /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-strip \
+            target/mipsel-unknown-linux-musl/release/gbox || true
+          ls -lh target/mipsel-unknown-linux-musl/release/gbox
+          stat -c "SIZE_BYTES=%s" target/mipsel-unknown-linux-musl/release/gbox
+
+      - name: Upload K2P artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gbox-k2p-mipsel-muslsf
+          path: target/mipsel-unknown-linux-musl/release/gbox
+
+  build-android-aarch64:
+    name: Build Android JNI (aarch64-linux-android)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install NDK r27d
+        run: sdkmanager "ndk;27.3.13750724"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-aarch64-jni
+
+      - name: Build Android JNI library & verify symbols/16KB alignment
+        run: |
+          toolchain="$ANDROID_SDK_ROOT/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux_x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          cargo build --locked --release -p vnt-jni --target aarch64-linux-android
+          "$toolchain/llvm-nm" -D --defined-only target/aarch64-linux-android/release/libvnt_jni.so | grep -q Java_com_vnt_VntManager_nativeInit
+          "$toolchain/llvm-readelf" -l target/aarch64-linux-android/release/libvnt_jni.so | awk '/ LOAD / { found=1; if ($NF != "0x4000") bad=1 } END { exit (!found || bad) }'
+          ls -lh target/aarch64-linux-android/release/libvnt_jni.so
+          stat -c "SIZE_BYTES=%s" target/aarch64-linux-android/release/libvnt_jni.so
+
+      - name: Upload Android JNI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gbox-android-aarch64-jni
+          path: target/aarch64-linux-android/release/libvnt_jni.so

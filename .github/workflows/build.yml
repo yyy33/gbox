@@ -66,10 +66,40 @@ jobs:
           key: linux-x86_64-musl
 
       - name: Build static Linux binary
+        env:
+          CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64"
+          CC_x86_64_unknown_linux_musl: "musl-gcc"
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-musl --bin gbox
           ls -lh target/x86_64-unknown-linux-musl/release/gbox
           stat -c "SIZE_BYTES=%s" target/x86_64-unknown-linux-musl/release/gbox
+
+      - name: Verify x86-64 baseline ISA (no unguarded BMI1/AVX2 in C/Rust objects)
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          rlib="$(ls -t target/x86_64-unknown-linux-musl/release/deps/libring-*.rlib | head -n1)"
+          (cd "$tmpdir" && ar x "$GITHUB_WORKSPACE/$rlib")
+          for obj in "$tmpdir"/*.o; do
+            case "$(basename "$obj")" in
+              *-elf.o|*_adx*.o)
+                # ring pregenerated CPUID-dispatched assembly (guarded by OPENSSL_ia32cap_P / adx_bmi2_available)
+                continue
+                ;;
+            esac
+            if objdump -d "$obj" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
+              echo "ERROR: unguarded BMI1/AVX2 instruction found in $(basename "$obj")"
+              exit 1
+            fi
+          done
+          # Verify final binary disassembly has zero unguarded curve25519 AVX2/BMI1 instructions
+          # (note: CPUID-gated ring *-elf.o and memchr #[target_feature(enable="avx2")] remain gated at runtime)
+          if objdump -d target/x86_64-unknown-linux-musl/release/gbox | grep -B 12 -A 12 'imul[[:space:]]*\$0x300' | grep -E '\b(andn|vpbroadcast[bwdq]|vpand|vpxor)\b'; then
+            echo "ERROR: unguarded BMI1/AVX2 instruction found in gbox curve25519 table_select"
+            exit 1
+          fi
+          echo "Baseline ISA check passed: all non-CPUID-gated objects are clean x86-64"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4

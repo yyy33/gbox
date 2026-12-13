@@ -1,0 +1,502 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    # necessary for windows
+    shell: bash
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-web:
+    name: Build Web frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.5
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build shared Web frontend
+        run: pnpm build:web
+      - name: Upload Web static files
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnt-web-static
+          path: vnt-web/static
+          retention-days: 1
+
+  build:
+    name: Build ${{ matrix.TARGET }}
+    needs: build-web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - TARGET: x86_64-unknown-linux-musl
+            OS: ubuntu-latest
+          - TARGET: aarch64-unknown-linux-musl
+            OS: ubuntu-latest
+          - TARGET: armv7-unknown-linux-musleabihf
+            OS: ubuntu-latest
+          - TARGET: armv7-unknown-linux-musleabi
+            OS: ubuntu-latest
+          - TARGET: arm-unknown-linux-musleabihf
+            OS: ubuntu-latest
+          - TARGET: arm-unknown-linux-musleabi
+            OS: ubuntu-latest
+          - TARGET: x86_64-apple-darwin
+            OS: macos-latest
+          - TARGET: aarch64-apple-darwin
+            OS: macos-latest
+          - TARGET: i686-pc-windows-msvc
+            OS: windows-latest
+          - TARGET: x86_64-pc-windows-msvc
+            OS: windows-latest
+          - TARGET: x86_64-win7-windows-msvc
+            OS: windows-latest
+          - TARGET: aarch64-pc-windows-msvc
+            OS: windows-latest
+          - TARGET: mipsel-unknown-linux-musl
+            OS: ubuntu-latest
+          - TARGET: mips-unknown-linux-musl
+            OS: ubuntu-latest
+          - TARGET: x86_64-unknown-freebsd
+            OS: ubuntu-latest
+            ARTIFACT_NAME: freebsd-14.4-x86_64
+            BSD_VERSION: '14.4'
+    runs-on: ${{ matrix.OS }}
+    env:
+      NAME: Vnt
+      TARGET: ${{ matrix.TARGET }}
+      OS: ${{ matrix.OS }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Replace Web static files with current frontend build
+        run: rm -rf vnt-web/static && mkdir -p vnt-web/static
+      - name: Download Web static files
+        uses: actions/download-artifact@v4
+        with:
+          name: vnt-web-static
+          path: vnt-web/static
+      - name: Init submodules
+        run: git submodule update --init --recursive --remote && git submodule status
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ./target
+          key: build-cargo-registry-${{matrix.TARGET}}
+      - name: Install Protobuf (MacOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+      - name: Install Protobuf (Windows)
+        if: runner.os == 'Windows' && !contains(matrix.TARGET, '-win7-')
+        run: choco install protoc
+      - name: Use strawberry perl
+        if: startsWith(matrix.os, 'windows')
+        run: echo OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl >> $GITHUB_ENV
+      - name: List
+        run: find ./
+      - name: Build Vnt X86_64-FreeBSD
+        uses: cross-platform-actions/action@v1.3.0
+        if: ${{ endsWith(matrix.TARGET, 'freebsd') }}
+        env:
+          TARGET: ${{ matrix.TARGET }}
+        with:
+          operating_system: freebsd
+          environment_variables: TARGET
+          architecture: x86-64
+          version: ${{ matrix.BSD_VERSION }}
+          shell: bash
+          memory: 5G
+          cpu_count: 4
+          run: |
+            uname -a
+            echo $SHELL
+            pwd
+            ls -lah
+            whoami
+            env | sort
+            sudo pkg install -y git protobuf llvm15
+            curl --proto 'https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            source $HOME/.cargo/env
+            export CC=clang
+            export CXX=clang++
+            export CARGO_TERM_COLOR=always
+            cargo build --release --verbose --bin vnt2_web --features vnt-web --target $TARGET
+            cargo build --release --verbose --bin vnt2_cli --features vnt-ipc --target $TARGET
+            cargo build --release --verbose --bin vnt2_ctrl --features vnt-ipc --target $TARGET
+            cargo build --release --verbose --target "$TARGET" --target-dir target/mini --no-default-features --bin vnt2_web --features vnt-web,mini
+            cargo build --release --verbose --target "$TARGET" --target-dir target/mini --no-default-features --bin vnt2_cli --features vnt-ipc,mini
+      - name: Install and configure dependencies
+        if: ${{ ! endsWith(matrix.TARGET, 'freebsd') }}
+        run: |
+          # dependencies are only needed on ubuntu as that's the only place where
+          # we make cross-compilation
+          
+          if [[ $OS =~ ^ubuntu.*$ ]]; then
+            sudo apt-get update && sudo apt-get install protobuf-compiler clang llvm libc6-dev-i386 crossbuild-essential-arm64 crossbuild-essential-armhf musl-tools libboost-all-dev libc6-dev -y
+            #  curl -s musl.cc | grep mipsel
+            case $TARGET in 
+              mipsel-unknown-linux-musl)
+                MUSL_URI=mipsel-linux-muslsf-cross
+                URL=mipsel-linux-muslsf
+                ;;
+              aarch64-unknown-linux-musl)
+                MUSL_URI=aarch64-linux-musl-cross
+                ;;
+              armv7-unknown-linux-musleabihf)
+                MUSL_URI=armv7l-linux-musleabihf-cross
+                ;;    
+              armv7-unknown-linux-musleabi)
+                MUSL_URI=armv7m-linux-musleabi-cross
+                ;; 
+              arm-unknown-linux-musleabihf)
+                MUSL_URI=arm-linux-musleabihf-cross
+                ;;    
+              arm-unknown-linux-musleabi)
+                MUSL_URI=arm-linux-musleabi-cross
+                ;;        
+              mips-unknown-linux-musl)
+                MUSL_URI=mips-linux-muslsf-cross
+                URL=mips-linux-muslsf
+                ;;
+            esac
+          
+          
+            if [  -n "$MUSL_URI" ]; then
+              mkdir -p ./musl_gcc 
+              wget -c https://github.com/rustp2p/musl-cross/releases/download/0.0.1/$MUSL_URI.tgz -P /opt/musl_gcc/
+              tar zxf /opt/musl_gcc/$MUSL_URI.tgz -C /opt/musl_gcc/
+              sudo ln -s /opt/musl_gcc/$MUSL_URI/bin/*gcc /usr/bin/
+            fi
+          fi
+          if [[ $TARGET =~ ^mips.*$ ]]; then
+            cd /opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1
+            cp libgcc_eh.a libunwind.a
+            rustup toolchain install nightly-x86_64-unknown-linux-gnu
+            rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu
+            RUST_LIB_SRC=$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/
+            if [[ -f $RUST_LIB_SRC/library/Cargo.lock && ! -f $RUST_LIB_SRC/Cargo.lock ]]; then 
+               cp -f $RUST_LIB_SRC/library/Cargo.lock $RUST_LIB_SRC/Cargo.lock
+            fi
+          fi
+          rustup -V
+
+          # macOS runners ship rustup without creating ~/.cargo, so the redirect
+          # below would fail with "No such file or directory". Create it first.
+          mkdir -p ~/.cargo
+
+          # some additional configuration for cross-compilation on linux
+          cat >>~/.cargo/config.toml <<EOF
+          [target.x86_64-unknown-linux-musl]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]
+          [target.aarch64-unknown-linux-musl]
+          linker = "aarch64-linux-musl-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]
+          [target.armv7-unknown-linux-musleabihf]
+          linker = "armv7l-linux-musleabihf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]
+          [target.armv7-unknown-linux-musleabi]
+          linker = "armv7m-linux-musleabi-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]
+          [target.arm-unknown-linux-musleabihf]
+          linker = "arm-linux-musleabihf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]   
+          [target.arm-unknown-linux-musleabi]
+          linker = "arm-linux-musleabi-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]
+          [target.mipsel-unknown-linux-musl]
+          linker = "mipsel-linux-muslsf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols","-C", "link-arg=-static",
+          "-C", "relocation-model=static","-C", "link-arg=-no-pie","-C", "force-unwind-tables=no",
+          "--cfg", "compiler_builtins_no_debug",
+          "-L", "/opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf/lib",
+          "-L", "/opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1"]
+          [target.mips-unknown-linux-musl]
+          linker = "mips-linux-muslsf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols","-C", "link-arg=-static",
+          "-C", "relocation-model=static","-C", "link-arg=-no-pie","-C", "force-unwind-tables=no",
+          "--cfg", "compiler_builtins_no_debug",
+          "-L", "/opt/musl_gcc/mips-linux-muslsf-cross/mips-linux-muslsf/lib",
+          "-L", "/opt/musl_gcc/mips-linux-muslsf-cross/lib/gcc/mips-linux-muslsf/11.2.1"]
+          [target.x86_64-pc-windows-msvc]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]    
+          [target.i686-pc-windows-msvc]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]      
+          [target.x86_64-apple-darwin]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"] 
+          [target.aarch64-apple-darwin]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]     
+          [target.i686-unknown-linux-musl]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]    
+          [target.i686-unknown-linux-gnu]
+          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]   
+          EOF
+      - name: Install rust target
+        if: ${{ ! endsWith(matrix.TARGET, 'freebsd') && ! startsWith(matrix.TARGET, 'mips') && ! contains(matrix.TARGET, '-win7-') }}
+        run: rustup target add $TARGET
+      - name: Build and inspect Windows 7 binaries
+        if: contains(matrix.TARGET, '-win7-')
+        shell: pwsh
+        run: ./.github/scripts/build-win7.ps1
+      - name: Run build Vnt
+        if: ${{ ! endsWith(matrix.TARGET, 'freebsd') && ! contains(matrix.TARGET, '-win7-') }}
+        run: |
+          mini_build_flags=()
+          if [[ "$TARGET" == mips-unknown-linux-musl || "$TARGET" == mipsel-unknown-linux-musl ]]; then
+            export CARGO_PROFILE_RELEASE_PANIC=immediate-abort
+            build=(cargo +nightly build -Z build-std=std,panic_abort -Z panic-immediate-abort)
+            # Build a smaller standard library without backtrace symbolization in Mini.
+            mini_build_flags=(-Z build-std-features=panic-unwind,optimize_for_size)
+          else
+            build=(cargo build)
+          fi
+          build+=(--release --verbose --target "$TARGET")
+          "${build[@]}" --bin vnt2_web --features vnt-web
+          "${build[@]}" --bin vnt2_cli --features vnt-ipc
+          "${build[@]}" --bin vnt2_ctrl --features vnt-ipc
+          if [[ "$TARGET" == *-linux-* ]]; then
+            mini_build=("${build[@]}" "${mini_build_flags[@]}" --target-dir target/mini --no-default-features)
+            "${mini_build[@]}" --bin vnt2_web --features vnt-web,mini
+            "${mini_build[@]}" --bin vnt2_cli --features vnt-ipc,mini
+          fi
+          ldd ./target/$TARGET/release/vnt2_web || true
+          file ./target/$TARGET/release/vnt2_web || true
+      - name: List target
+        run: find ./target
+      - name: Package
+        run: |
+          mkdir -p ./artifacts
+          mkdir -p ./package
+          if [[ $GITHUB_REF_TYPE =~ ^tag$ ]]; then
+            TAG=$GITHUB_REF_NAME
+          else
+            TAG=$GITHUB_SHA
+          fi
+          ZIP_NAME="vnt2-${TARGET}-${TAG}.zip"
+
+          if [[ $OS =~ ^windows.*$ ]]; then
+              cp ./target/$TARGET/release/vnt2_web.exe ./package/
+              cp ./target/$TARGET/release/vnt2_cli.exe ./package/
+              cp ./target/$TARGET/release/vnt2_ctrl.exe ./package/
+              cd ./package
+              7z a -tzip "../artifacts/$ZIP_NAME" ./*
+          else
+              cp ./target/$TARGET/release/vnt2_web ./package/
+              cp ./target/$TARGET/release/vnt2_cli ./package/
+              cp ./target/$TARGET/release/vnt2_ctrl ./package/
+              if [[ "$TARGET" == *-linux-* || "$TARGET" == *-freebsd ]]; then
+                  cp "./target/mini/$TARGET/release/vnt2_web" ./package/vnt2_web_mini
+                  cp "./target/mini/$TARGET/release/vnt2_cli" ./package/vnt2_cli_mini
+              fi
+              cd ./package
+              zip "../artifacts/$ZIP_NAME" ./*
+          fi
+      - name: List target Vnt
+        run: find ./artifacts
+      - name: Archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vnt-${{ matrix.TARGET }}
+          path: |
+            ./artifacts/*
+
+  build-android-jni:
+    name: Build Android JNI (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            abi: arm64-v8a
+            clang: aarch64-linux-android24-clang
+            cargo_env: AARCH64_LINUX_ANDROID
+            cc_env: CC_aarch64_linux_android
+            ar_env: AR_aarch64_linux_android
+          - target: armv7-linux-androideabi
+            abi: armeabi-v7a
+            clang: armv7a-linux-androideabi24-clang
+            cargo_env: ARMV7_LINUX_ANDROIDEABI
+            cc_env: CC_armv7_linux_androideabi
+            ar_env: AR_armv7_linux_androideabi
+          - target: x86_64-linux-android
+            abi: x86_64
+            clang: x86_64-linux-android24-clang
+            cargo_env: X86_64_LINUX_ANDROID
+            cc_env: CC_x86_64_linux_android
+            ar_env: AR_x86_64_linux_android
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK r27d
+        run: sdkmanager "ndk;27.3.13750724"
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-jni-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-jni-${{ matrix.target }}-
+
+      - name: Build vnt-jni
+        env:
+          TARGET: ${{ matrix.target }}
+          CLANG: ${{ matrix.clang }}
+          CARGO_ENV: ${{ matrix.cargo_env }}
+          CC_ENV: ${{ matrix.cc_env }}
+          AR_ENV: ${{ matrix.ar_env }}
+        run: |
+          set -euo pipefail
+          NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
+          toolchain="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$toolchain:$PATH"
+          export "CARGO_TARGET_${CARGO_ENV}_LINKER=$toolchain/$CLANG"
+          export "CARGO_TARGET_${CARGO_ENV}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+          export "$CC_ENV=$toolchain/$CLANG"
+          export "$AR_ENV=$toolchain/llvm-ar"
+          cargo build --locked --release -p vnt-jni --target "$TARGET"
+
+      - name: Verify and package native library
+        env:
+          TARGET: ${{ matrix.target }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
+          library="target/$TARGET/release/libvnt_jni.so"
+          readelf="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          nm="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          test -s "$library"
+          "$nm" -D --defined-only "$library" | grep -q Java_com_vnt_VntManager_nativeInit
+          "$readelf" -l "$library" | awk '/ LOAD / { found=1; if ($NF != "0x4000") bad=1 } END { exit (!found || bad) }'
+          mkdir -p artifacts
+          asset="artifacts/vnt-jni-${ABI}-${GITHUB_REF_NAME}.so"
+          cp "$library" "$asset"
+          (cd artifacts && sha256sum "$(basename "$asset")" > "$(basename "$asset").sha256")
+
+      - name: Upload Android JNI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vnt-Android-${{ matrix.abi }}
+          path: artifacts/vnt-jni-${{ matrix.abi }}-${{ github.ref_name }}.so*
+          if-no-files-found: error
+  # deploys to github releases on tag
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, build-android-jni]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+      - name: List
+        run: find ./artifacts
+      - name: Release
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN  }}
+          file: ./artifacts/*/*.zip
+          tag: ${{ github.ref }}
+          overwrite: true
+          file_glob: true
+      - name: Release Android JNI libraries
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: ./artifacts/Vnt-Android-*/*.so*
+          tag: ${{ github.ref }}
+          overwrite: true
+          file_glob: true
+
+  desktop-windows:
+    name: Build and publish VNT Desktop for Windows
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: deploy
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.5
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Verify tag matches desktop version
+        shell: pwsh
+        run: |
+          $config = Get-Content vnt-desktop/src-tauri/tauri.conf.json | ConvertFrom-Json
+          $tagVersion = "${{ github.ref_name }}" -replace '^v', ''
+          if ($tagVersion -ne $config.version) {
+            throw "Tag ${{ github.ref_name }} does not match desktop version $($config.version)"
+          }
+      - name: Build and publish Windows desktop installers
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: vnt-desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: VNT ${{ github.ref_name }}
+          releaseDraft: false
+          prerelease: false
+          releaseAssetNamePattern: 'VNT.Desktop_[version]_windows_[arch][setup][ext]'
+          args: --bundles nsis,msi
+
+  release-notes:
+    name: Add download links to release notes
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: desktop-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Update updater metadata and release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/update-release-downloads.mjs

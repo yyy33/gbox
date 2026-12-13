@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Local workflow & IDE metadata
+.workflow/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Secrets & personal runtime configs (CRITICAL for public repo)
+.env
+.env.*
+*.secret.*
+*.key
+*.pem
+config.local.toml
+subscriptions.local.*

@@ -1,0 +1,29 @@
+{
+  "name": "vnt-desktop",
+  "private": true,
+  "license": "Apache-2.0",
+  "version": "2.0.13",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "prepare:sidecar": "node scripts/prepare-sidecar.mjs release",
+    "prepare:sidecar:dev": "node scripts/prepare-sidecar.mjs debug",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.0",
+    "pinia": "catalog:",
+    "vue": "catalog:",
+    "vue-router": "catalog:"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "catalog:",
+    "@tauri-apps/cli": "^2.12.3",
+    "@vitejs/plugin-vue": "catalog:",
+    "tailwindcss": "catalog:",
+    "vite": "catalog:"
+  }
+}

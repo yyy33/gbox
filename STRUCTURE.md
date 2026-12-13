@@ -4,7 +4,7 @@
 
 ```text
 /home/yyy/局域网/
-├── .git/                                       # 单一独立 Git 仓库元数据 (yyy33/vnt-mesh)
+├── .git/                                       # 单一独立 Git 仓库元数据 (yyy33/gbox)
 ├── .gitignore                                  # 忽略构建产物、本地元数据与私密配置
 ├── 文档/
 │   ├── 设计/

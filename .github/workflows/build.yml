@@ -80,9 +80,9 @@ jobs:
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
           shopt -s nullglob
-          ring_archives=(target/x86_64-unknown-linux-musl/release/build/ring/*/out/libring_core_*.a)
+          ring_archives=(target/x86_64-unknown-linux-musl/release/build/ring/*/out/libring_core_*[0-9]_.a)
           if [ "${#ring_archives[@]}" -eq 0 ]; then
-            echo "ERROR: no ring_core archive found under target/x86_64-unknown-linux-musl/release/build/ring/*/out/"
+            echo "ERROR: no main ring_core archive found under target/x86_64-unknown-linux-musl/release/build/ring/*/out/"
             find target/x86_64-unknown-linux-musl/release/build/ring -maxdepth 3 || true
             exit 1
           fi
@@ -96,6 +96,7 @@ jobs:
             archives+=("$newest_rlib")
           fi
           gated_andn=0
+          gated_bmi2=0
           idx=0
           for archive in "${archives[@]}"; do
             subdir="$tmpdir/a_$idx"
@@ -106,8 +107,10 @@ jobs:
               case "$(basename "$obj")" in
                 *-elf.o|*_adx*.o)
                   # ring pregenerated CPUID-dispatched assembly (guarded by OPENSSL_ia32cap_P / adx_bmi2_available)
-                  cnt="$(objdump -d "$obj" | grep -cE '\bandn[a-z]?\b' || true)"
-                  gated_andn=$((gated_andn + cnt))
+                  cnt_andn="$(objdump -d "$obj" | grep -cE '\bandn[a-z]?\b' || true)"
+                  cnt_bmi2="$(objdump -d "$obj" | grep -cE '\b(bzhi|mulx|shlx|shrx|sarx)\b' || true)"
+                  gated_andn=$((gated_andn + cnt_andn))
+                  gated_bmi2=$((gated_bmi2 + cnt_bmi2))
                   continue
                   ;;
               esac
@@ -123,19 +126,19 @@ jobs:
           bin_andn="$(grep -cE '\bandn[a-z]?\b' "$bin_asm" || true)"
           bin_vpcmpeqb="$(grep -cE '\bvpcmpeqb\b' "$bin_asm" || true)"
           bin_bmi2="$(grep -cE '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" || true)"
-          echo "gbox ISA audit: andn=$bin_andn (CPUID-gated ring asm limit=$gated_andn), vpcmpeqb=$bin_vpcmpeqb, other_bmi=$bin_bmi2"
-          if [ "$bin_bmi2" -ne 0 ]; then
-            grep -E '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" | head -n 20
-            echo "ERROR: unexpected BMI1/BMI2 instructions in gbox"
+          echo "gbox ISA audit: andn=$bin_andn (CPUID-gated limit=$gated_andn), bmi2=$bin_bmi2 (CPUID-gated limit=$gated_bmi2), vpcmpeqb=$bin_vpcmpeqb"
+          if [ "$bin_bmi2" -gt "$gated_bmi2" ]; then
+            grep -n -E '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" | sed -n '1,20p' || true
+            echo "ERROR: unguarded BMI1/BMI2 instructions in gbox ($bin_bmi2 > $gated_bmi2)"
             exit 1
           fi
           if [ "$bin_andn" -gt "$gated_andn" ]; then
-            grep -B 3 -A 3 -E '\bandn[a-z]?\b' "$bin_asm" | head -n 40
+            grep -n -B 3 -A 3 -E '\bandn[a-z]?\b' "$bin_asm" | sed -n '1,40p' || true
             echo "ERROR: unguarded andn found in gbox ($bin_andn > $gated_andn)"
             exit 1
           fi
           if [ "$bin_vpcmpeqb" -gt 4 ]; then
-            grep -B 3 -A 3 -E '\bvpcmpeqb\b' "$bin_asm" | head -n 40
+            grep -n -B 3 -A 3 -E '\bvpcmpeqb\b' "$bin_asm" | sed -n '1,40p' || true
             echo "ERROR: unexpected unguarded vpcmpeqb instructions in gbox (possibly amd64v3 libc.a?)"
             exit 1
           fi

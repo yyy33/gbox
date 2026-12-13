@@ -80,14 +80,20 @@ jobs:
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
           shopt -s nullglob
-          archives=(
-            target/x86_64-unknown-linux-musl/release/build/ring-*/out/*.a
-            target/x86_64-unknown-linux-musl/release/deps/libring-*.rlib
-          )
-          if [ "${#archives[@]}" -eq 0 ]; then
-            echo "ERROR: no ring build archives found under target/x86_64-unknown-linux-musl/release"
-            find target/x86_64-unknown-linux-musl/release -maxdepth 3
+          ring_archives=(target/x86_64-unknown-linux-musl/release/build/ring/*/out/libring_core_*.a)
+          if [ "${#ring_archives[@]}" -eq 0 ]; then
+            echo "ERROR: no ring_core archive found under target/x86_64-unknown-linux-musl/release/build/ring/*/out/"
+            find target/x86_64-unknown-linux-musl/release/build/ring -maxdepth 3 || true
             exit 1
+          fi
+          newest_ring_archive="$(ls -t "${ring_archives[@]}" | head -n1)"
+          echo "Auditing ring archive: $newest_ring_archive"
+          archives=("$newest_ring_archive")
+          rlibs=(target/x86_64-unknown-linux-musl/release/deps/libring-*.rlib)
+          if [ "${#rlibs[@]}" -gt 0 ]; then
+            newest_rlib="$(ls -t "${rlibs[@]}" | head -n1)"
+            echo "Auditing ring rlib: $newest_rlib"
+            archives+=("$newest_rlib")
           fi
           gated_andn=0
           idx=0

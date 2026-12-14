@@ -288,12 +288,32 @@ impl P2pInboundHandler {
         CapabilitySet::effective(local.offered_caps, grant, CapabilitySet::ALL)
     }
 
+    /// 严格 Fail-Closed 校验对等节点是否拥有已验签身份且未被吊销。
+    fn authorized_peer(&self, peer_ip: &Ipv4Addr) -> Option<NodeInfo> {
+        let info = self.node_info_map.get(peer_ip)?;
+        if self.governance.is_revoked(&info.node_pub.0) {
+            return None;
+        }
+        Some(info)
+    }
+
+    fn is_l3_mesh_authorized(&self, peer_ip: &Ipv4Addr) -> bool {
+        self.self_effective_caps().contains(CapabilitySet::L3_MESH)
+            && self
+                .authorized_peer(peer_ip)
+                .is_some_and(|n| n.effective_caps.contains(CapabilitySet::L3_MESH))
+    }
+
     pub(crate) fn refresh_governance_enforcement(&self) {
         let trust = *self.consumer_trust.read();
-        let changed = self
+        let outcome = self
             .node_info_map
             .refresh_effective_caps(&self.governance, trust);
-        // 清理任何在 route_table 中但已在 governance 中被吊销的节点
+        for revoked_ip in outcome.revoked_ips {
+            let removed = self.route_table.remove_peer_routes(revoked_ip);
+            self.packet_loss_stats.remove_batch(&removed);
+        }
+        // 兜底清理仍可能存在于 route_table 中但已在 governance 被吊销的节点路由
         let current_peers: Vec<Ipv4Addr> = self
             .route_table
             .route_table()
@@ -311,7 +331,6 @@ impl P2pInboundHandler {
                 self.node_info_map.remove(&peer_ip);
             }
         }
-        // 同时清理 node_info_map 已被移出、但 route_table 里尚存的被吊销记录（通过 by_pub 已被删时，若还残留对应 route）
         let gov_snap = self.governance.snapshot();
         for rev in &gov_snap.revocations {
             if let Some(info) = self.node_info_map.remove_by_pub(&rev.revoked_node_pub.0) {
@@ -321,7 +340,7 @@ impl P2pInboundHandler {
         }
         self.route_table
             .sync_disallowed_relays(self.node_info_map.disallowed_relay_ips());
-        if changed {
+        if outcome.changed {
             self.sync_gossip_subnets();
         }
     }
@@ -390,8 +409,26 @@ impl P2pInboundHandler {
             {
                 return Ok(());
             }
-            if let Some(next_hop_info) = self.node_info_map.get(&src_ip)
-                && self.governance.is_revoked(&next_hop_info.node_pub.0)
+            // 中继转发严格 Fail-Closed：发送方与入口直连跳必须具备有效未吊销身份
+            if self.authorized_peer(&src_ip).is_none() {
+                return Ok(());
+            }
+            if self
+                .route_table
+                .route_owner(&route_key)
+                .is_some_and(|owner| self.authorized_peer(&owner).is_none())
+            {
+                return Ok(());
+            }
+            if matches!(msg_type, MsgType::Turn | MsgType::Quic)
+                && (!self.is_l3_mesh_authorized(&src_ip) || !self.is_l3_mesh_authorized(&dest_ip))
+            {
+                return Ok(());
+            }
+            if self
+                .node_info_map
+                .get(&dest_ip)
+                .is_some_and(|info| self.governance.is_revoked(&info.node_pub.0))
             {
                 return Ok(());
             }
@@ -536,7 +573,10 @@ impl P2pInboundHandler {
         if net_packet.msg_type()? != MsgType::Quic {
             self.packet_crypto.decrypt_in_place(&mut net_packet)?;
             let source = Ipv4Addr::from(net_packet.src_id());
-            if let Some(next_hop) = self.route_table.route_owner(&route_key) {
+            if let Some(next_hop) = self.route_table.route_owner(&route_key)
+                && self.authorized_peer(&source).is_some()
+                && self.authorized_peer(&next_hop).is_some()
+            {
                 self.route_table.clear_suppressed_path(source, next_hop);
             }
         }
@@ -557,12 +597,7 @@ impl P2pInboundHandler {
         let dest_ip = Ipv4Addr::from(net_packet.dest_id());
 
         if msg_type == MsgType::Quic {
-            let l3_ok = self.self_effective_caps().contains(CapabilitySet::L3_MESH)
-                && self
-                    .node_info_map
-                    .get(&src_ip)
-                    .is_none_or(|n| n.effective_caps.contains(CapabilitySet::L3_MESH));
-            if !l3_ok {
+            if !self.is_l3_mesh_authorized(&src_ip) {
                 return Ok(());
             }
             return self
@@ -575,6 +610,7 @@ impl P2pInboundHandler {
             if self
                 .self_effective_caps()
                 .contains(CapabilitySet::REMOTE_DNS)
+                && self.authorized_peer(&src_ip).is_some()
                 && let Some(bridge) = &self.dns_bridge
             {
                 bridge.on_dns_query(src_ip, net_packet.payload().to_vec());
@@ -582,7 +618,11 @@ impl P2pInboundHandler {
             return Ok(());
         }
         if msg_type == MsgType::DnsResponse {
-            if let Some(bridge) = &self.dns_bridge {
+            if self
+                .authorized_peer(&src_ip)
+                .is_some_and(|n| n.effective_caps.contains(CapabilitySet::REMOTE_DNS))
+                && let Some(bridge) = &self.dns_bridge
+            {
                 bridge.on_dns_response(src_ip, net_packet.payload().to_vec());
             }
             return Ok(());
@@ -620,12 +660,7 @@ impl P2pInboundHandler {
     ) -> anyhow::Result<()> {
         match ctx.msg_type {
             MsgType::Turn => {
-                let l3_ok = self.self_effective_caps().contains(CapabilitySet::L3_MESH)
-                    && self
-                        .node_info_map
-                        .get(&ctx.src_ip)
-                        .is_none_or(|n| n.effective_caps.contains(CapabilitySet::L3_MESH));
-                if !l3_ok {
+                if !self.is_l3_mesh_authorized(&ctx.src_ip) {
                     return Ok(());
                 }
                 self.enhanced_inbound
@@ -633,12 +668,7 @@ impl P2pInboundHandler {
                     .await?;
             }
             MsgType::Broadcast => {
-                let l3_ok = self.self_effective_caps().contains(CapabilitySet::L3_MESH)
-                    && self
-                        .node_info_map
-                        .get(&ctx.src_ip)
-                        .is_none_or(|n| n.effective_caps.contains(CapabilitySet::L3_MESH));
-                if l3_ok
+                if self.is_l3_mesh_authorized(&ctx.src_ip)
                     && net.network().contains(&ctx.src_ip)
                     && ctx.src_ip != net.ip
                     && ctx.src_ip != net.network().network()
@@ -656,6 +686,10 @@ impl P2pInboundHandler {
                 }
             }
             MsgType::Ping => {
+                // 严格 Fail-Closed：未知或已吊销节点严禁通过 Ping 探测重建路由或收到 Pong
+                if self.authorized_peer(&ctx.src_ip).is_none() {
+                    return Ok(());
+                }
                 let metric = ctx.max_ttl - ctx.ttl;
                 self.route_table.add_probe_route(
                     ctx.src_ip,
@@ -675,6 +709,9 @@ impl P2pInboundHandler {
                 tunnel.send(packet.into_bytes().into_buffer()).await?;
             }
             MsgType::Pong => {
+                if self.authorized_peer(&ctx.src_ip).is_none() {
+                    return Ok(());
+                }
                 if net_packet.payload().len() >= 8 {
                     let metric = ctx.max_ttl - ctx.ttl;
                     let time = i64::from_be_bytes(net_packet.payload()[..8].try_into()?);
@@ -696,7 +733,7 @@ impl P2pInboundHandler {
                 }
             }
             MsgType::DestinationUnreachable => {
-                if ctx.dest_ip != net.ip {
+                if ctx.dest_ip != net.ip || self.authorized_peer(&ctx.src_ip).is_none() {
                     return Ok(());
                 }
                 let Some(next_hop) = self.route_table.route_owner(&route_key) else {
@@ -715,7 +752,9 @@ impl P2pInboundHandler {
                 );
             }
             MsgType::PunchStart1 => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
+                if !allow_punch(&self.policy.load().turn, &ctx.src_ip)
+                    || self.authorized_peer(&ctx.src_ip).is_none()
+                {
                     return Ok(());
                 }
                 let peer_info = PunchInfo::from_slice(net_packet.payload())?;
@@ -746,7 +785,9 @@ impl P2pInboundHandler {
                 }
             }
             MsgType::PunchStart2 => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
+                if !allow_punch(&self.policy.load().turn, &ctx.src_ip)
+                    || self.authorized_peer(&ctx.src_ip).is_none()
+                {
                     return Ok(());
                 }
                 let peer_info = PunchInfo::from_slice(net_packet.payload())?;
@@ -763,9 +804,11 @@ impl P2pInboundHandler {
                     log::debug!("ignore configured turn target PunchReq from {}", ctx.src_ip);
                     return Ok(());
                 }
-                if !valid_punch_source(net, ctx.src_ip) {
+                if !valid_punch_source(net, ctx.src_ip)
+                    || self.authorized_peer(&ctx.src_ip).is_none()
+                {
                     log::debug!(
-                        "ignore invalid PunchReq from {} via {route_key:?}",
+                        "ignore invalid or unauthorized PunchReq from {} via {route_key:?}",
                         ctx.src_ip
                     );
                     return Ok(());
@@ -805,9 +848,11 @@ impl P2pInboundHandler {
                     log::debug!("ignore configured turn target PunchRes from {}", ctx.src_ip);
                     return Ok(());
                 }
-                if !valid_punch_source(net, ctx.src_ip) {
+                if !valid_punch_source(net, ctx.src_ip)
+                    || self.authorized_peer(&ctx.src_ip).is_none()
+                {
                     log::debug!(
-                        "ignore invalid PunchRes from {} via {route_key:?}",
+                        "ignore invalid or unauthorized PunchRes from {} via {route_key:?}",
                         ctx.src_ip
                     );
                     return Ok(());
@@ -987,6 +1032,7 @@ impl P2pInboundHandler {
         let outer_source = Ipv4Addr::from(outer.src_id());
         if Ipv4Addr::from(outer.dest_id()) != net.ip
             || self.route_table.route_owner(&route_key) != Some(outer_source)
+            || self.authorized_peer(&outer_source).is_none()
             || !net.network().contains(&outer_source)
             || outer_source == net.network().network()
             || outer_source.is_unspecified()
@@ -1003,7 +1049,8 @@ impl P2pInboundHandler {
             return Ok(());
         }
         let source = Ipv4Addr::from(inner.src_id());
-        if source == net.ip
+        if !self.is_l3_mesh_authorized(&source)
+            || source == net.ip
             || !net.network().contains(&source)
             || source.is_unspecified()
             || source.is_broadcast()
@@ -1145,6 +1192,7 @@ fn cleanup_tunnel_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{AppState, config::Config};
     use crate::protocol::client_message::NodeIdentityTemplate;
     use rustp2p_core::route_table::Protocol;
 
@@ -1453,5 +1501,459 @@ mod tests {
         assert!(parse_destination_unreachable(&net, &net.ip.octets()).is_none());
         assert!(parse_destination_unreachable(&net, &[192, 168, 1, 1]).is_none());
         assert!(parse_destination_unreachable(&net, &[255, 255, 255, 255]).is_none());
+    }
+
+    struct CountingDnsBridge {
+        queries: std::sync::atomic::AtomicUsize,
+        responses: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingDnsBridge {
+        fn new() -> Self {
+            Self {
+                queries: std::sync::atomic::AtomicUsize::new(0),
+                responses: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl P2pDnsBridge for CountingDnsBridge {
+        fn on_dns_query(&self, _src_ip: Ipv4Addr, _payload: Vec<u8>) {
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn on_dns_response(&self, _src_ip: Ipv4Addr, _payload: Vec<u8>) {
+            self.responses
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn build_test_inbound_handler(
+        root: &crate::identity::NetworkRootFile,
+        local_ip: Ipv4Addr,
+        offered_caps: CapabilitySet,
+        dns_bridge: Option<Arc<dyn P2pDnsBridge>>,
+    ) -> (
+        P2pInboundHandler,
+        AppState,
+        TunnelWriteHalf,
+        tokio::net::UdpSocket,
+        RouteKey,
+        crate::tun::TunReceiver,
+    ) {
+        use crate::context::config::DeviceMode;
+        use crate::enhanced_tunnel::{TunnelComponents, TunnelConfig, enhanced_ipv4_tunnel};
+        use crate::nat::subnet_packet::SubnetPacketMapper;
+        use crate::nat::{AllowSubnetExternalRoute, SubnetMappingTable};
+        use crate::runtime_config::RuntimePolicy;
+        use crate::tun::enhanced_tun::EnhancedTunInbound;
+        use crate::tun::{TunDataInbound, tun_channel};
+        use crate::tunnel_core::outbound::HybridOutbound;
+        use rustp2p_core::endpoint::{Config as TunnelEndpointConfig, TunnelIncoming};
+
+        let mut incoming = TunnelIncoming::bind(TunnelEndpointConfig::udp(0).enable_ipv6(false))
+            .await
+            .unwrap();
+        let target: std::net::SocketAddr =
+            (Ipv4Addr::LOCALHOST, incoming.local_addr().unwrap().port()).into();
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer_sock.send_to(b"open", target).await.unwrap();
+        let tunnel = incoming.next().await.unwrap();
+        let route_key = tunnel.route_key();
+        let (_reader, writer) = tunnel.split();
+
+        let gov = GovernanceState::new(root.root_pub, None).unwrap();
+        let app_state = AppState::with_governance(gov.clone(), CapabilitySet::ALL);
+        app_state.network.set(NetworkAddr {
+            gateway: Some(Ipv4Addr::new(10, 26, 0, 1)),
+            broadcast: Ipv4Addr::new(10, 26, 0, 255),
+            ip: local_ip,
+            prefix_len: 24,
+            ipv6: None,
+            ipv6_prefix_len: 64,
+        });
+        let psk = root.network_psk().unwrap();
+        let packet_crypto =
+            PacketCrypto::from_network_secret(&root.root_pub.0, &psk, None).unwrap();
+        let policy = RuntimePolicyStore::new(RuntimePolicy::from_config_with_handles(
+            &Config::default(),
+            #[cfg(feature = "fec")]
+            None,
+            SubnetMappingTable::default(),
+            AllowSubnetExternalRoute::new(vec![]),
+            AllowSubnetExternalRoute::new(vec![]),
+        ));
+        let local_tpl = NodeIdentityTemplate {
+            name: "local-node".to_string(),
+            version: "0.1.0".to_string(),
+            root_pub: root.root_pub,
+            keypair: crate::identity::NodeKeypair::generate().unwrap(),
+            offered_caps,
+            advertised_subnets: Vec::new(),
+        };
+        let shared_identity = SharedNodeIdentity::new(local_tpl.clone());
+        let basic_outbound = BasicOutbound::new(None, packet_crypto.clone(), policy.clone());
+        let subnet_mapping = SubnetMappingTable::default();
+        let consumer_mapping = SubnetMappingTable::default();
+        let hybrid_outbound = HybridOutbound::new(
+            app_state.network.clone(),
+            app_state.traffic_stats.clone(),
+            basic_outbound.clone(),
+            app_state.subnet_route.clone(),
+            SubnetPacketMapper::default(),
+            policy.clone(),
+        );
+        let (tun_inbound, tun_receiver) = tun_channel();
+        let tun_sender = TunDataInbound::new(
+            tun_inbound,
+            AllowSubnetExternalRoute::new(vec![]),
+            DeviceMode::Tun,
+        );
+        let (enhanced_inbound, _) = enhanced_ipv4_tunnel(
+            app_state.clone(),
+            #[cfg(feature = "quic")]
+            crate::utils::task_control::TaskGroup::new(),
+            #[cfg(feature = "quic")]
+            crate::utils::task_control::TaskGroup::new(),
+            EnhancedTunInbound::Tun(tun_sender),
+            TunnelConfig {
+                #[cfg(feature = "quic")]
+                mtu: 1400,
+                #[cfg(feature = "quic")]
+                password: None,
+                #[cfg(feature = "quic")]
+                port_mapping: Vec::new(),
+                device_mode: DeviceMode::Tun,
+            },
+            TunnelComponents {
+                hybrid_outbound,
+                #[cfg(feature = "quic")]
+                external_route: app_state.subnet_route.clone(),
+                subnet_mapping,
+                consumer_mapping,
+                subnet_packet_mapper: SubnetPacketMapper::default(),
+                internal_nat_inbound: None,
+                #[cfg(feature = "quic")]
+                port_mapping_manager: crate::nat::internal_nat::PortMappingManager::new(
+                    false,
+                    policy.clone(),
+                    app_state.network.clone(),
+                    None,
+                ),
+                #[cfg(feature = "quic")]
+                policy: policy.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        #[cfg(feature = "fec")]
+        let fec_decoder = FecDecoder::new(packet_crypto.clone());
+        let puncher = NatPuncher::new(
+            app_state.network.clone(),
+            app_state.punch_backoff.clone(),
+            Some(incoming.puncher()),
+            packet_crypto.clone(),
+            policy.clone(),
+            local_tpl,
+        );
+        let handler = P2pInboundHandler::new(P2pInboundConfig {
+            network_route: NetworkRoute::new(
+                app_state.network.clone(),
+                app_state.subnet_route.clone(),
+            ),
+            route_table: app_state.route_table.clone(),
+            node_info_map: app_state.node_info_map.clone(),
+            packet_loss_stats: app_state.packet_loss_stats.clone(),
+            packet_crypto,
+            enhanced_inbound,
+            #[cfg(feature = "fec")]
+            fec_decoder,
+            basic_outbound,
+            punch_backoff: app_state.punch_backoff.clone(),
+            identity: shared_identity,
+            policy,
+            puncher,
+            punch_info_getter: Arc::new(|_| None),
+            peer_map: app_state.peer_map.clone(),
+            governance: gov,
+            consumer_trust: app_state.consumer_trust.clone(),
+            subnet_sync_notify: None,
+            dns_bridge,
+        });
+        (
+            handler,
+            app_state,
+            writer,
+            peer_sock,
+            route_key,
+            tun_receiver,
+        )
+    }
+
+    fn encrypt_ipv4_turn_packet(
+        crypto: &PacketCrypto,
+        msg_type: MsgType,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        seq: u32,
+    ) -> TransmissionBytes {
+        let mut inner_ip = [0u8; 20];
+        inner_ip[0] = 0x45;
+        let inner_len = (inner_ip.len() as u16).to_be_bytes();
+        inner_ip[2..4].copy_from_slice(&inner_len);
+        inner_ip[8] = 64;
+        inner_ip[9] = 17; // UDP
+        inner_ip[12..16].copy_from_slice(&src.octets());
+        inner_ip[16..20].copy_from_slice(&dst.octets());
+        let mut pkt = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + inner_ip.len(),
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        pkt.set_msg_type(msg_type);
+        pkt.set_ttl(15);
+        pkt.set_seq(seq);
+        pkt.set_src_id(src.into());
+        pkt.set_dest_id(dst.into());
+        pkt.set_payload(&inner_ip).unwrap();
+        crypto.encrypt_in_place(&mut pkt).unwrap();
+        pkt.into_buffer()
+    }
+
+    #[tokio::test]
+    async fn revoked_peer_cannot_resurrect_via_ping_or_bypass_turn_broadcast_dns_or_punch() {
+        let root = crate::identity::NetworkRootFile::generate("revoke-fail-closed", None).unwrap();
+        let psk = root.network_psk().unwrap();
+        let crypto = PacketCrypto::from_network_secret(&root.root_pub.0, &psk, None).unwrap();
+        let local_ip = Ipv4Addr::new(10, 26, 0, 2);
+        let peer_c = Ipv4Addr::new(10, 26, 0, 3);
+        let dns_bridge = Arc::new(CountingDnsBridge::new());
+        let caps = CapabilitySet::L3_MESH
+            .union(CapabilitySet::ANCHOR_RELAY)
+            .union(CapabilitySet::REMOTE_DNS);
+        let (handler, app_state, writer, peer_sock, route_key, _tun_rx) =
+            build_test_inbound_handler(&root, local_ip, caps, Some(dns_bridge.clone())).await;
+
+        // 1. Peer-C 通过签名 DirectConnectReq 正常入网并互通
+        let peer_tpl = NodeIdentityTemplate {
+            name: "node-c".to_string(),
+            version: "0.1.0".to_string(),
+            root_pub: root.root_pub,
+            keypair: crate::identity::NodeKeypair::generate().unwrap(),
+            offered_caps: CapabilitySet::L3_MESH.union(CapabilitySet::REMOTE_DNS),
+            advertised_subnets: Vec::new(),
+        };
+        let peer_pub = peer_tpl.keypair.public_id();
+        let hs_payload = PeerHandshake {
+            identity: peer_tpl.with_ip(peer_c, None, 1),
+            request_id: 1,
+            governance: GovernanceSnapshot::default(),
+        }
+        .encode();
+        let mut hs_pkt = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + hs_payload.len(),
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        hs_pkt.set_msg_type(MsgType::DirectConnectReq);
+        hs_pkt.set_ttl(1);
+        hs_pkt.set_src_id(peer_c.into());
+        hs_pkt.set_dest_id(Ipv4Addr::UNSPECIFIED.into());
+        hs_pkt.set_payload(&hs_payload).unwrap();
+        crypto.encrypt_in_place(&mut hs_pkt).unwrap();
+        handler
+            .next_handle(hs_pkt.into_buffer(), route_key, &writer)
+            .await;
+
+        assert!(app_state.node_info_map.get(&peer_c).is_some());
+        assert!(app_state.route_table.exists(&peer_c));
+
+        // 吊销前正常 Turn 业务包必须入栈计数
+        let pre_turn = encrypt_ipv4_turn_packet(&crypto, MsgType::Turn, peer_c, local_ip, 1);
+        handler.next_handle(pre_turn, route_key, &writer).await;
+        let baseline_rx = app_state
+            .traffic_stats
+            .get_traffic_info(&peer_c)
+            .map(|t| t.rx_bytes)
+            .unwrap_or(0);
+        assert!(baseline_rx > 0);
+
+        // 等待并消费 DirectConnectReq 触发的异步 DirectConnectRes 回包，避免滞留在异步发送队列干扰后续 Pong 断言
+        let mut drain_buf = [0u8; 2048];
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            peer_sock.recv_from(&mut drain_buf),
+        )
+        .await;
+        while peer_sock.try_recv_from(&mut drain_buf).is_ok() {}
+
+        // 2. 创建者吊销 Peer-C 并同步策略
+        let rev = crate::governance::RevocationRecord::sign(
+            &root,
+            peer_pub,
+            1,
+            1_700_000_000_000,
+            "kicked".to_string(),
+        )
+        .unwrap();
+        app_state
+            .governance
+            .merge_snapshot(GovernanceSnapshot {
+                revocations: vec![rev],
+                grants: Vec::new(),
+            })
+            .unwrap();
+        handler.refresh_governance_enforcement();
+
+        assert!(app_state.node_info_map.get(&peer_c).is_none());
+        assert!(!app_state.route_table.exists(&peer_c));
+
+        // 3. 被吊销 Peer-C 连续发送 MsgType::Ping（模拟 ~2s 后心跳回魂尝试）
+        let mut ping_pkt = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + 8,
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        ping_pkt.set_msg_type(MsgType::Ping);
+        ping_pkt.set_ttl(15);
+        ping_pkt.set_src_id(peer_c.into());
+        ping_pkt.set_dest_id(local_ip.into());
+        ping_pkt
+            .set_payload(&1_700_000_000_000i64.to_be_bytes())
+            .unwrap();
+        crypto.encrypt_in_place(&mut ping_pkt).unwrap();
+        handler
+            .next_handle(ping_pkt.into_buffer(), route_key, &writer)
+            .await;
+
+        assert!(
+            !app_state.route_table.exists(&peer_c),
+            "revoked peer Ping must never resurrect route_table entry"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                peer_sock.recv_from(&mut drain_buf)
+            )
+            .await
+            .is_err(),
+            "revoked peer Ping must not receive Pong"
+        );
+
+        // 4. 被吊销 Peer-C 发送 Turn / Broadcast / DnsQuery / DnsResponse / PunchReq 全部 100% 丢弃
+        for (msg_type, seq) in [(MsgType::Turn, 2), (MsgType::Broadcast, 3)] {
+            let pkt = encrypt_ipv4_turn_packet(&crypto, msg_type, peer_c, local_ip, seq);
+            handler.next_handle(pkt, route_key, &writer).await;
+        }
+        assert_eq!(
+            app_state
+                .traffic_stats
+                .get_traffic_info(&peer_c)
+                .unwrap()
+                .rx_bytes,
+            baseline_rx,
+            "revoked peer Turn and Broadcast packets must be dropped 100%"
+        );
+
+        let mut dns_q = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + 12,
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        dns_q.set_msg_type(MsgType::DnsQuery);
+        dns_q.set_ttl(15);
+        dns_q.set_src_id(peer_c.into());
+        dns_q.set_dest_id(local_ip.into());
+        dns_q.set_payload(&[1u8; 12]).unwrap();
+        crypto.encrypt_in_place(&mut dns_q).unwrap();
+        handler
+            .next_handle(dns_q.into_buffer(), route_key, &writer)
+            .await;
+        assert_eq!(
+            dns_bridge.queries.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let mut punch_pkt = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + NETWORK_HASH_LEN,
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        punch_pkt.set_msg_type(MsgType::PunchReq);
+        punch_pkt.set_ttl(1);
+        punch_pkt.set_src_id(peer_c.into());
+        punch_pkt.set_dest_id(local_ip.into());
+        punch_pkt
+            .set_payload(&network_punch_hash(&root.root_pub.0))
+            .unwrap();
+        crypto.encrypt_in_place(&mut punch_pkt).unwrap();
+        handler
+            .next_handle(punch_pkt.into_buffer(), route_key, &writer)
+            .await;
+        assert!(!app_state.route_table.exists(&peer_c));
+    }
+
+    #[tokio::test]
+    async fn unknown_peer_is_fail_closed_for_turn_broadcast_ping_and_dns() {
+        let root = crate::identity::NetworkRootFile::generate("unknown-fail-closed", None).unwrap();
+        let psk = root.network_psk().unwrap();
+        let crypto = PacketCrypto::from_network_secret(&root.root_pub.0, &psk, None).unwrap();
+        let local_ip = Ipv4Addr::new(10, 26, 0, 2);
+        let stranger = Ipv4Addr::new(10, 26, 0, 99);
+        let dns_bridge = Arc::new(CountingDnsBridge::new());
+        let caps = CapabilitySet::ALL;
+        let (handler, app_state, writer, _peer_sock, route_key, _tun_rx) =
+            build_test_inbound_handler(&root, local_ip, caps, Some(dns_bridge.clone())).await;
+
+        let mut ping_pkt = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + 8,
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        ping_pkt.set_msg_type(MsgType::Ping);
+        ping_pkt.set_ttl(15);
+        ping_pkt.set_src_id(stranger.into());
+        ping_pkt.set_dest_id(local_ip.into());
+        ping_pkt.set_payload(&[0u8; 8]).unwrap();
+        crypto.encrypt_in_place(&mut ping_pkt).unwrap();
+        handler
+            .next_handle(ping_pkt.into_buffer(), route_key, &writer)
+            .await;
+        assert!(!app_state.route_table.exists(&stranger));
+
+        let turn_pkt = encrypt_ipv4_turn_packet(&crypto, MsgType::Turn, stranger, local_ip, 10);
+        handler.next_handle(turn_pkt, route_key, &writer).await;
+        let bcast_pkt =
+            encrypt_ipv4_turn_packet(&crypto, MsgType::Broadcast, stranger, local_ip, 11);
+        handler.next_handle(bcast_pkt, route_key, &writer).await;
+        assert!(
+            app_state
+                .traffic_stats
+                .get_traffic_info(&stranger)
+                .is_none()
+        );
+
+        let mut dns_resp = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + 8,
+            crypto.encrypt_reserve(),
+        ))
+        .unwrap();
+        dns_resp.set_msg_type(MsgType::DnsResponse);
+        dns_resp.set_ttl(15);
+        dns_resp.set_src_id(stranger.into());
+        dns_resp.set_dest_id(local_ip.into());
+        dns_resp.set_payload(&[2u8; 8]).unwrap();
+        crypto.encrypt_in_place(&mut dns_resp).unwrap();
+        handler
+            .next_handle(dns_resp.into_buffer(), route_key, &writer)
+            .await;
+        assert_eq!(
+            dns_bridge
+                .responses
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

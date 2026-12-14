@@ -27,6 +27,11 @@ struct NodeInfoInner {
     by_pub: HashMap<[u8; 32], Ipv4Addr>,
 }
 
+pub(crate) struct RefreshCapsOutcome {
+    pub changed: bool,
+    pub revoked_ips: Vec<Ipv4Addr>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct NodeInfoMap {
     inner: Arc<RwLock<NodeInfoInner>>,
@@ -104,7 +109,7 @@ impl NodeInfoMap {
         &self,
         governance: &GovernanceState,
         consumer_trust: CapabilitySet,
-    ) -> bool {
+    ) -> RefreshCapsOutcome {
         let mut guard = self.inner.write();
         let mut changed = false;
         let revoked_ips: Vec<Ipv4Addr> = guard
@@ -113,9 +118,11 @@ impl NodeInfoMap {
             .filter(|node| governance.is_revoked(&node.node_pub.0))
             .map(|node| node.ip)
             .collect();
+        let mut purged_ips = Vec::with_capacity(revoked_ips.len());
         for ip in revoked_ips {
             if let Some(removed) = guard.by_ip.remove(&ip) {
                 Self::reindex_remove(&mut guard, &removed);
+                purged_ips.push(ip);
                 changed = true;
             }
         }
@@ -127,7 +134,10 @@ impl NodeInfoMap {
                 changed = true;
             }
         }
-        changed
+        RefreshCapsOutcome {
+            changed,
+            revoked_ips: purged_ips,
+        }
     }
 
     pub fn disallowed_relay_ips(&self) -> HashSet<Ipv4Addr> {

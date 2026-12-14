@@ -24,7 +24,7 @@ pub const MAX_DEVICE_ID_LEN: usize = 64;
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_VERSION_LEN: usize = 32;
 pub const MAX_MTU: u16 = 1500;
-pub const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:5353";
+pub const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:53530";
 
 /// A fixed overlay node address. Plain IPv4 values keep the historical
 /// configuration shape and use /24 when no prefix is provided.

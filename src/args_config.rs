@@ -32,7 +32,7 @@ pub struct GlobalSection {
     pub outbound_interface: Option<String>,
     pub mtu: Option<u16>,
     pub tunnel_addr: Option<Vec<SocketAddr>>,
-    /// 本地 `*.vnt` 权威 DNS 监听地址；默认 `127.0.0.1:5353`，填 `"off"` / `"none"` 关闭
+    /// 本地 `*.vnt` 权威 DNS 监听地址；默认 `127.0.0.1:53530`，填 `"off"` / `"none"` 关闭
     pub dns_listen: Option<String>,
     pub udp_stun: Option<Vec<String>>,
     pub tcp_stun: Option<Vec<String>>,
@@ -328,7 +328,7 @@ pub struct Args {
     /// 网络治理文件目录（存放 <root_pub>.gov.json，默认可执行文件同级 governance）
     #[clap(long)]
     pub governance_dir: Option<PathBuf>,
-    /// 本地 *.vnt DNS 监听地址（默认 127.0.0.1:5353，传 off 关闭）
+    /// 本地 *.vnt DNS 监听地址（默认 127.0.0.1:53530，传 off 关闭）
     #[clap(long)]
     pub dns_listen: Option<String>,
     /// 虚拟网卡名称（TUN 模式全网共享）
@@ -801,8 +801,8 @@ impl GlobalFileConfig {
 # 所有 TUN 网络共享的单张虚拟网卡名称
 tun_name = "gbox0"
 
-# 本地 *.vnt 权威 DNS 监听地址（默认 127.0.0.1:5353，设为 "off" 关闭）
-dns_listen = "127.0.0.1:5353"
+# 本地 *.vnt 权威 DNS 监听地址（默认 127.0.0.1:53530，设为 "off" 关闭）
+dns_listen = "127.0.0.1:53530"
 
 # P2P 隧道共享监听地址；IPv4 与 IPv6 最多各一个且必须使用相同端口
 # tunnel_addr = ["0.0.0.0:29873", "[::]:29873"]
@@ -900,6 +900,21 @@ device_mode = "tap"
         assert_eq!(
             kernel.global.dns_listen,
             Some("127.0.0.1:5354".parse().unwrap())
+        );
+
+        let default_toml = format!(
+            r#"
+[[networks]]
+network_name = "home"
+invite = "{inv_home}"
+"#,
+        );
+        let default_file: GlobalFileConfig = toml::from_str(&default_toml).unwrap();
+        let default_kernel =
+            build_kernel_config_from_args_and_file(None, Some(default_file)).unwrap();
+        assert_eq!(
+            default_kernel.global.dns_listen,
+            Some("127.0.0.1:53530".parse().unwrap())
         );
         assert_eq!(kernel.networks.len(), 2);
         assert_eq!(kernel.networks[0].network_name, "home");

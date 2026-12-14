@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V2.0（已完成阶段 1 复测闭环与阶段 2 单内核多网重构）
+版本: V2.2（阶段 2 全量 24 项真机实测完成：23 项通过，1 项定位高危 Bug `ISS-003` 待修复复测）
 最后更新: 2026-12-14
-基线提交: 阶段 2 单内核多网重构
+基线提交: 81add70（CI #49212925031）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -90,26 +90,85 @@
 
 ---
 
-## 3. 已知遗留问题与复测跟踪表
+## 3. 阶段 2 验证与回归基准（单内核多网、无服务器身份与冲突治理）
+
+> **验收基线**：提交 `81add70` / GitHub Actions Run `#49212925031`。全流程严守 K2P 仅用 `/tmp/gbox-test`（零闪存写入）及与生产 `vnt2_cli`（`tun0: 3.3.3.1 ↔ 3.3.3.2`）零干扰共存规范。
+
+### 3.1 产物、老 CPU 兼容性与 0 向下兼容拦截
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-CI-01** | 三端产物格式与体积回归 | K2P 静态体积 `< 3.5 MiB`（CI 实测 2.83 MiB）；Linux 产物在 Intel 3 代 `i5-3230M` 上正常启动、零 `SIGILL`；Android JNI 16KB 对齐 | CI `#49212925031` 4 Job 全绿（K2P `2,972,472 B` / 2.83 MiB，Linux `7,361,656 B` / 7.02 MiB，Android `4,769,768 B` / 4.55 MiB）；Linux CI 产物在 `i5-3230M` 全流程实跑零 `SIGILL` | **通过** |
+| **S2-CLI-01** | 旧版配置与参数硬拒绝（0 兼容） | 传入旧版 `-n / --network-code`、阶段 1 扁平 TOML 或未知键，均被 Clap / `deny_unknown_fields` 直接报错拒绝 | `-n` 报 `unexpected argument`；扁平 TOML 报 `unknown field 'ip', expected 'global' or 'networks'` | **通过** |
+| **S2-CLI-02** | 同内核重复挂载防呆 | `[global] + [[networks]]` 中放入两个相同 `root_pub` 的网络时，启动校验直接拦截报错 | 实测直接拦截：`duplicate virtual network root_pub in kernel` | **通过** |
+| **S2-CLI-03** | K2P 裁剪门禁与零闪存写入 | K2P 传 `--rtx` / `dynamic://https://...` 仍被拦截；全流程仅在 `/tmp/gbox-test` 运行，无 `logs/` 目录落盘 | K2P 均精准报错拦截；`/tmp/gbox-test` 全程无 `logs/` 目录，零闪存写入 | **通过** |
+
+### 3.2 无服务器密码学身份、确定性编址与一键入网
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-ID-01** | `gbox init` 身份生成与权限 | 生成 `node.key`（Ed25519 PKCS#8），文件权限严格为 `0600`，正确输出 `node_pub` | Linux 与 K2P 均生成 `node.key`，权限严格为 `0600`（`-rw-------`） | **通过** |
+| **S2-ID-02** | `gbox create` / `invite` 凭证签发 | 生成 `*.root.json`（权限 `0600`），输出 `gbox://join?v=2&p=...`（无二维码残留）；自动派生 `100.64.0.0~100.123.255.255` 内专属 `/24` 与独立 RFC 4193 ULA `/64`（无 `fd76:6e74::/96`） | 生成 `0600` 根密钥与纯 URI；自动派生 `neta`（`100.110.98.0/24` + `fd88:7024:24f4:1::/64`）与 `netb`（`100.97.24.0/24` + `fd9a:4b52:60b5:1::/64`） | **通过** |
+| **S2-ID-03** | 无手工 `--ip` 一键入网与重启不漂移 | K2P 与 Linux 均用 `gbox join`（不填 `--ip`）加入同一网络，自动算出同 `/24` 下不同固定 IP 并互通；重启进程后双端虚拟 IP 与 ULA 完全不变 | K2P 自动得 `.175`/`.152`，Linux 自动得 `.7`/`.199`；重启 Linux 进程后双网 IP 与映射段 100% 不漂移 | **通过** |
+| **S2-ID-04** | 手动 `--ip` 优先级覆盖 | 显式配置 `ip = "100.64.x.200/24"` 时覆盖确定性派生结果并正常互通 | Linux 在 `tapa` 指定 `100.110.98.200/24` 成功覆盖默认 `.7`，K2P ping **3/3 零丢包**（avg 20.7 ms） | **通过** |
+| **S2-ID-05** | 伪造/错误密钥拒收 | 篡改 `network_psk` 或 `root_pub` 后尝试连接锚点，握手与数据面 AEAD 均被直接丢弃，无法互通 | 篡改 `network_psk_b64` 后以 `100.110.98.201/24` 连接 K2P，实测 **3/3 100% 丢包**，握手与密文被直接拒收 | **通过** |
+
+### 3.3 单内核多虚拟网络并发与默认严格隔离
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-MULTI-01** | 单进程双 TUN 共享单网卡 + 单端口复用 | K2P 与 Linux 单一 `gbox` 进程同时在线 Net-A 与 Net-B（均 `tun` 模式）：共用唯一 `gbox0`（同时挂两个 `/24` 与两个 ULA `/64`）、共用唯一 `tunnel_addr` 端口，Net-A 与 Net-B 各自互通 0% 丢包 | 双端共用唯一 `gbox0` 与端口 `29973`；K2P 挂双 IPv4+双 ULA `/64`，ping Linux `neta` **3/3 零丢包（11.6 ms）**、ping `netb` **3/3 零丢包（15.2 ms）** | **通过** |
+| **S2-MULTI-02** | 单 TUN 多网 `pref_src` 路由核验 | `ip route show dev gbox0` 中，Net-A 与 Net-B 各自的远端子网/映射路由均显式绑定 `src <对应网络本机IP>`，无选源错位 | 实测两条路由分别绑定 `100.124.41.0/24 ... src 100.110.98.7` 与 `100.125.72.0/24 ... src 100.97.24.199` | **通过** |
+| **S2-MULTI-03** | TUN 跨网默认严格隔离 | 在 Linux 上执行 `ping -I <Net-A本机IP> <Net-B对端IP>` 尝试跨网发包，必须 100% 拦截/丢包，验证 `TunDispatchTable` 严格不串网 | `ping -I 100.110.98.7 100.97.24.152` 实测 **3/3 100% 丢包拦截** | **通过** |
+| **S2-MULTI-04** | 多 TAP 独立网卡 + TUN/TAP 混合隔离 | 同一进程并发挂载 TAP-A 与 TAP-B（或混合 1 TUN + 2 TAP）：各自创建独立网卡（`gboxtap-<short>`）与独立 MAC，各自 ARP 邻居学习与通信正常，跨网卡 0 ARP/广播串台 | 单进程并发拉起 `gboxtapA`/`gboxtapB` 独立网卡与 MAC，K2P ping 双网均 **3/3 零丢包**（20.7 ms / 14.1 ms），双端 `ip neigh` 各自仅学到本网段 MAC，0 ARP 串台 | **通过** |
+
+### 3.4 5 项原子能力集与按网独立授权、秒级撤销回退
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-CAP-01** | 默认最小权限与交集规则（`Offer ∩ Grant ∩ Trust`） | 未经 `gbox grant` 签发时，普通节点即使本机 `offer` 了 `subnet_export` / `remote_dns`，对端也无法消费（默认仅 `l3_mesh` 生效） | K2P 已 `offer` `subnet_export`/`remote_dns`，但未 `grant` 前 Linux `ip route` 无任何 `100.124.x.0/24` 路由 | **通过** |
+| **S2-CAP-02** | 按虚拟网络独立授权隔离 | 同一台 K2P 同时在 Net-A、Net-B 在线，仅在 Net-A 签发 `subnet_export` + `remote_dns`：验证 Net-A 可访问子网与代解析，Net-B 均被拒绝 | 仅 `grant` Net-A 后 Linux 仅下发 `100.124.41.0/24`（Net-A），Net-B 保持零暴露 | **通过** |
+| **S2-CAP-03** | 在线热撤销与秒级回退 | 运行中通过 `gbox grant` 撤销 K2P 在 Net-A 的 `subnet_export`（或 `l3_mesh`），经 1s 轮询 / `SIGHUP` + Gossip 广播后，`< 2s` 内 Linux 自动移除对应子网路由并阻断流量；重新授予后自动恢复 | 撤销 `subnet_export` + `SIGHUP` 后 2s 内 `100.124.41.0/24` 自动删除（Net-B 零受影响）；重新 `grant` 后 2s 内自动恢复 | **通过** |
+
+### 3.5 Gossip 吊销踢人（含 3 节点不中断验证）
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-GOV-01** | 踢人秒级断联且禁重连 | 借助 Linux `ip netns` 拉起第 3 节点（Node-C）；创建者执行 `gbox revoke` 吊销 Node-C 后，`< 2s` 内 Node-C 双向业务流量中断，且重启 Node-C 后无法再通过握手重新入网 | **复现高危漏洞 (`ISS-003`)**：`revoke` 后 `seq=1/2` 丢包，但 `seq=3` 又恢复 ping 通。根因：`inbound.rs` 中 `MsgType::Ping` 无条件 `add_probe_route` 重建被踢节点路由，且 `MsgType::Turn`/`Broadcast` 对未知 `src_ip` 采用 `is_none_or`（Fail-Open）放行 | **失败（待修复复测 `ISS-003`）** |
+| **S2-GOV-02** | 踢人不影响同网其余节点 | 踢掉 Node-C 全过程中，K2P ↔ Linux 主节点持续 `ping` 0 丢包、不断连、无需更换任何密钥 | 全程 K2P ping Linux `100.110.98.7` **3/3 零丢包（avg 12.4 ms）**，无需更换密钥 | **通过** |
+
+### 3.6 物理子网冲突自动 NAT 与 `*.vnt` 本地 DNS
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-NAT-01** | 物理子网撞车零配置自动映射 | K2P 暴露 `10.10.10.0/24`，Linux 不配置手工 `--subnet-mapping`：自动检测与 `wlan0` 冲突，从 `100.124.0.0/14` 分配无冲突映射段并下发带 `src` 路由；本机 `wlan0` 访问 `10.10.10.1` 不受影响，同时 `ping <100.124.x.1>` 经隧道 NAT 透明直达 K2P（0% 丢包） | 自动分配 `100.124.41.0/24`，`ping 100.124.41.1` **3/3 零丢包（avg 0.57 ms）**，同时本机 `ping 10.10.10.1` **2/2 零丢包** | **通过** |
+| **S2-NAT-02** | 双网同时暴露相同子网并发访问 | Net-A 与 Net-B 同时暴露 `10.10.10.0/24`，Linux 自动分配两个互不相交的 `100.124.x.0/24` 与 `100.124.y.0/24`，两边可同时 ping 通不打架 | 自动分配 `100.124.41.0/24` 与 `100.125.72.0/24`，双网并发 ping 均 **2/2 零丢包（0.40 ms / 0.39 ms）** | **通过** |
+| **S2-DNS-01** | `*.vnt` 权威直答、多网同名消歧与防泄漏 | 向本地 DNS 监听口查询：单网唯一设备 `<dev>.vnt` 返回正确 `A`（及 `AAAA`）；两网存在同名设备时必须以 `<dev>.<netA>.vnt` / `<dev>.<netB>.vnt` 消歧；未知 `notexist.vnt` 必返 `NXDOMAIN`（永不出公网） | 改绑 `127.0.0.1:15353` 实测通过：`pc-a.vnt` 返 `A+AAAA`；同名 `k2p.vnt` 返 `NXDOMAIN`，`k2p.neta.vnt`/`k2p.netb.vnt` 各自精准返回；`notexist.vnt` 返 `NXDOMAIN`。（注：默认端口 `5353` 与 Linux mDNS 冲突，见 `ISS-004`） | **通过（端口优化见 `ISS-004`）** |
+| **S2-DNS-02** | `lan_hosts` 冲突映射联动 & `REMOTE_DNS` 转发 | 1) 配置 `lan_hosts = { router = "10.10.10.1" }`，DNS 查询该主机名时自动返回映射后的 `100.124.x.1`；2) 配置 `private_dns_suffixes = ["home.lan"]` 转发给带 `remote_dns` 能力的 K2P 代解析成功；撤销 `remote_dns` 后立即回退 `SERVFAIL` | `router.neta.vnt` / `router.k2p.neta.vnt` 返回 `100.124.41.1`，`router.netb.vnt` 返回 `100.125.72.1`；有 `remote_dns` 时转发由 K2P 应答，撤销后 2s 内立即回退 `SERVFAIL` | **通过** |
+
+### 3.7 稳定性、全局锁、共存与优雅退服
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2-LIFE-01** | 全局单实例守护锁 & `SIGHUP` 热重载 | 同机起第二个 `gbox` 进程被全局守护锁拦截；对运行中进程发 `SIGHUP` 热加载治理文件时现有隧道零断流 | 同机双启拦截：`another client instance holds vnt-c477d223d404611e`；`SIGHUP` 触发热重载时现有隧道零断流 | **通过** |
+| **S2-LIFE-02** | 生产 VNT 共存、`SIGTERM` 退服与零残留清理 | 全程生产 `vnt2_cli`（`tun0: 3.3.3.1 ↔ 3.3.3.2`）零丢包；双端 `kill -TERM` 2 秒内销毁 `gbox0`/所有 `gboxtap-*`、清空全部系统路由与端口；清空 `/tmp/gbox-test` 后 K2P 闪存零残留 | TUN（`gbox0`/29973/15353）与 TAP（`gboxtapA`/`gboxtapB`/29974）均在 `SIGTERM` 后 2s 内彻底销毁；K2P `/tmp/gbox-test` 与本机 `/tmp/gbox-s2` 已清空，生产 `vnt2_cli`（`3.3.3.1`）**2/2 零丢包** | **通过** |
+
+---
+
+## 4. 已知遗留问题与复测跟踪表
 
 | 问题编号 | 归属阶段 | 现象与根因 | 修复要求与复测标准 | 当前状态 |
 | :--- | :---: | :--- | :--- | :---: |
 | **ISS-001** | 阶段 1 | GitHub Actions 编出的 `gbox-linux-x86_64-musl` 在 Intel 3 代 `i5-3230M` 上触发 `SIGILL`（退出码 132），崩溃于 `ring` 的 BMI1 `andn` 指令 | `.cargo/config.toml` 增加 `-C target-cpu=x86-64`，CI 设置 `CFLAGS=-march=x86-64` 并加 `objdump` 检查；已在 `CI #49132496174` 下载产物于 `i5-3230M` 复测零 `SIGILL` 启动与退服通过 | **已关闭（真机复测通过）** |
 | **ISS-002** | 阶段 1 / 阶段 2 | K2P 正常分配虚拟 IPv6，但 Linux 测试机虚拟网卡未出现 IPv6 地址 | 已确认根因为宿主 Arch Linux `sysctl net.ipv6.conf.*.disable_ipv6=1` 禁用了 IPv6（非代码缺陷）；同时阶段 2 已将地址族全面升级为每网络独立 RFC 4193 ULA `/64` | **已定位关闭（非代码问题）** |
+| **ISS-003** | 阶段 2（高危安全） | `gbox revoke` 踢出 Node-C 后，前 2 个包丢包生效，但 2 秒后 Node-C 发来 `MsgType::Ping` 经 `add_probe_route` 重新写入路由表，且 `MsgType::Turn`/`Broadcast` 对 `node_info_map` 缺失节点采用 `is_none_or`（Fail-Open）放行，导致被踢节点“回魂”恢复互通 | 1) 业务包（`Turn`/`Broadcast`/中继转发）与 `Ping`/`Pong` 改为 **Fail-Closed**：`src_ip` 必须在 `node_info_map` 存在已验签节点且未被吊销，否则一律丢弃且禁止 `add_probe_route`；2) 补充单测覆盖“吊销后收到 Ping+Turn 不回魂”；3) 真机复测 `S2-GOV-01` 全程 100% 丢包且重启禁重连即关闭 | **待修复复测** |
+| **ISS-004** | 阶段 2（体验优化） | Linux 桌面默认 `dns_listen = "127.0.0.1:5353"` 与 `avahi-daemon`/`systemd-resolved` 的 mDNS（`0.0.0.0:5353`）端口冲突，启动报 `Address in use` | 将默认 `dns_listen` 调整为 `127.0.0.1:53530`，同步更新暴露面文档、示例配置与单测 | **待修复复测** |
 
 ---
 
-## 4. 后续阶段回归验证预留骨架（随进度增量填充）
+## 5. 后续阶段回归验证预留骨架（随进度增量填充）
 
 > 每完成一个阶段，将对应的**具体验证命令、预期指标与实测证据**补充至对应小节，同时全量回归前面所有已通过项。
-
-### 阶段 2：单内核多虚拟网络、无服务器身份与冲突治理（代码已实现，待真机端到端验收）
-* `S2-MULTI-01`：单 `gbox` 进程通过 `[global] + [[networks]]` 同时在线至少 2 个 TUN 虚拟网络（共享同一三层虚网卡、共享 `tunnel_addr` 复用），双网均互通且跨网默认严格隔离（互不可达），`ip route` 带独立 `src <local_v4>` 首选源地址。
-* `S2-MULTI-02`：Linux/OpenWrt 同时开启 2 个 TAP 虚拟网络，验证各自独占独立 TAP 网卡（`gboxtap-<short>`），ARP 广播域 100% 物理隔离不串台。
-* `S2-ID-01`：无中心服务端下通过 `gbox init` / `gbox create` / `gbox join "gbox://join?v=2&p=..."` 一键入网（不渲染终端二维码）；校验基于身份确定性推导虚拟 IP（`100.64.0.0~100.123.255.255` 专属 `/24` + RFC 4193 ULA `/64`，较小/较大 `node_pub` 探针顺延）且重启不漂移。
-* `S2-ID-02`：创建者通过 `gbox revoke` 签发 `.gov.json` 并经 `SIGHUP`/1s 热加载与 Gossip 广播踢出指定节点，验证被踢节点秒级失联、其余节点不断连且无需换密钥。
-* `S2-CAP-01`：5 项原子能力（`public_egress`/`l3_mesh`/`subnet_export`/`anchor_relay`/`remote_dns`）按 `Offer ∩ Grant ∩ ConsumerTrust` 独立授权；通过 `gbox grant` 在线撤销后对端秒级感知回退。
-* `S2-NAT-01`：2 个并行虚拟网络均暴露相同物理子网（如 `192.168.1.0/24`）或与本机物理网卡冲突时，自动在 `100.124.0.0/14` 冲突映射池分配不相交网段并下发 `src <local_v4>` 路由，同时验证本地 `127.0.0.1:5353` `*.vnt` 与 `<device>.<network_alias>.vnt` 解析（未知 `.vnt` 必返 `NXDOMAIN`）。
 
 ### 阶段 3：统一路由、三层 DNS/FakeIP 与 L4 代理出口（待执行）
 * `S3-ROUTE-01`：单进程并发跑通家庭 L3 内网（含 ICMP ping 与 `*.vnt` 直答）+ 外部 L4 代理（SS AEAD-2022 / VLESS / Trojan / Hysteria2）公网分流。

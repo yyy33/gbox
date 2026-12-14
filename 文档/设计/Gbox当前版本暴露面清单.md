@@ -37,7 +37,7 @@
 | :--- | :--- | :--- |
 | `--identity-file <path>` | 可执行文件同级 `node.key` | 本机唯一 Ed25519 节点身份密钥 |
 | `--governance-dir <dir>` | 可执行文件同级 `governance/` | 存放 `<root_pub_hex>.gov.json` 的治理目录 |
-| `--dns-listen <addr\|off>` | `127.0.0.1:5353` | 本机权威 `*.vnt` 与私有后缀转解析监听口；传入 `off` / `none` 关闭 |
+| `--dns-listen <addr\|off>` | `127.0.0.1:53530` | 本机权威 `*.vnt` 与私有后缀转解析监听口；传入 `off` / `none` 关闭 |
 | `--tun-name <name>` | 系统默认 | TUN 模式下全内核所有虚拟网络共享的唯一三层虚拟网卡名 |
 | `--outbound-interface <iface>` | 不绑定 | P2P 对外通信物理出口网卡 |
 | `--mtu <u16>` | `1400` / 平台默认 | 全局共享 MTU |
@@ -59,7 +59,7 @@
 identity_file = "./node.key"
 governance_dir = "./governance"
 tun_name = "gbox0"
-dns_listen = "127.0.0.1:5353" # 设 "off" 关闭
+dns_listen = "127.0.0.1:53530" # 设 "off" 关闭
 tunnel_addr = ["0.0.0.0:29873", "[::]:29873"]
 # outbound_interface = "eth0"
 # mtu = 1400
@@ -98,7 +98,7 @@ device_mode = "tap"                # Linux/OpenWrt 自动创建独立 TAP 接口
 | 类别 | 标识 / 路径 | 语义与权限约束 |
 | :--- | :--- | :--- |
 | **P2P 复用端口** | `global.tunnel_addr`（UDP + TCP 同端口，默认双栈随机端口） | 数据面 AEAD 包头（24B）绑定 8 字节 `network_tag`，打洞/握手使用 16 字节 domain-separated `network_punch_hash` |
-| **本地权威 DNS** | `global.dns_listen`（默认 `127.0.0.1:5353` UDP） | 本机自研无上游泄漏响应器：权威直答 `<device>.vnt` / `<device>.<network_alias>.vnt`（A+AAAA），若命中冲突映射则自动返回 `100.124.0.0/14` 映射地址；未知 `.vnt` 必返 `NXDOMAIN`；命中 `private_dns_suffixes` 经具备 `REMOTE_DNS` 能力的对等节点隧道转发 |
+| **本地权威 DNS** | `global.dns_listen`（默认 `127.0.0.1:53530` UDP） | 本机自研无上游泄漏响应器：权威直答 `<device>.vnt` / `<device>.<network_alias>.vnt`（A+AAAA），若命中冲突映射则自动返回 `100.124.0.0/14` 映射地址；未知 `.vnt` 必返 `NXDOMAIN`；命中 `private_dns_suffixes` 经具备 `REMOTE_DNS` 能力的对等节点隧道转发 |
 | **单实例守护锁** | 基于 `SHA-256(device_id + "\0" + "gbox-daemon")` 派生的 `vnt-<16hex>`（Linux 抽象命名空间 Unix Socket / 其它 Unix 临时目录 `flock` 锁文件） | 全局进程级互斥（同一内核统一承载所有网络，禁止双实例争抢同一隧道口与网卡） |
 | **身份与根密钥** | `node.key`（PKCS#8 Ed25519）/ `*.root.json` | Unix 上创建时强制 `0600` 权限 |
 | **去中心化治理文件** | `<governance_dir>/<root_pub_hex>.gov.json` | 仅包含经 `root_pub` 签名的 `RevocationRecord` 与 `CapabilityGrantRecord`；守护进程支持 **1s mtime 轮询热加载**、**`SIGHUP` 立即重载** 及 **Gossip 广播同步** |

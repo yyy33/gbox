@@ -279,13 +279,17 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetNetwork<'local>(
                 guard.current_network().await
             })?;
 
+            let ipv6_route = network
+                .ipv6_network()
+                .map(|net| net.to_string())
+                .unwrap_or_default();
             let response_json = serde_json::json!({
                 "success": true,
                 "ip": network.ip.to_string(),
                 "prefix_len": network.prefix_len,
-                "virtual_ipv6": vnt_core::virtual_ipv6::address(network.ip).to_string(),
-                "virtual_ipv6_prefix_len": vnt_core::virtual_ipv6::PREFIX_LEN,
-                "virtual_ipv6_route": vnt_core::virtual_ipv6::ROUTE,
+                "virtual_ipv6": network.ipv6.map(|ip| ip.to_string()).unwrap_or_default(),
+                "virtual_ipv6_prefix_len": network.ipv6_prefix_len,
+                "virtual_ipv6_route": ipv6_route,
                 "gateway": network.gateway.map(|gateway| gateway.to_string()),
                 "broadcast": network.broadcast.to_string(),
             });
@@ -436,7 +440,8 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeNextEvent<'local>(
                             "event": "changed",
                             "change": {
                                 "config": {
-                                    "network_code": change.config.network_code,
+                                    "network_name": change.config.network_name,
+                                    "root_pub": change.config.root_pub.map(|id| id.to_b64()),
                                     "device_id": change.config.device_id,
                                     "device_name": change.config.device_name,
                                     "ip": change.config.ip.as_ref().map(ToString::to_string),
@@ -819,12 +824,16 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetNetwork<'local>(
                 .context("Invalid API handle")?;
 
             if let Some(network) = api.network() {
+                let ipv6_route = network
+                    .ipv6_network()
+                    .map(|net| net.to_string())
+                    .unwrap_or_default();
                 let json = serde_json::json!({
                     "ip": network.ip.to_string(),
                     "prefix_len": network.prefix_len,
-                "virtual_ipv6": vnt_core::virtual_ipv6::address(network.ip).to_string(),
-                "virtual_ipv6_prefix_len": vnt_core::virtual_ipv6::PREFIX_LEN,
-                "virtual_ipv6_route": vnt_core::virtual_ipv6::ROUTE,
+                    "virtual_ipv6": network.ipv6.map(|ip| ip.to_string()).unwrap_or_default(),
+                    "virtual_ipv6_prefix_len": network.ipv6_prefix_len,
+                    "virtual_ipv6_route": ipv6_route,
                     "gateway": network.gateway.map(|gateway| gateway.to_string()),
                     "broadcast": network.broadcast.to_string(),
                 });
@@ -1165,6 +1174,7 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetTrafficInfo<'local>(
 /// 从JSON字符串解析配置。
 fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct ConfigJson {
         #[serde(default)]
         peer_address: Vec<String>,
@@ -1173,7 +1183,19 @@ fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
         #[serde(default)]
         punch_model: Vec<String>,
         #[serde(default)]
-        network_code: String,
+        network_name: String,
+        #[serde(default)]
+        root_pub: Option<String>,
+        #[serde(default)]
+        network_psk: Option<String>,
+        #[serde(default)]
+        root_key_file: Option<std::path::PathBuf>,
+        #[serde(default)]
+        invite: Option<String>,
+        #[serde(default)]
+        identity_file: Option<std::path::PathBuf>,
+        #[serde(default)]
+        governance_dir: Option<std::path::PathBuf>,
         #[serde(default)]
         device_id: Option<String>,
         #[serde(default)]
@@ -1185,7 +1207,19 @@ fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
         #[serde(default)]
         ip: Option<VirtualIp>,
         #[serde(default)]
+        ula_prefix: Option<ipnet::Ipv6Net>,
+        #[serde(default)]
         password: Option<String>,
+        #[serde(default)]
+        offer_capabilities: Option<Vec<String>>,
+        #[serde(default)]
+        accept_capabilities: Option<Vec<String>>,
+        #[serde(default)]
+        auto_conflict_nat: Option<bool>,
+        #[serde(default)]
+        private_dns_suffixes: Vec<String>,
+        #[serde(default)]
+        lan_hosts: std::collections::HashMap<String, std::net::Ipv4Addr>,
         #[serde(default)]
         no_punch: bool,
         #[serde(default)]
@@ -1227,6 +1261,29 @@ fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
     }
 
     let cfg: ConfigJson = serde_json::from_str(json_str)?;
+
+    let root_pub = cfg
+        .root_pub
+        .as_deref()
+        .map(vnt_core::identity::NetworkId::from_hex_or_b64)
+        .transpose()?;
+    let network_psk = cfg
+        .network_psk
+        .as_deref()
+        .map(vnt_core::identity::decode_psk)
+        .transpose()?;
+    let offer_capabilities = match &cfg.offer_capabilities {
+        Some(list) => {
+            vnt_core::capabilities::CapabilitySet::from_name_list(list.iter().map(String::as_str))?
+        }
+        None => vnt_core::capabilities::CapabilitySet::DEFAULT_OFFER,
+    };
+    let accept_capabilities = match &cfg.accept_capabilities {
+        Some(list) => {
+            vnt_core::capabilities::CapabilitySet::from_name_list(list.iter().map(String::as_str))?
+        }
+        None => vnt_core::capabilities::CapabilitySet::DEFAULT_TRUST,
+    };
 
     let peer_address: Vec<PeerAddress> = cfg
         .peer_address
@@ -1308,12 +1365,24 @@ fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
         );
     }
 
-    let config = Config {
+    let mut config = Config {
         peer_address,
         turn,
         punch_model,
-        network_code: cfg.network_code,
+        network_name: cfg.network_name,
+        root_pub,
+        network_psk,
+        root_key_file: cfg.root_key_file,
+        invite: cfg.invite,
+        identity_file: cfg.identity_file,
+        governance_dir: cfg.governance_dir,
         ip: cfg.ip,
+        ula_prefix: cfg.ula_prefix,
+        offer_capabilities,
+        accept_capabilities,
+        auto_conflict_nat: cfg.auto_conflict_nat.unwrap_or(true),
+        private_dns_suffixes: cfg.private_dns_suffixes,
+        lan_hosts: cfg.lan_hosts,
         no_punch: cfg.no_punch,
         no_broadcast: cfg.no_broadcast,
         rtx: cfg.rtx,
@@ -1339,6 +1408,7 @@ fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
         tunnel_addr: cfg.tunnel_addr,
         event_script: cfg.event_script,
     };
+    config.normalize()?;
     Ok(config)
 }
 
@@ -1452,15 +1522,30 @@ mod tests {
         assert_eq!(result.unwrap_err(), "kaboom");
     }
 
+    fn sample_invite() -> String {
+        vnt_core::identity::NetworkRootFile::generate("test", None)
+            .unwrap()
+            .to_invite(Vec::new())
+            .unwrap()
+            .to_uri()
+            .unwrap()
+    }
+
+    #[test]
+    fn rejects_legacy_network_code_field() {
+        assert!(parse_config_from_json(r#"{"network_code":"test"}"#).is_err());
+    }
+
     #[test]
     fn parses_peer_addresses_from_json() {
-        let config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let inv = sample_invite();
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/24",
                 "peer_address":["127.0.0.1:30001","udp://127.0.0.1:30002","dynamic://peers.example.com"]
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(config.peer_address.len(), 3);
         assert_eq!(config.peer_address[0].to_string(), "127.0.0.1:30001");
@@ -1474,41 +1559,43 @@ mod tests {
 
     #[test]
     fn parses_cidr_and_plain_ip_default() {
-        let config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let inv = sample_invite();
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/20"
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(config.ip.unwrap().to_string(), "10.26.0.2/20");
         assert!(config.check().is_ok());
 
-        let config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2"
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(config.ip.unwrap().to_string(), "10.26.0.2/24");
     }
 
     #[test]
-    fn rejects_json_without_virtual_ip() {
-        let config = parse_config_from_json(r#"{"network_code":"test"}"#).unwrap();
+    fn rejects_json_without_identity_or_ip() {
+        let config = parse_config_from_json(r#"{"network_name":"test"}"#).unwrap();
         assert!(config.check().is_err());
     }
 
     #[test]
     fn parses_tunnel_addresses_from_json() {
-        let mut config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let inv = sample_invite();
+        let mut config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/24",
                 "tunnel_addr":["192.168.1.10:29873","[2001:db8::10]:29873"]
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(config.tunnel_addr.len(), 2);
         config.normalize().unwrap();
@@ -1516,26 +1603,28 @@ mod tests {
 
     #[test]
     fn parses_broadcast_switch_from_json() {
-        let config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let inv = sample_invite();
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/24",
                 "no_broadcast":true
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert!(config.no_broadcast);
     }
 
     #[test]
     fn parses_turn_rules_from_json() {
-        let config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let inv = sample_invite();
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/24",
                 "turn":["10.26.0.0/16,10.26.0.2","10.26.1.9,10.26.0.3"]
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(config.turn.len(), 2);
         assert_eq!(config.turn[0].to_string(), "10.26.0.0/16,10.26.0.2");
@@ -1544,13 +1633,14 @@ mod tests {
 
     #[test]
     fn parses_punch_model_rules_from_json() {
-        let config = parse_config_from_json(
-            r#"{
-                "network_code":"test-net",
+        let inv = sample_invite();
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/24",
                 "punch_model":["10.26.0.2,IPv4Udp","10.26.1.0/24,IPv4Tcp,IPv6Udp"]
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(config.punch_model.len(), 2);
         assert_eq!(config.punch_model[0].to_string(), "10.26.0.2,IPv4Udp");
@@ -1562,15 +1652,16 @@ mod tests {
 
     #[test]
     fn parses_exit_subnet_mapping_from_json() {
-        let mut config = parse_config_from_json(
-            r#"{
-                "network_code":"test",
+        let inv = sample_invite();
+        let mut config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
                 "ip":"10.26.0.2/24",
                 "output":["192.168.1.0/24"],
                 "subnet_mapping":["192.168.2.2/32,192.168.1.3/32"],
                 "auto_sync_subnet":true
-            }"#,
-        )
+            }}"#,
+        ))
         .unwrap();
         assert_eq!(
             config.subnet_mapping[0].to_string(),
@@ -1578,5 +1669,27 @@ mod tests {
         );
         assert!(config.auto_sync_subnet);
         config.normalize().unwrap();
+    }
+
+    #[test]
+    fn parses_stage2_capabilities_and_dns_options() {
+        let inv = sample_invite();
+        let config = parse_config_from_json(&format!(
+            r#"{{
+                "invite":"{inv}",
+                "offer_capabilities":["l3_mesh","remote_dns"],
+                "accept_capabilities":["all"],
+                "auto_conflict_nat":false,
+                "private_dns_suffixes":["home.lan"]
+            }}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            config.offer_capabilities,
+            vnt_core::capabilities::CapabilitySet::L3_MESH
+                .union(vnt_core::capabilities::CapabilitySet::REMOTE_DNS)
+        );
+        assert!(!config.auto_conflict_nat);
+        assert_eq!(config.private_dns_suffixes, vec!["home.lan"]);
     }
 }

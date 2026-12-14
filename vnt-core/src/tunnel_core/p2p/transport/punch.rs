@@ -3,7 +3,7 @@ use crate::context::config::{PunchRule, allow_punch, punch_model_for};
 use crate::context::nat::PunchBackoff;
 use crate::crypto::PacketCrypto;
 use crate::protocol::client_message::{
-    NETWORK_CODE_HASH_LEN, NodeIdentityTemplate, PunchInfo, network_code_hash,
+    NETWORK_HASH_LEN, NodeIdentityTemplate, PunchInfo, network_punch_hash,
 };
 use crate::protocol::ip_packet_protocol::{HEAD_LENGTH, MsgType, NetPacket};
 use crate::protocol::transmission::TransmissionBytes;
@@ -68,7 +68,7 @@ pub struct NatPuncher {
     packet_crypto: PacketCrypto,
     limiter: PunchLimiter,
     policy: RuntimePolicyStore,
-    network_code_hash: [u8; NETWORK_CODE_HASH_LEN],
+    network_hash: [u8; NETWORK_HASH_LEN],
 }
 
 impl NatPuncher {
@@ -87,7 +87,7 @@ impl NatPuncher {
             packet_crypto,
             limiter: PunchLimiter::default(),
             policy,
-            network_code_hash: network_code_hash(&identity.network_code),
+            network_hash: network_punch_hash(&identity.root_pub.0),
         }
     }
     pub fn punch(
@@ -175,7 +175,7 @@ impl NatPuncher {
             bail!("not ip");
         };
         let packet_crypto = self.packet_crypto.clone();
-        let network_code_hash = self.network_code_hash;
+        let network_hash = self.network_hash;
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(time) = time {
@@ -188,7 +188,7 @@ impl NatPuncher {
                 punch_info,
                 punch_model,
                 packet_crypto,
-                network_code_hash,
+                network_hash,
             )
             .await
             {
@@ -205,9 +205,9 @@ async fn punch_now(
     nat_info: PunchInfo,
     punch_model: PunchModel,
     packet_crypto: PacketCrypto,
-    network_code_hash: [u8; NETWORK_CODE_HASH_LEN],
+    network_hash: [u8; NETWORK_HASH_LEN],
 ) -> anyhow::Result<()> {
-    let packet = build_punch_request(src_ip, dest_ip, &packet_crypto, network_code_hash)?;
+    let packet = build_punch_request(src_ip, dest_ip, &packet_crypto, network_hash)?;
     let buf = packet.into_buffer().into_bytes().freeze();
     let punch_info = rustp2p_core::punch::PunchInfo::new(punch_model, nat_info.nat_info);
     puncher
@@ -220,17 +220,17 @@ fn build_punch_request(
     src_ip: Ipv4Addr,
     dest_ip: Ipv4Addr,
     packet_crypto: &PacketCrypto,
-    network_code_hash: [u8; NETWORK_CODE_HASH_LEN],
+    network_hash: [u8; NETWORK_HASH_LEN],
 ) -> anyhow::Result<NetPacket<TransmissionBytes>> {
     let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
-        HEAD_LENGTH + network_code_hash.len(),
+        HEAD_LENGTH + network_hash.len(),
         packet_crypto.encrypt_reserve(),
     ))?;
     packet.set_msg_type(MsgType::PunchReq);
     packet.set_ttl(1);
     packet.set_src_id(src_ip.into());
     packet.set_dest_id(dest_ip.into());
-    packet.set_payload(&network_code_hash)?;
+    packet.set_payload(&network_hash)?;
     packet_crypto.encrypt_in_place(&mut packet)?;
     Ok(packet)
 }
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn current_punch_request_contains_only_the_16_byte_network_hash() {
         let crypto = PacketCrypto::new_from_str(None).unwrap();
-        let expected = network_code_hash("mesh-a");
+        let expected = network_punch_hash(&[0x42; 32]);
         let packet = build_punch_request(
             Ipv4Addr::new(10, 26, 0, 2),
             Ipv4Addr::new(10, 26, 0, 3),

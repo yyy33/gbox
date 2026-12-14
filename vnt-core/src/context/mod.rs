@@ -1,16 +1,19 @@
+use crate::capabilities::CapabilitySet;
 use crate::context::config::{Config, punch_model_for};
 use crate::context::nat::{MyNatInfo, PunchBackoff};
+use crate::governance::GovernanceState;
+use crate::identity::NetworkId;
 use crate::nat::SubnetExternalRoute;
 use crate::protocol::client_message::PunchInfo;
 use crate::tunnel_core::p2p::node_info::NodeInfoMap;
 use crate::tunnel_core::p2p::route_table::RouteTable;
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use parking_lot::{Mutex, RwLock};
 use rustp2p_core::nat::NatInfo;
 use rustp2p_core::route_table::RouteKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 #[derive(Default)]
 struct PingStats {
@@ -287,7 +290,7 @@ impl PacketLossStats {
 pub mod config;
 pub(crate) mod nat;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct AppState {
     config: Arc<Mutex<Option<Box<Config>>>>,
     pub(crate) network: SharedNetworkAddr,
@@ -299,7 +302,43 @@ pub(crate) struct AppState {
     pub(crate) punch_backoff: PunchBackoff,
     pub(crate) packet_loss_stats: PacketLossStats,
     pub(crate) traffic_stats: TrafficStats,
+    pub(crate) governance: GovernanceState,
+    pub(crate) consumer_trust: Arc<RwLock<CapabilitySet>>,
     p2p_listen_addrs: Arc<Mutex<Vec<TunnelListenAddr>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            config: Arc::new(Mutex::new(None)),
+            network: SharedNetworkAddr::default(),
+            peer_map: PeerInfoMap::default(),
+            route_table: RouteTable::default(),
+            node_info_map: NodeInfoMap::default(),
+            subnet_route: SubnetExternalRoute::default(),
+            nat_info: MyNatInfo::default(),
+            punch_backoff: PunchBackoff::default(),
+            packet_loss_stats: PacketLossStats::default(),
+            traffic_stats: TrafficStats::default(),
+            governance: GovernanceState::new(NetworkId([0; 32]), None)
+                .expect("in-memory default governance state cannot fail"),
+            consumer_trust: Arc::new(RwLock::new(CapabilitySet::DEFAULT_TRUST)),
+            p2p_listen_addrs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl AppState {
+    pub(crate) fn with_governance(
+        governance: GovernanceState,
+        consumer_trust: CapabilitySet,
+    ) -> Self {
+        Self {
+            governance,
+            consumer_trust: Arc::new(RwLock::new(consumer_trust)),
+            ..Default::default()
+        }
+    }
 }
 
 /// A local P2P transport listener that was successfully bound at startup.
@@ -403,10 +442,29 @@ pub struct NetworkAddr {
     pub broadcast: Ipv4Addr,
     pub ip: Ipv4Addr,
     pub prefix_len: u8,
+    pub ipv6: Option<Ipv6Addr>,
+    pub ipv6_prefix_len: u8,
 }
 impl NetworkAddr {
+    pub fn with_ipv4(ip: Ipv4Addr, prefix_len: u8) -> Self {
+        let net = Ipv4Net::new_assert(ip, prefix_len);
+        Self {
+            gateway: None,
+            broadcast: net.broadcast(),
+            ip,
+            prefix_len,
+            ipv6: None,
+            ipv6_prefix_len: 64,
+        }
+    }
     pub fn network(&self) -> Ipv4Net {
         Ipv4Net::new_assert(self.ip, self.prefix_len)
+    }
+    pub fn ipv6_network(&self) -> Option<Ipv6Net> {
+        self.ipv6.map(|addr| {
+            let masked = Ipv6Net::new_assert(addr, self.ipv6_prefix_len).network();
+            Ipv6Net::new_assert(masked, self.ipv6_prefix_len)
+        })
     }
 }
 

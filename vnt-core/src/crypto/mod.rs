@@ -14,12 +14,14 @@ use crate::protocol::transmission::{ExtendEnd, ShrinkEnd};
 pub(crate) struct PacketCrypto {
     crypto: Option<Arc<chacha20_poly1305::PacketCrypto>>,
     plaintext_seq: Arc<AtomicU32>,
+    network_tag: [u8; crate::identity::NETWORK_TAG_LEN],
 }
 impl PacketCrypto {
     pub(crate) fn key_sign(s: &str) -> String {
         chacha20_poly1305::PacketCrypto::key_sign(s)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_from_str(s: Option<&str>) -> io::Result<Self> {
         let crypto = s
             .map(chacha20_poly1305::PacketCrypto::new_from_str)
@@ -28,7 +30,28 @@ impl PacketCrypto {
         Ok(Self {
             crypto,
             plaintext_seq: Arc::new(AtomicU32::new(rand::random())),
+            network_tag: [0u8; crate::identity::NETWORK_TAG_LEN],
         })
+    }
+
+    /// 使用网络根密钥与 network_psk（+ 可选二次口令）通过 HKDF-SHA256 派生 AEAD 加密器，并绑定网络标签。
+    pub(crate) fn from_network_secret(
+        root_pub: &[u8; crate::identity::NETWORK_ID_LEN],
+        network_psk: &[u8; crate::identity::NETWORK_PSK_LEN],
+        password: Option<&str>,
+    ) -> io::Result<Self> {
+        let key = crate::identity::derive_data_plane_key(root_pub, network_psk, password);
+        let crypto = Arc::new(chacha20_poly1305::PacketCrypto::new(key)?);
+        Ok(Self {
+            crypto: Some(crypto),
+            plaintext_seq: Arc::new(AtomicU32::new(rand::random())),
+            network_tag: crate::identity::network_tag(root_pub),
+        })
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn network_tag(&self) -> [u8; crate::identity::NETWORK_TAG_LEN] {
+        self.network_tag
     }
     pub(crate) fn encrypt_reserve(&self) -> usize {
         if self.crypto.is_some() { TAG_LEN } else { 0 }
@@ -45,6 +68,7 @@ impl PacketCrypto {
         &self,
         pkt: &mut NetPacket<B>,
     ) -> io::Result<()> {
+        pkt.set_network_tag(self.network_tag);
         if let Some(crypto) = self.crypto.as_ref() {
             pkt.source_buf_mut().extend_end(TAG_LEN);
             return crypto.encrypt_in_place(pkt);
@@ -67,6 +91,7 @@ impl PacketCrypto {
         &self,
         pkt: &mut NetPacket<B>,
     ) -> io::Result<()> {
+        pkt.set_network_tag(self.network_tag);
         if let Some(crypto) = self.crypto.as_ref() {
             pkt.source_buf_mut().extend_end(FEC_AUTH_TAG_LEN);
             crypto.authenticate_fec_in_place(pkt)?;

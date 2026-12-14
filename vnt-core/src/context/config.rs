@@ -1,22 +1,30 @@
+use crate::capabilities::CapabilitySet;
 use crate::crypto::PacketCrypto;
+use crate::identity::{
+    InvitePayload, NETWORK_PSK_LEN, NetworkId, NetworkRootFile, NodeKeypair, decode_psk,
+    derive_network_v4_prefix, derive_network_v6_ula, derive_node_v4_with_probe, derive_node_v6_ula,
+    encode_psk, normalize_network_name,
+};
 use crate::nat::{NetInput, SubnetMapping};
 use crate::port_mapping::PortMapping;
 use crate::utils::http_get;
 use anyhow::{anyhow, bail};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use rustp2p_core::punch::{PunchPolicy, PunchPolicySet};
 use rustp2p_core::route_table::Protocol;
 use rustp2p_core::socket::LocalInterface;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 
-pub const MAX_NETWORK_CODE_LEN: usize = 32;
+pub const MAX_NETWORK_NAME_LEN: usize = 32;
 pub const MAX_DEVICE_ID_LEN: usize = 64;
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_VERSION_LEN: usize = 32;
 pub const MAX_MTU: u16 = 1500;
+pub const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:5353";
 
 /// A fixed overlay node address. Plain IPv4 values keep the historical
 /// configuration shape and use /24 when no prefix is provided.
@@ -521,19 +529,72 @@ impl FromStr for DeviceMode {
     }
 }
 
+/// 单内核守护进程共享的全局配置（对应配置文件 `[global]` 段）。
+#[derive(Debug, Clone)]
+pub struct KernelGlobalConfig {
+    pub identity_file: Option<PathBuf>,
+    pub governance_dir: Option<PathBuf>,
+    pub tun_name: Option<String>,
+    pub outbound_interface: Option<String>,
+    pub mtu: Option<u16>,
+    pub tunnel_addr: Vec<SocketAddr>,
+    pub dns_listen: Option<SocketAddr>,
+    pub udp_stun: Vec<String>,
+    pub tcp_stun: Vec<String>,
+}
+
+impl Default for KernelGlobalConfig {
+    fn default() -> Self {
+        Self {
+            identity_file: None,
+            governance_dir: None,
+            tun_name: None,
+            outbound_interface: None,
+            mtu: None,
+            tunnel_addr: Vec::new(),
+            dns_listen: Some(
+                DEFAULT_DNS_LISTEN
+                    .parse()
+                    .expect("valid default dns_listen"),
+            ),
+            udp_stun: Vec::new(),
+            tcp_stun: Vec::new(),
+        }
+    }
+}
+
+/// 完整多虚拟网络守护配置（`[global]` + `[[networks]]`）。
 #[derive(Debug, Clone, Default)]
+pub struct KernelConfig {
+    pub global: KernelGlobalConfig,
+    pub networks: Vec<Config>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub peer_address: Vec<PeerAddress>,
     pub turn: Vec<TurnRule>,
     pub punch_model: Vec<PunchRule>,
-    pub network_code: String,
+    pub network_name: String,
+    pub root_pub: Option<NetworkId>,
+    pub network_psk: Option<[u8; NETWORK_PSK_LEN]>,
+    pub root_key_file: Option<PathBuf>,
+    pub invite: Option<String>,
+    pub identity_file: Option<PathBuf>,
+    pub governance_dir: Option<PathBuf>,
     pub device_id: String,
     pub device_name: String,
     pub tun_name: Option<String>,
     /// 绑定对外通信 Socket 的物理网卡名称。
     pub outbound_interface: Option<String>,
     pub ip: Option<VirtualIp>,
+    pub ula_prefix: Option<Ipv6Net>,
     pub password: Option<String>,
+    pub offer_capabilities: CapabilitySet,
+    pub accept_capabilities: CapabilitySet,
+    pub auto_conflict_nat: bool,
+    pub private_dns_suffixes: Vec<String>,
+    pub lan_hosts: HashMap<String, Ipv4Addr>,
     pub no_punch: bool,
     pub no_broadcast: bool,
     pub compress: bool,
@@ -555,25 +616,214 @@ pub struct Config {
     pub tcp_stun: Vec<String>,
     /// P2P 隧道监听地址；每个地址族最多一个地址，且必须使用同一端口。
     pub tunnel_addr: Vec<SocketAddr>,
-    /// 事件脚本路径/命令；网卡创建成功、掉线、重连成功、IP 变化时以参数方式调用
+    /// 事件脚本路径/命令；网卡创建成功时以参数方式调用
     pub event_script: Option<String>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            peer_address: Vec::new(),
+            turn: Vec::new(),
+            punch_model: Vec::new(),
+            network_name: String::new(),
+            root_pub: None,
+            network_psk: None,
+            root_key_file: None,
+            invite: None,
+            identity_file: None,
+            governance_dir: None,
+            device_id: String::new(),
+            device_name: String::new(),
+            tun_name: None,
+            outbound_interface: None,
+            ip: None,
+            ula_prefix: None,
+            password: None,
+            offer_capabilities: CapabilitySet::DEFAULT_OFFER,
+            accept_capabilities: CapabilitySet::DEFAULT_TRUST,
+            auto_conflict_nat: true,
+            private_dns_suffixes: Vec::new(),
+            lan_hosts: HashMap::new(),
+            no_punch: false,
+            no_broadcast: false,
+            compress: false,
+            rtx: false,
+            fec: false,
+            input: Vec::new(),
+            subnet_mapping: Vec::new(),
+            output: Vec::new(),
+            auto_sync_subnet: false,
+            no_nat: false,
+            device_mode: DeviceMode::default(),
+            mtu: None,
+            dns: Vec::new(),
+            port_mapping: Vec::new(),
+            allow_port_mapping: false,
+            udp_stun: Vec::new(),
+            tcp_stun: Vec::new(),
+            tunnel_addr: Vec::new(),
+            event_script: None,
+        }
+    }
+}
+
 impl Config {
-    /// 序列化为配置文件（TOML）文本，用于查看实例当前生效的配置。
-    ///
-    /// 只输出与默认值不同的字段（布尔项仅在为 true 时输出），身份字段
-    /// （network_code/device_id）始终输出。
+    /// 生成测试专用最小可校验网络身份（随机 Ed25519 根密钥 + PSK），避免测试手写密码学样本。
+    pub fn generate_identity_for_test(&mut self, network_name: &str) {
+        let root = NetworkRootFile::generate(network_name, None).expect("generate test root");
+        self.network_name = root.network_name.clone();
+        self.root_pub = Some(root.root_pub);
+        self.network_psk = Some(root.network_psk().expect("valid psk"));
+        self.ula_prefix = Some(root.ula_prefix_v6);
+    }
+
+    /// 展开 `invite` / `root_key_file` 并完成确定性 IPv4/ULA_v6 派生（手动 `--ip` 优先级高于自动派生）。
+    pub fn resolve_identity(
+        &mut self,
+        node_key: &NodeKeypair,
+    ) -> anyhow::Result<(NetworkId, [u8; NETWORK_PSK_LEN], Ipv6Addr)> {
+        if let Some(root_file_path) = &self.root_key_file {
+            let root = NetworkRootFile::load(root_file_path)?;
+            if self.network_name.is_empty() {
+                self.network_name = root.network_name.clone();
+            }
+            if self.root_pub.is_none() {
+                self.root_pub = Some(root.root_pub);
+            }
+            if self.network_psk.is_none() {
+                self.network_psk = Some(root.network_psk()?);
+            }
+            if self.ula_prefix.is_none() {
+                self.ula_prefix = Some(root.ula_prefix_v6);
+            }
+            if self.ip.is_none() {
+                self.ip = Some(derive_node_v4_with_probe(
+                    &root.root_pub.0,
+                    &node_key.public_id().0,
+                    root.ip_prefix_v4,
+                    0,
+                )?);
+            }
+        }
+        if let Some(uri) = self.invite.clone() {
+            let payload = InvitePayload::from_uri(&uri)?;
+            if self.network_name.is_empty() {
+                self.network_name = payload.network_name.clone();
+            }
+            if let Some(existing_root) = self.root_pub
+                && existing_root != payload.root_pub
+            {
+                bail!("invite root_pub conflicts with configured root_pub");
+            }
+            self.root_pub = Some(payload.root_pub);
+            let psk = payload.network_psk()?;
+            if self.network_psk.is_none() {
+                self.network_psk = Some(psk);
+            }
+            if self.ula_prefix.is_none() {
+                self.ula_prefix = Some(payload.effective_v6_ula());
+            }
+            if self.peer_address.is_empty() {
+                for raw in &payload.seed_peers {
+                    self.peer_address.push(raw.parse()?);
+                }
+            }
+            if self.ip.is_none() {
+                let prefix_v4 = payload.effective_v4_prefix();
+                self.ip = Some(derive_node_v4_with_probe(
+                    &payload.root_pub.0,
+                    &node_key.public_id().0,
+                    prefix_v4,
+                    0,
+                )?);
+            }
+        }
+        let root_pub = self.root_pub.ok_or_else(|| {
+            anyhow!("missing root_pub (provide invite, root_key_file, or root_pub)")
+        })?;
+        let network_psk = self.network_psk.ok_or_else(|| {
+            anyhow!("missing network_psk (provide invite, root_key_file, or network_psk)")
+        })?;
+        if self.network_name.trim().is_empty() {
+            self.network_name = format!("net-{}", root_pub.short_hex());
+        } else {
+            self.network_name = normalize_network_name(&self.network_name)?;
+        }
+        let ula_prefix = self
+            .ula_prefix
+            .unwrap_or_else(|| derive_network_v6_ula(&root_pub.0));
+        if ula_prefix.prefix_len() != 64 {
+            bail!("ula_prefix must be /64, got /{}", ula_prefix.prefix_len());
+        }
+        self.ula_prefix = Some(ula_prefix);
+        if self.ip.is_none() {
+            let default_net = derive_network_v4_prefix(&root_pub.0);
+            self.ip = Some(derive_node_v4_with_probe(
+                &root_pub.0,
+                &node_key.public_id().0,
+                default_net,
+                0,
+            )?);
+        }
+        let node_v6 = derive_node_v6_ula(&root_pub.0, &node_key.public_id().0, ula_prefix);
+        Ok((root_pub, network_psk, node_v6))
+    }
+
+    /// 序列化为配置文件（TOML）文本，用于查看单个网络当前生效配置。
     pub fn to_toml_string(&self) -> String {
         let mut table = toml::Table::new();
-        table.insert("network_code".into(), self.network_code.clone().into());
-        table.insert("device_id".into(), self.device_id.clone().into());
+        table.insert("network_name".into(), self.network_name.clone().into());
+        if let Some(root_pub) = self.root_pub {
+            table.insert("root_pub".into(), root_pub.to_b64().into());
+        }
+        if let Some(psk) = self.network_psk {
+            table.insert("network_psk".into(), encode_psk(&psk).into());
+        }
+        if !self.device_id.is_empty() {
+            table.insert("device_id".into(), self.device_id.clone().into());
+        }
         if !self.device_name.is_empty() {
             table.insert("device_name".into(), self.device_name.clone().into());
         }
         if let Some(ip) = &self.ip {
             table.insert("ip".into(), ip.to_string().into());
         }
+        if let Some(ula) = &self.ula_prefix {
+            table.insert("ula_prefix".into(), ula.to_string().into());
+        }
+        if self.offer_capabilities != CapabilitySet::DEFAULT_OFFER {
+            table.insert(
+                "offer_capabilities".into(),
+                toml::Value::Array(
+                    self.offer_capabilities
+                        .names()
+                        .into_iter()
+                        .map(|s| toml::Value::String(s.to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        if self.accept_capabilities != CapabilitySet::DEFAULT_TRUST {
+            table.insert(
+                "accept_capabilities".into(),
+                toml::Value::Array(
+                    self.accept_capabilities
+                        .names()
+                        .into_iter()
+                        .map(|s| toml::Value::String(s.to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        if !self.auto_conflict_nat {
+            table.insert("auto_conflict_nat".into(), false.into());
+        }
+        insert_string_array(
+            &mut table,
+            "private_dns_suffixes",
+            &self.private_dns_suffixes,
+        );
         insert_string_array(&mut table, "peer_address", &self.peer_address);
         insert_string_array(&mut table, "turn", &self.turn);
         insert_string_array(&mut table, "punch_model", &self.punch_model);
@@ -595,7 +845,6 @@ impl Config {
         if let Some(mtu) = self.mtu {
             table.insert("mtu".into(), i64::from(mtu).into());
         }
-        // 空列表使用系统 DNS，无需输出。
         insert_string_array(&mut table, "dns", &self.dns);
         insert_string_array(&mut table, "tunnel_addr", &self.tunnel_addr);
         insert_string_array(&mut table, "input", &self.input);
@@ -612,7 +861,6 @@ impl Config {
             ("fec", self.fec),
             ("auto_sync_subnet", self.auto_sync_subnet),
             ("no_nat", self.no_nat),
-            // 配置文件里的键名是 allow_mapping
             ("allow_mapping", self.allow_port_mapping),
         ] {
             if value {
@@ -628,6 +876,29 @@ impl Config {
     }
 
     pub fn normalize(&mut self) -> anyhow::Result<()> {
+        let _ = decode_psk;
+        if let Some(uri) = self.invite.clone()
+            && (self.root_pub.is_none() || self.network_psk.is_none())
+        {
+            let payload = InvitePayload::from_uri(&uri)?;
+            if self.network_name.is_empty() {
+                self.network_name = payload.network_name.clone();
+            }
+            if self.root_pub.is_none() {
+                self.root_pub = Some(payload.root_pub);
+            }
+            if self.network_psk.is_none() {
+                self.network_psk = Some(payload.network_psk()?);
+            }
+            if self.ula_prefix.is_none() {
+                self.ula_prefix = Some(payload.effective_v6_ula());
+            }
+            if self.peer_address.is_empty() {
+                for raw in &payload.seed_peers {
+                    self.peer_address.push(raw.parse()?);
+                }
+            }
+        }
         self.check_turn_rules()?;
         self.check_tunnel_addr()?;
         let mut seen = HashSet::new();
@@ -712,16 +983,24 @@ impl Config {
         if self.device_mode == DeviceMode::Tap {
             bail!("TAP mode is not supported on mobile VPN interfaces");
         }
+        if self.root_pub.is_none() || self.network_psk.is_none() {
+            bail!("必须提供有效网络根身份与密钥（root_pub/network_psk 或 invite/root_key_file）");
+        }
         if self.ip.is_none() {
-            bail!("必须指定虚拟 IP (ip)");
+            bail!("必须指定或派生虚拟 IP (ip)");
+        }
+        if let Some(ula) = self.ula_prefix
+            && ula.prefix_len() != 64
+        {
+            bail!("ula_prefix 必须为 /64");
         }
         self.check_turn_rules()?;
 
-        if self.network_code.len() > MAX_NETWORK_CODE_LEN {
+        if self.network_name.len() > MAX_NETWORK_NAME_LEN {
             bail!(
-                "network_code length exceeds {} characters (current: {})",
-                MAX_NETWORK_CODE_LEN,
-                self.network_code.len()
+                "network_name length exceeds {} characters (current: {})",
+                MAX_NETWORK_NAME_LEN,
+                self.network_name.len()
             )
         }
 
@@ -802,12 +1081,13 @@ mod tests {
     }
 
     #[test]
-    fn serverless_requires_a_fixed_virtual_ip() {
+    fn serverless_requires_root_identity_and_virtual_ip() {
         assert!(Config::default().check().is_err());
-        let config = Config {
+        let mut config = Config {
             ip: Some("10.26.0.2/24".parse().unwrap()),
             ..Default::default()
         };
+        config.generate_identity_for_test("mesh-test");
         assert!(config.check().is_ok());
     }
 
@@ -879,6 +1159,7 @@ mod tests {
             rtx: true,
             ..Default::default()
         };
+        config.generate_identity_for_test("quic-free");
         assert!(config.check().unwrap_err().to_string().contains("rtx"));
         config.rtx = false;
         config.allow_port_mapping = true;
@@ -968,6 +1249,7 @@ mod tests {
             peer_address: vec![peer.clone()],
             ..Default::default()
         };
+        config.generate_identity_for_test("dns-only");
         assert_eq!(config.check().unwrap_err().to_string(), http_get::DISABLED);
         assert_eq!(
             peer.resolve_dynamic(&None).await.unwrap_err().to_string(),
@@ -1107,8 +1389,7 @@ mod tests {
 
     #[test]
     fn to_toml_string_emits_non_default_fields_and_identity() {
-        let config = Config {
-            network_code: "net".to_string(),
+        let mut config = Config {
             device_id: "dev".to_string(),
             device_name: "node".to_string(),
             compress: true,
@@ -1116,8 +1397,11 @@ mod tests {
             peer_address: vec!["tcp://127.0.0.1:29873".parse().unwrap()],
             ..Config::default()
         };
+        config.generate_identity_for_test("net");
         let text = config.to_toml_string();
-        assert!(text.contains("network_code = \"net\""), "{text}");
+        assert!(text.contains("network_name = \"net\""), "{text}");
+        assert!(text.contains("root_pub = \""), "{text}");
+        assert!(text.contains("network_psk = \""), "{text}");
         assert!(text.contains("device_id = \"dev\""), "{text}");
         assert!(text.contains("device_name = \"node\""), "{text}");
         assert!(
@@ -1139,12 +1423,12 @@ mod tests {
 
     #[test]
     fn to_toml_string_emits_dns_without_a_separate_switch() {
-        let config = Config {
-            network_code: "net".to_string(),
+        let mut config = Config {
             device_id: "dev".to_string(),
             dns: vec![Ipv4Addr::new(10, 26, 0, 3), Ipv4Addr::new(223, 5, 5, 5)],
             ..Config::default()
         };
+        config.generate_identity_for_test("net");
         let text = config.to_toml_string();
         assert!(!text.contains("dns_tunnel"), "{text}");
         assert!(

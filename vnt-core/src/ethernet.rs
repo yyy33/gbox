@@ -287,7 +287,11 @@ pub fn wrap_ipv6(
 }
 
 /// Reply to a TAP neighbor solicitation for this TUN node, including DAD probes.
-pub fn build_ndp_reply(request: &[u8], node: Ipv4Addr) -> Option<TransmissionBytes> {
+pub fn build_ndp_reply(
+    request: &[u8],
+    node: Ipv4Addr,
+    own: std::net::Ipv6Addr,
+) -> Option<TransmissionBytes> {
     use pnet_packet::{
         Packet,
         icmpv6::{Icmpv6Packet, checksum},
@@ -303,7 +307,6 @@ pub fn build_ndp_reply(request: &[u8], node: Ipv4Addr) -> Option<TransmissionByt
     let (offset, fragmented) = crate::virtual_ipv6::icmp_offset(data)?;
     let end = 40 + usize::from(ip.get_payload_length());
     let ns = data.get(offset..end)?;
-    let own = crate::virtual_ipv6::address(node);
     if fragmented
         || ip.get_hop_limit() != 255
         || ns.len() < 24
@@ -388,9 +391,12 @@ pub fn build_ndp_reply(request: &[u8], node: Ipv4Addr) -> Option<TransmissionByt
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn ipv6_ns(node: Ipv4Addr, dad: bool, vlan: bool) -> Vec<u8> {
+    pub(crate) fn test_ula_v6() -> std::net::Ipv6Addr {
+        "fd11:2233:4455:1::2".parse().unwrap()
+    }
+
+    pub(crate) fn ipv6_ns(target: std::net::Ipv6Addr, dad: bool, vlan: bool) -> Vec<u8> {
         use pnet_packet::icmpv6::{Icmpv6Packet, checksum};
-        let target = crate::virtual_ipv6::address(node);
         let bytes = target.octets();
         let dest = std::net::Ipv6Addr::new(
             0xff02,
@@ -437,10 +443,11 @@ pub(crate) mod tests {
     fn ipv6_neighbor_resolution_and_dad_preserve_vlan_and_checksum() {
         use pnet_packet::icmpv6::{Icmpv6Packet, checksum};
         let node = Ipv4Addr::new(10, 26, 0, 2);
+        let own_v6 = test_ula_v6();
         for dad in [false, true] {
             for vlan in [false, true] {
-                let request = ipv6_ns(node, dad, vlan);
-                let reply = build_ndp_reply(&request, node).unwrap();
+                let request = ipv6_ns(own_v6, dad, vlan);
+                let reply = build_ndp_reply(&request, node, own_v6).unwrap();
                 let frame = parse_frame(&reply).unwrap();
                 assert_eq!(frame.payload_offset, if vlan { 18 } else { 14 });
                 assert_eq!(
@@ -475,21 +482,23 @@ pub(crate) mod tests {
     #[test]
     fn ipv6_ndp_rejects_malformed_and_other_targets() {
         let node = Ipv4Addr::new(10, 26, 0, 2);
-        let request = ipv6_ns(node, false, false);
-        assert!(build_ndp_reply(&request, Ipv4Addr::new(10, 26, 0, 3)).is_none());
+        let own_v6 = test_ula_v6();
+        let other_v6: std::net::Ipv6Addr = "fd11:2233:4455:1::3".parse().unwrap();
+        let request = ipv6_ns(own_v6, false, false);
+        assert!(build_ndp_reply(&request, Ipv4Addr::new(10, 26, 0, 3), other_v6).is_none());
         for (offset, value) in [(21, 64), (54, 134), (55, 1), (56, 0xff)] {
             let mut bad = request.clone();
             bad[offset] = value;
-            assert!(build_ndp_reply(&bad, node).is_none());
+            assert!(build_ndp_reply(&bad, node, own_v6).is_none());
         }
         for len in 0..request.len() {
-            assert!(build_ndp_reply(&request[..len], node).is_none());
+            assert!(build_ndp_reply(&request[..len], node, own_v6).is_none());
         }
         let mut fragment = request.clone();
         fragment[20] = 44;
         fragment.splice(54..54, [58, 0, 0, 1, 0, 0, 0, 1]);
         fragment[19] = 32;
-        assert!(build_ndp_reply(&fragment, node).is_none());
+        assert!(build_ndp_reply(&fragment, node, own_v6).is_none());
     }
 
     #[test]
@@ -506,25 +515,26 @@ pub(crate) mod tests {
             frame[56..58].copy_from_slice(&sum.to_be_bytes());
         }
         let node = Ipv4Addr::new(10, 26, 0, 2);
-        let mut request = ipv6_ns(node, false, false);
-        request[38..54].copy_from_slice(&crate::virtual_ipv6::address(node).octets());
+        let own_v6 = test_ula_v6();
+        let mut request = ipv6_ns(own_v6, false, false);
+        request[38..54].copy_from_slice(&own_v6.octets());
         update_checksum(&mut request);
-        assert!(build_ndp_reply(&request, node).is_some());
+        assert!(build_ndp_reply(&request, node, own_v6).is_some());
         request.extend_from_slice(&[1, 1, 2, 0, 10, 26, 0, 8]);
         request[19] = 32;
         update_checksum(&mut request);
-        assert!(build_ndp_reply(&request, node).is_some());
+        assert!(build_ndp_reply(&request, node, own_v6).is_some());
         request[79] = 0;
         update_checksum(&mut request);
-        assert!(build_ndp_reply(&request, node).is_none());
+        assert!(build_ndp_reply(&request, node, own_v6).is_none());
         request[79] = 2;
         update_checksum(&mut request);
-        assert!(build_ndp_reply(&request, node).is_none());
-        let mut dad = ipv6_ns(node, true, false);
+        assert!(build_ndp_reply(&request, node, own_v6).is_none());
+        let mut dad = ipv6_ns(own_v6, true, false);
         dad.extend_from_slice(&[1, 1, 2, 0, 10, 26, 0, 8]);
         dad[19] = 32;
         update_checksum(&mut dad);
-        assert!(build_ndp_reply(&dad, node).is_none());
+        assert!(build_ndp_reply(&dad, node, own_v6).is_none());
     }
 
     #[test]
@@ -648,6 +658,8 @@ pub(crate) mod tests {
             broadcast: Ipv4Addr::new(10, 26, 0, 255),
             ip: Ipv4Addr::new(10, 26, 0, 9),
             prefix_len: 24,
+            ipv6: None,
+            ipv6_prefix_len: 64,
         };
         let src = Ipv4Addr::new(10, 26, 0, 8);
         let mut packet = TransmissionBytes::with_capacity(HEAD_LENGTH, HEAD_LENGTH + 20);

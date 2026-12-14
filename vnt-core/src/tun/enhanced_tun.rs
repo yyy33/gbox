@@ -71,13 +71,14 @@ mod tests {
         use crate::ethernet::{strip_ip, wrap_ipv6};
         let net = network();
         let source = Ipv4Addr::new(10, 26, 0, 8);
+        let src_v6: std::net::Ipv6Addr = "fd11:2233:4455:1::8".parse().unwrap();
         let make_packet = |destination: std::net::Ipv6Addr| {
             let mut data = TransmissionBytes::with_capacity(HEAD_LENGTH + 14, 128);
             let mut bytes = [0u8; 48];
             bytes[0] = 0x60;
             bytes[5] = 8;
             bytes[6] = 17;
-            bytes[8..24].copy_from_slice(&crate::virtual_ipv6::address(source).octets());
+            bytes[8..24].copy_from_slice(&src_v6.octets());
             bytes[24..40].copy_from_slice(&destination.octets());
             data.put(&bytes).unwrap();
             data
@@ -88,7 +89,7 @@ mod tests {
             AllowSubnetExternalRoute::new(vec![]),
             DeviceMode::Tun,
         ));
-        let expected = make_packet(crate::virtual_ipv6::address(net.ip));
+        let expected = make_packet(net.ipv6.unwrap());
         let frame = wrap_ipv6(expected, source, &net).unwrap();
         tun.inbound(frame, &net, source, true).await.unwrap();
         assert_eq!(rx.receiver.recv().await.unwrap().len(), 48);
@@ -101,14 +102,9 @@ mod tests {
         .await
         .unwrap();
         assert!(rx.receiver.try_recv().is_err());
-        tun.inbound(
-            make_packet(crate::virtual_ipv6::address(source)),
-            &net,
-            source,
-            false,
-        )
-        .await
-        .unwrap();
+        tun.inbound(make_packet(src_v6), &net, source, false)
+            .await
+            .unwrap();
         assert!(rx.receiver.try_recv().is_err());
         let (tx, mut rx) = tun_channel();
         let tap = EnhancedTunInbound::Tap(TunDataInbound::new(
@@ -139,6 +135,8 @@ mod tests {
             broadcast: Ipv4Addr::new(10, 26, 0, 255),
             ip: Ipv4Addr::new(10, 26, 0, 9),
             prefix_len: 24,
+            ipv6: Some("fd11:2233:4455:1::9".parse().unwrap()),
+            ipv6_prefix_len: 64,
         }
     }
 

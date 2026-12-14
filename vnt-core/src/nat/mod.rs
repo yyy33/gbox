@@ -7,6 +7,7 @@ use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub mod conflict_governor;
 pub(crate) mod internal_nat;
 pub(crate) mod subnet_mapping;
 pub(crate) mod subnet_packet;

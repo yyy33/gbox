@@ -56,6 +56,9 @@ public class VntApi {
             return new NetworkInfo(
                     obj.getString("ip"),
                     obj.getInt("prefix_len"),
+                    obj.optString("virtual_ipv6", ""),
+                    obj.optInt("virtual_ipv6_prefix_len", 64),
+                    obj.optString("virtual_ipv6_route", ""),
                     obj.isNull("gateway") ? null : obj.getString("gateway"),
                     obj.getString("broadcast")
             );
@@ -233,12 +236,20 @@ public class VntApi {
     public static class NetworkInfo {
         private final String ip;
         private final int prefixLen;
+        private final String virtualIpv6;
+        private final int virtualIpv6PrefixLen;
+        private final String virtualIpv6Route;
         private final String gateway;
         private final String broadcast;
 
-        public NetworkInfo(String ip, int prefixLen, String gateway, String broadcast) {
+        public NetworkInfo(String ip, int prefixLen, String virtualIpv6,
+                           int virtualIpv6PrefixLen, String virtualIpv6Route,
+                           String gateway, String broadcast) {
             this.ip = ip;
             this.prefixLen = prefixLen;
+            this.virtualIpv6 = virtualIpv6;
+            this.virtualIpv6PrefixLen = virtualIpv6PrefixLen;
+            this.virtualIpv6Route = virtualIpv6Route;
             this.gateway = gateway;
             this.broadcast = broadcast;
         }
@@ -247,9 +258,9 @@ public class VntApi {
         public int getPrefixLen() { return prefixLen; }
         public String getGateway() { return gateway; }
         public String getBroadcast() { return broadcast; }
-        public String getVirtualIpv6() { return VirtualIpv6.address(ip); }
-        public int getVirtualIpv6PrefixLen() { return VirtualIpv6.PREFIX_LEN; }
-        public String getVirtualIpv6Route() { return VirtualIpv6.ROUTE; }
+        public String getVirtualIpv6() { return virtualIpv6; }
+        public int getVirtualIpv6PrefixLen() { return virtualIpv6PrefixLen; }
+        public String getVirtualIpv6Route() { return virtualIpv6Route; }
 
         @Override
         public String toString() {

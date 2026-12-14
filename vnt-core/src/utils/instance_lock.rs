@@ -6,9 +6,9 @@
 //! "同一设备的新连接"，将先注册的那条踢掉，双方随即各自重连并再次互踢，
 //! 表现为无限重连、虚拟网内所有节点都不通。
 //!
-//! 这里以 `device_id + network_code` 为键加跨进程独占锁：
-//! 第二个实例在启动阶段就失败，不会污染服务端状态。不同网络使用不同的键，
-//! 因此一个内核管理多个互不相干的网络时不受影响。
+//! 这里以 `device_id + scope_key` 为键加跨进程独占锁：
+//! 第二个实例在启动阶段就失败，不会影响既有守护进程状态。阶段 2 单内核通过 `gbox-daemon`
+//! 统一持有进程级全局锁，在同一内核内并发挂载多个虚拟网络（同内核严禁挂载重复 `root_pub`）。
 //!
 //! 各平台实现：
 //! - Windows：命名互斥体 `Global\vnt-<hash>`，进程退出时由内核自动释放。
@@ -86,14 +86,19 @@ fn process_locks()
 }
 
 impl InstanceLock {
-    /// 为 `network_code` 抢锁。
+    /// 单内核多网守护进程级全局独占锁：同一主机仅允许运行一个 gbox 内核守护进程。
+    pub fn acquire_daemon() -> Result<std::sync::Arc<Self>, AcquireError> {
+        Self::acquire("gbox-daemon")
+    }
+
+    /// 为给定作用域（默认 `gbox-daemon`）抢锁。
     ///
-    /// 键由机器级 `device_id` 与 `network_code` 共同派生，因此同一台机器上
-    /// 同一网络只能有一个进程持有，不同网络互不干扰。
+    /// 键由机器级 `device_id` 与 `scope_key` 共同派生，因此同一台机器上
+    /// 同一作用域只能有一个进程持有，不同作用域互不干扰。
     ///
-    /// 返回 `Arc`：同一进程内再次获取同一网络会拿到同一个句柄。
-    pub fn acquire(network_code: &str) -> Result<std::sync::Arc<Self>, AcquireError> {
-        let name = lock_name(network_code);
+    /// 返回 `Arc`：同一进程内再次获取同一作用域会拿到同一个句柄。
+    pub fn acquire(scope_key: &str) -> Result<std::sync::Arc<Self>, AcquireError> {
+        let name = lock_name(scope_key);
         let registry = process_locks();
         // "查注册表 → 抢平台锁 → 登记"必须在同一个临界区里完成：
         // 否则另一个线程可能在本线程已抢到平台锁但还没登记时查不到条目，
@@ -134,12 +139,12 @@ impl Drop for InstanceLock {
 ///
 /// 用 SHA-256 而不是 `DefaultHasher`：同一个网络的锁必须能被不同版本、
 /// 不同程序（cli 与 Desktop 内核）算出同一个名字，而标准库哈希值不保证稳定。
-fn lock_name(network_code: &str) -> String {
+fn lock_name(scope_key: &str) -> String {
     let device_id = crate::utils::device_id::get_device_id().unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(device_id.as_bytes());
     hasher.update(b"\0");
-    hasher.update(network_code.as_bytes());
+    hasher.update(scope_key.as_bytes());
     let digest = hasher.finalize();
     format!("vnt-{}", hex::encode(&digest[..8]))
 }

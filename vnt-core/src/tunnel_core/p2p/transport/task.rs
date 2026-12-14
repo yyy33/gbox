@@ -2,9 +2,10 @@ use crate::context::config::PeerAddress;
 use crate::context::nat::MyNatInfo;
 use crate::context::{AppState, PacketLossStats, SharedNetworkAddr, TunnelListenAddr};
 use crate::crypto::PacketCrypto;
+use crate::governance::GovernanceState;
 use crate::protocol::client_message::{
-    MAX_ANNOUNCED_DIRECT_PEERS, NodeAnnouncement, NodeIdentityTemplate, PeerHandshake,
-    SharedNodeIdentity,
+    MAX_ANNOUNCED_DIRECT_PEERS, NodeAnnouncement, PeerHandshake, SharedNodeIdentity,
+    encode_governance_update,
 };
 use crate::protocol::ip_packet_protocol::{HEAD_LENGTH, MsgType, NetPacket};
 use crate::protocol::transmission::TransmissionBytes;
@@ -17,6 +18,7 @@ use crate::tunnel_core::p2p::route_table::{Route, RouteTable};
 use crate::tunnel_core::p2p::transport::nat_test::{
     my_nat_info, query_tcp_public_addr_loop, query_udp_public_addr_loop,
 };
+use crate::tunnel_core::p2p::transport::p2p_mux::P2pTransportHub;
 use crate::utils::task_control::TaskGroup;
 use rand::seq::SliceRandom;
 use rustp2p_core::endpoint::{Config as TunnelConfig, LengthPrefixedInitCodec, TunnelIncoming};
@@ -26,6 +28,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DYNAMIC_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -36,6 +39,91 @@ pub(crate) struct P2pInitConfig {
     pub policy: RuntimePolicyStore,
     pub default_interface: Option<LocalInterface>,
     pub identity: SharedNodeIdentity,
+}
+
+pub(crate) struct HubSessionInit<'a> {
+    pub hub: &'a P2pTransportHub,
+    pub packet_crypto: PacketCrypto,
+    pub p2p: P2pInitConfig,
+    pub subnet_sync_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+pub(crate) fn attach_hub_session(
+    task_group: TaskGroup,
+    app_state: AppState,
+    cfg: HubSessionInit<'_>,
+) -> P2pOutbound {
+    let HubSessionInit {
+        hub,
+        packet_crypto,
+        p2p:
+            P2pInitConfig {
+                tunnel_addr: _,
+                automatic_punch,
+                policy,
+                default_interface,
+                identity,
+            },
+        subnet_sync_notify,
+    } = cfg;
+    app_state.set_p2p_listen_addrs(hub.listen_addrs().to_vec());
+    let puncher = hub.puncher();
+    let route_table = app_state.route_table.clone();
+    let socket_manager = P2pOutbound::with_shared_tunnels(
+        puncher.clone(),
+        hub.shared_tunnels(),
+        route_table.clone(),
+        packet_crypto,
+    );
+    if automatic_punch {
+        let local_tcp_port = hub
+            .listen_addrs()
+            .iter()
+            .find(|l| l.protocol == "TCP" && l.addr.is_ipv4())
+            .map(|l| l.addr.port())
+            .unwrap_or_default();
+        let nat_app_state = app_state.clone();
+        let nat_puncher = puncher.clone();
+        let nat_policy = policy.clone();
+        task_group.spawn(async move {
+            my_nat_info(nat_app_state, nat_puncher, nat_policy).await;
+        });
+        task_group.spawn(query_udp_public_addr_loop(
+            app_state.clone(),
+            puncher,
+            policy.clone(),
+        ));
+        task_group.spawn(query_tcp_public_addr_loop(
+            app_state.clone(),
+            local_tcp_port,
+            default_interface.clone(),
+            policy.clone(),
+        ));
+    }
+    task_group.spawn(route_timeout_task(
+        route_table.clone(),
+        app_state.node_info_map.clone(),
+        app_state.packet_loss_stats.clone(),
+        app_state.subnet_route.clone(),
+        policy.clone(),
+        subnet_sync_notify,
+    ));
+    task_group.spawn(ping_all(
+        app_state.network.clone(),
+        app_state.packet_loss_stats.clone(),
+        route_table.clone(),
+        socket_manager.clone(),
+    ));
+    task_group.spawn(direct_peer_probe_task(
+        app_state.network.clone(),
+        route_table,
+        socket_manager.clone(),
+        policy,
+        default_interface,
+        identity,
+        app_state.governance.clone(),
+    ));
+    socket_manager
 }
 
 pub async fn init_tunnel(
@@ -123,6 +211,7 @@ pub async fn init_tunnel(
         app_state.packet_loss_stats.clone(),
         app_state.subnet_route.clone(),
         config.policy.clone(),
+        None,
     ));
     task_group.spawn(ping_all(
         app_state.network.clone(),
@@ -139,6 +228,7 @@ pub async fn init_tunnel(
         config.policy.clone(),
         config.default_interface.clone(),
         config.identity.clone(),
+        app_state.governance.clone(),
     ));
     let p2p_task = P2pTask {
         task_group,
@@ -154,19 +244,42 @@ pub(crate) async fn node_announcement_task(
     outbound: BasicOutbound,
     route_table: RouteTable,
     identity: SharedNodeIdentity,
+    governance: GovernanceState,
 ) {
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(node_announcement_interval()) => {}
-            _ = identity.changed() => {}
-        }
-        let Some(ip) = network.ip() else {
+        let woken_by_gov = tokio::select! {
+            _ = tokio::time::sleep(node_announcement_interval()) => false,
+            _ = identity.changed() => false,
+            _ = governance.changed() => true,
+        };
+        let Some(net) = network.get() else {
             continue;
         };
-        let identity = identity.get();
+        let ip = net.ip;
+        let snapshot = governance.snapshot();
+        if woken_by_gov && (!snapshot.revocations.is_empty() || !snapshot.grants.is_empty()) {
+            let gov_payload = encode_governance_update(&snapshot);
+            if let Ok(mut pkt) = NetPacket::new(TransmissionBytes::zeroed_size(
+                HEAD_LENGTH + gov_payload.len(),
+                outbound.encrypt_reserve(),
+            )) {
+                pkt.set_msg_type(MsgType::GovernanceUpdate);
+                pkt.set_ttl(15);
+                pkt.set_src_id(ip.into());
+                pkt.set_dest_id(Ipv4Addr::BROADCAST.into());
+                if pkt.set_payload(&gov_payload).is_ok()
+                    && outbound.encrypt_in_place(&mut pkt).is_ok()
+                {
+                    let bytes = pkt.into_bytes();
+                    outbound.graph_first_seen(MsgType::GovernanceUpdate, ip, bytes.seq());
+                    outbound.flood_direct_p2p(&bytes, None);
+                }
+            }
+        }
         let payload = NodeAnnouncement {
-            identity: identity.with_ip(ip),
+            identity: identity.sign_identity(ip, net.ipv6),
             direct_peer_ips: sample_direct_peer_ips(route_table.direct_peer_ips()),
+            governance: snapshot,
         }
         .encode();
         let packet = (|| -> anyhow::Result<_> {
@@ -215,6 +328,7 @@ async fn direct_peer_probe_task(
     policy: RuntimePolicyStore,
     default_interface: Option<LocalInterface>,
     identity: SharedNodeIdentity,
+    governance: GovernanceState,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -229,10 +343,12 @@ async fn direct_peer_probe_task(
                 }
             }
         }
-        let Some(src_ip) = network.ip() else {
+        let Some(net) = network.get() else {
             continue;
         };
-        let current_identity = identity.get();
+        let src_ip = net.ip;
+        let current_identity = identity.clone();
+        let gov_snapshot = governance.snapshot();
         let configured_peers = policy.load().peer_address.clone();
         dynamic_cache.retain(|source, _| configured_peers.contains(source));
         let mut peers = Vec::new();
@@ -282,11 +398,13 @@ async fn direct_peer_probe_task(
                 }
                 let socket_manager = socket_manager.clone();
                 let identity = current_identity.clone();
+                let gov_snapshot = gov_snapshot.clone();
                 attempts.push(async move {
+                    let signed = identity.sign_identity(src_ip, net.ipv6);
                     let packet = match build_direct_peer_probe(
-                        src_ip,
+                        signed,
+                        gov_snapshot,
                         socket_manager.encrypt_reserve(),
-                        &identity,
                     ) {
                         Ok(packet) => packet,
                         Err(error) => {
@@ -308,13 +426,15 @@ async fn direct_peer_probe_task(
 }
 
 fn build_direct_peer_probe(
-    src_ip: Ipv4Addr,
+    signed_identity: crate::protocol::client_message::LocalNodeIdentity,
+    governance: crate::governance::GovernanceSnapshot,
     encrypt_reserve: usize,
-    identity: &NodeIdentityTemplate,
 ) -> anyhow::Result<NetPacket<TransmissionBytes>> {
+    let src_ip = signed_identity.ip;
     let payload = PeerHandshake {
-        identity: identity.with_ip(src_ip),
+        identity: signed_identity,
         request_id: rand::random(),
+        governance,
     }
     .encode();
     let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
@@ -416,6 +536,7 @@ pub async fn route_timeout_task(
     packet_loss_stats: PacketLossStats,
     subnet_route: crate::nat::SubnetExternalRoute,
     policy: RuntimePolicyStore,
+    subnet_sync_notify: Option<Arc<tokio::sync::Notify>>,
 ) {
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -428,17 +549,16 @@ pub async fn route_timeout_task(
                     node_info_map.remove(ip);
                 }
             }
-            if policy.load().auto_sync_subnet {
+            if let Some(notify) = &subnet_sync_notify {
+                notify.notify_one();
+            } else if policy.load().auto_sync_subnet {
                 let routes = node_info_map
-                    .list()
+                    .authorized_exported_subnets()
                     .into_iter()
-                    .flat_map(|node| {
-                        node.advertised_subnets
+                    .flat_map(|(ip, _, subnets)| {
+                        subnets
                             .into_iter()
-                            .map(move |net| crate::nat::NetInput {
-                                net,
-                                target_ip: node.ip,
-                            })
+                            .map(move |net| crate::nat::NetInput { net, target_ip: ip })
                     })
                     .collect();
                 subnet_route.set_gossip_routes(routes);
@@ -500,19 +620,31 @@ pub async fn tunnel_dispatch_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::client_message::NodeIdentityTemplate;
     use rustp2p_core::route_table::{Protocol, RouteKey};
 
     #[test]
     fn direct_peer_probe_uses_unspecified_destination() {
-        let source = Ipv4Addr::new(10, 26, 0, 2);
-        let identity = NodeIdentityTemplate::default();
-        let packet = build_direct_peer_probe(source, 0, &identity).unwrap();
+        let source = Ipv4Addr::new(100, 64, 1, 2);
+        let root = crate::identity::NetworkRootFile::generate("probe-test", None).unwrap();
+        let identity = NodeIdentityTemplate {
+            name: "probe".to_string(),
+            version: "0.1.0".to_string(),
+            root_pub: root.root_pub,
+            keypair: crate::identity::NodeKeypair::generate().unwrap(),
+            offered_caps: crate::capabilities::CapabilitySet::DEFAULT_OFFER,
+            advertised_subnets: Vec::new(),
+        };
+        let signed = identity.with_ip(source, None, 1);
+        let packet =
+            build_direct_peer_probe(signed, crate::governance::GovernanceSnapshot::default(), 0)
+                .unwrap();
         assert_eq!(packet.msg_type().unwrap(), MsgType::DirectConnectReq);
         assert_eq!(Ipv4Addr::from(packet.src_id()), source);
         assert_eq!(Ipv4Addr::from(packet.dest_id()), Ipv4Addr::UNSPECIFIED);
         assert_eq!(packet.max_ttl(), 1);
         assert_eq!(packet.ttl(), 1);
-        let handshake = PeerHandshake::from_slice(packet.payload()).unwrap();
+        let handshake = PeerHandshake::from_slice(packet.payload(), root.root_pub).unwrap();
         assert_eq!(handshake.identity.ip, source);
         assert_ne!(handshake.request_id, 0);
     }

@@ -189,7 +189,10 @@ impl DeviceIOManager {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-    pub async fn apply_system_routes(&self, routes: Vec<NetInput>) {
+    pub async fn apply_system_routes_with_pref_src(
+        &self,
+        routes: Vec<(NetInput, Option<Ipv4Addr>)>,
+    ) {
         let mut binding = self.applied_system_routes.lock().await;
         if binding.is_none() {
             let if_index = match self.device_if_index().await {
@@ -210,7 +213,14 @@ impl DeviceIOManager {
         binding
             .as_mut()
             .expect("route reconciler initialized")
-            .apply(routes);
+            .apply_with_pref_src(routes);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    #[allow(dead_code)]
+    pub async fn apply_system_routes(&self, routes: Vec<NetInput>) {
+        let with_src = routes.into_iter().map(|r| (r, None)).collect();
+        self.apply_system_routes_with_pref_src(with_src).await;
     }
 
     #[cfg(not(target_os = "android"))]
@@ -227,7 +237,13 @@ impl DeviceIOManager {
         }
     }
     #[cfg(not(target_os = "android"))]
-    pub async fn set_network(&self, ip: Ipv4Addr, prefix_len: u8) -> anyhow::Result<()> {
+    pub async fn set_network(
+        &self,
+        ip: Ipv4Addr,
+        prefix_len: u8,
+        ipv6: Option<std::net::Ipv6Addr>,
+        ula_prefix: Option<ipnet::Ipv6Net>,
+    ) -> anyhow::Result<()> {
         let mut guard = self.device.lock().await;
         let Some(device) = guard
             .runtime
@@ -237,14 +253,11 @@ impl DeviceIOManager {
         else {
             bail!("虚拟网卡尚未启动")
         };
-        // 虚拟网关（服务端下发的 10.26.x.1）是协议层概念，不设置到网卡
         if guard.network != Some((ip, prefix_len)) {
             device
                 .set_network_address(ip, prefix_len, None)
                 .context("设置IP失败")?;
         }
-        // Encapsulated packets use the deterministic node MAC. Keep a reused TAP
-        // consistent when its node ID changes without rebuilding the interface.
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",
@@ -263,26 +276,14 @@ impl DeviceIOManager {
                 .context("更新TAP MAC失败")?;
         }
         // 虚拟 IPv6 是可选能力，配置失败只记录日志，不影响 IPv4 组网。
-        if !guard.ipv6_unavailable {
+        if !guard.ipv6_unavailable
+            && let (Some(ipv6), Some(ula)) = (ipv6, ula_prefix)
+        {
             let result = (|| -> anyhow::Result<()> {
-                let ipv6 = crate::virtual_ipv6::address(ip);
                 if !device.addresses()?.contains(&std::net::IpAddr::V6(ipv6)) {
                     device
-                        .add_address_v6(ipv6, crate::virtual_ipv6::PREFIX_LEN)
+                        .add_address_v6(ipv6, ula.prefix_len())
                         .context("设置虚拟IPv6失败")?;
-                }
-                if let Some((old_ip, _)) = guard.network
-                    && old_ip != ip
-                {
-                    let old_ipv6 = crate::virtual_ipv6::address(old_ip);
-                    if device
-                        .addresses()?
-                        .contains(&std::net::IpAddr::V6(old_ipv6))
-                    {
-                        device
-                            .remove_address(old_ipv6.into())
-                            .context("清理旧虚拟IPv6失败")?;
-                    }
                 }
                 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                 {
@@ -296,7 +297,7 @@ impl DeviceIOManager {
                         .ipv6_routes
                         .as_mut()
                         .unwrap()
-                        .apply()
+                        .reconcile(&[ula])
                         .context("设置虚拟IPv6路由失败")?;
                 }
                 Ok(())
@@ -526,7 +527,7 @@ impl DeviceTask {
     }
 }
 
-fn create_device(config: DeviceConfig) -> anyhow::Result<AsyncDevice> {
+pub(crate) fn create_device(config: DeviceConfig) -> anyhow::Result<AsyncDevice> {
     #[cfg(unix)]
     use std::os::fd::IntoRawFd;
     #[cfg(target_os = "android")]

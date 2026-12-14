@@ -1,3 +1,4 @@
+pub mod capabilities;
 pub(crate) mod compression;
 pub mod context;
 pub mod core;
@@ -6,6 +7,9 @@ pub(crate) mod ethernet;
 pub(crate) mod event_script;
 #[cfg(feature = "fec")]
 pub(crate) mod fec;
+pub mod governance;
+pub mod identity;
+pub mod local_dns;
 pub mod log_manager;
 pub mod nat;
 pub mod network_info;

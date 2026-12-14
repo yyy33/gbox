@@ -51,10 +51,9 @@ public class AndroidVpnExample extends VpnService {
             throw new IllegalStateException("Failed to initialize VNT");
         }
 
-        // 无服务器去中心化配置：固定虚拟 IP 与种子锚点地址
+        // 无服务器去中心化配置：使用邀请链接确定性派生虚拟 IP 与 ULA IPv6
         networkConfig = new VntConfig.Builder()
-                .setNetworkCode("your_network_code")
-                .setIp("10.26.0.2/24")
+                .setInvite("gbox://join?v=2&p=<invite>")
                 .addPeerAddress("101.35.230.139:29873")
                 .setPassword("123456")
                 .setDeviceName("AndroidDevice")
@@ -86,7 +85,14 @@ public class AndroidVpnExample extends VpnService {
 
             // 3. 建立 VPN 接口（子网路由先指向 tun）并把 fd 交给 VNT；
             //    完整入站路由由变更循环按快照补齐
-            int tunFd = establishVpnInterface(establishedCidr, DEFAULT_MTU, Collections.emptyList());
+            int tunFd = establishVpnInterface(
+                    establishedCidr,
+                    registered.getVirtualIpv6(),
+                    registered.getVirtualIpv6PrefixLen(),
+                    registered.getVirtualIpv6Route(),
+                    DEFAULT_MTU,
+                    Collections.emptyList()
+            );
             network.startTun(tunFd);
             api = network.getApi();
             System.out.println("VNT started: " + establishedCidr);
@@ -145,7 +151,15 @@ public class AndroidVpnExample extends VpnService {
                 cidr = change.getIp();
             }
             int mtu = change.getMtu() != null ? change.getMtu() : DEFAULT_MTU;
-            int tunFd = establishVpnInterface(cidr, mtu, change.getRoutes());
+            NetworkResult currentNet = network.getNetwork();
+            int tunFd = establishVpnInterface(
+                    cidr,
+                    currentNet.getVirtualIpv6(),
+                    currentNet.getVirtualIpv6PrefixLen(),
+                    currentNet.getVirtualIpv6Route(),
+                    mtu,
+                    change.getRoutes()
+            );
             if (change.isInstanceRebuild()) {
                 // Avoid exposing an API for a generation which may be retired
                 // without a replacement when applying this snapshot fails.
@@ -171,7 +185,14 @@ public class AndroidVpnExample extends VpnService {
     }
 
     /** 按参数建立 VPN 接口并返回 detached fd。 */
-    private int establishVpnInterface(String cidr, int mtu, List<String> routes) throws Exception {
+    private int establishVpnInterface(
+            String cidr,
+            String ipv6Addr,
+            int ipv6PrefixLen,
+            String ipv6Route,
+            int mtu,
+            List<String> routes
+    ) throws Exception {
         String[] cidrParts = cidr.split("/", 2);
         String ip = cidrParts[0];
         int prefixLen = cidrParts.length == 2 ? Integer.parseInt(cidrParts[1]) : 24;
@@ -179,8 +200,13 @@ public class AndroidVpnExample extends VpnService {
         VpnService.Builder builder = new Builder();
         builder.setMtu(mtu);
         builder.addAddress(ip, prefixLen);
-        builder.addAddress(VirtualIpv6.address(ip), VirtualIpv6.PREFIX_LEN);
-        builder.addRoute("fd76:6e74::", VirtualIpv6.PREFIX_LEN);
+        if (ipv6Addr != null && !ipv6Addr.isEmpty()) {
+            builder.addAddress(ipv6Addr, ipv6PrefixLen);
+        }
+        if (ipv6Route != null && ipv6Route.contains("/")) {
+            String[] v6Parts = ipv6Route.split("/", 2);
+            builder.addRoute(v6Parts[0], Integer.parseInt(v6Parts[1]));
+        }
         builder.addRoute("ff00::", 8);
         // Android 的 addAddress 不会自动生成路由，必须显式把虚拟网段指向 tun；
         // 不要加 0.0.0.0/0，否则会劫持整机流量，普通上网请求也会进入 tun。

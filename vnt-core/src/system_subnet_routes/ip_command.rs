@@ -11,6 +11,7 @@ pub(crate) struct Route {
     destination: IpAddr,
     prefix: u8,
     gateway: Option<IpAddr>,
+    pref_source: Option<IpAddr>,
     if_index: u32,
 }
 
@@ -20,12 +21,18 @@ impl Route {
             destination,
             prefix,
             gateway: None,
+            pref_source: None,
             if_index: 0,
         }
     }
 
     pub(super) fn with_gateway(mut self, gateway: IpAddr) -> Self {
         self.gateway = Some(gateway);
+        self
+    }
+
+    pub(super) fn with_pref_source(mut self, pref_source: IpAddr) -> Self {
+        self.pref_source = Some(pref_source);
         self
     }
 
@@ -69,6 +76,9 @@ impl fmt::Display for Route {
         if let Some(gateway) = self.gateway {
             write!(f, " via {gateway}")?;
         }
+        if let Some(src) = self.pref_source {
+            write!(f, " src {src}")?;
+        }
         write!(f, " ifindex {}", self.if_index)
     }
 }
@@ -87,6 +97,11 @@ impl SystemRouteBackend {
             command.arg("via").arg(gateway.to_string());
         }
         command.arg("dev").arg(route.device_name()?);
+        if let Some(src) = route.pref_source
+            && operation == "add"
+        {
+            command.arg("src").arg(src.to_string());
+        }
         run_ip(&mut command, operation)?;
         Ok(())
     }

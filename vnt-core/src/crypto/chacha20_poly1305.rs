@@ -60,6 +60,7 @@ impl PacketCrypto {
             seq: Arc::new(AtomicU32::new(rand::random())),
         })
     }
+    #[cfg(test)]
     pub fn new_from_str(s: &str) -> io::Result<Self> {
         let hash = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
         let mut key_bytes = [0u8; 32];
@@ -92,16 +93,19 @@ impl PacketCrypto {
     }
 
     /// AAD 承担"认证"职责：覆盖传输中不变、但不参与 nonce 的头部字节
-    /// byte0(msg_type)/byte2(flags)/byte3(reserved)。
-    /// msg_type 与 flags（COMPRESSED/FEC/GATEWAY/ETHERNET）只由发送方设置、
-    /// 传输中不会被修改，必须纳入认证，否则中间人可翻转造成不可检测的
-    /// 丢包/语义篡改；ttl(byte1) 在中继转发时会递减，不能纳入 AAD。
-    fn make_aad<B: AsRef<[u8]>>(pkt: &NetPacket<B>) -> [u8; 3] {
+    /// AAD 承担"认证"职责：覆盖传输中不变、但不参与 nonce 的头部字节
+    /// byte0(msg_type)/byte2(flags)/byte3(reserved) 以及 network_tag(16..24)。
+    fn make_aad<B: AsRef<[u8]>>(pkt: &NetPacket<B>) -> [u8; 11] {
         let buf = pkt.buffer();
         if buf.len() < HEAD_LENGTH {
-            return [0; 3];
+            return [0; 11];
         }
-        [buf[0], buf[2], buf[3]]
+        let mut aad = [0u8; 11];
+        aad[0] = buf[0];
+        aad[1] = buf[2];
+        aad[2] = buf[3];
+        aad[3..11].copy_from_slice(&buf[16..24]);
+        aad
     }
 
     /// 计算 FEC 外层认证标签。只排除中继会递减的当前 TTL（低四位），

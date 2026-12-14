@@ -14,7 +14,8 @@ import java.util.List;
  * 接口，再由 {@link VntNetwork#applyRuntimeChange(int)} 消费。
  */
 public final class RuntimeChange {
-    private final String networkCode;
+    private final String networkName;
+    private final String rootPub;
     private final String deviceId;
     private final String deviceName;
     private final String ip;
@@ -23,10 +24,11 @@ public final class RuntimeChange {
     private final boolean needsVpnRebuild;
     private final boolean needsInstanceRebuild;
 
-    private RuntimeChange(String networkCode, String deviceId, String deviceName,
+    private RuntimeChange(String networkName, String rootPub, String deviceId, String deviceName,
                           String ip, Integer mtu, List<String> routes,
                           boolean needsVpnRebuild, boolean needsInstanceRebuild) {
-        this.networkCode = networkCode;
+        this.networkName = networkName;
+        this.rootPub = rootPub;
         this.deviceId = deviceId;
         this.deviceName = deviceName;
         this.ip = ip;
@@ -45,7 +47,8 @@ public final class RuntimeChange {
                 routes.add(values.get(i).toString());
             }
             return new RuntimeChange(
-                    config.optString("network_code", ""),
+                    config.optString("network_name", ""),
+                    config.optString("root_pub", ""),
                     config.optString("device_id", ""),
                     config.optString("device_name", ""),
                     config.isNull("ip") ? null : config.getString("ip"),
@@ -58,9 +61,12 @@ public final class RuntimeChange {
         }
     }
 
-    /** 网络码（订阅托管时由服务端管理）。 */
-    public String getNetworkCode() {
-        return networkCode;
+    public String getNetworkName() {
+        return networkName;
+    }
+
+    public String getRootPub() {
+        return rootPub;
     }
 
     public String getDeviceId() {
@@ -109,7 +115,7 @@ public final class RuntimeChange {
 
     @Override
     public String toString() {
-        return "RuntimeChange{networkCode='" + networkCode + "', deviceId='" + deviceId
+        return "RuntimeChange{networkName='" + networkName + "', rootPub='" + rootPub + "', deviceId='" + deviceId
                 + "', deviceName='" + deviceName + "', ip=" + ip + ", mtu=" + mtu
                 + ", routes=" + routes + ", needsVpnRebuild=" + needsVpnRebuild
                 + ", needsInstanceRebuild=" + needsInstanceRebuild + '}';

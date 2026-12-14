@@ -63,37 +63,66 @@ message PunchInfo{
   uint32 punch_model = 2;
 }
 
-// Identity exchanged only between VNT clients. device_id is deliberately not
-// part of this message: the virtual IPv4 address is the node identifier.
 message NodeSubnet {
   fixed32 network = 1;
   uint32 prefix_len = 2;
 }
 
+message RevocationProto {
+  bytes root_pub = 1;
+  bytes revoked_node_pub = 2;
+  uint64 seq = 3;
+  uint64 issued_at_ms = 4;
+  string reason = 5;
+  bytes root_sig = 6;
+}
+
+message CapabilityGrantProto {
+  bytes root_pub = 1;
+  bytes target_node_pub = 2;
+  uint32 granted_caps = 3;
+  uint64 seq = 4;
+  uint64 issued_at_ms = 5;
+  bytes root_sig = 6;
+}
+
+message GovernanceSync {
+  repeated RevocationProto revocations = 1;
+  repeated CapabilityGrantProto grants = 2;
+}
+
+// 阶段 2 密码学节点身份：包含节点公钥、防伪造 Ed25519 签名、ULA IPv6 与 5 项原子能力供给掩码
 message NodeIdentity {
   fixed32 ip = 1;
-  string name = 2;
-  string version = 3;
-  string network_code = 4;
-  repeated NodeSubnet advertised_subnets = 5;
+  optional bytes ipv6 = 2;
+  string name = 3;
+  string version = 4;
+  bytes root_pub = 5;
+  bytes node_pub = 6;
+  uint32 offered_caps = 7;
+  repeated NodeSubnet advertised_subnets = 8;
+  uint64 seq = 9;
+  bytes node_sig = 10;
 }
 
 message PeerHandshake {
   NodeIdentity identity = 1;
   fixed64 request_id = 2;
-}
-
-// Public metadata propagated through the graph. Network membership has
-// already been established by DirectConnect/Punch and is not broadcast.
-message PublicNodeIdentity {
-  // The enclosing NetPacket src_id is the authoritative node address.
-  reserved 1;
-  string name = 2;
-  string version = 3;
-  repeated NodeSubnet advertised_subnets = 4;
+  GovernanceSync governance = 3;
 }
 
 message NodeAnnouncement {
-  PublicNodeIdentity identity = 1;
+  NodeIdentity identity = 1;
   repeated fixed32 direct_peer_ips = 2;
+  GovernanceSync governance = 3;
+}
+
+message DnsForwardQuery {
+  fixed64 request_id = 1;
+  bytes wire_query = 2;
+}
+
+message DnsForwardResponse {
+  fixed64 request_id = 1;
+  bytes wire_response = 2;
 }

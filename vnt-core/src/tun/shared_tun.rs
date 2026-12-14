@@ -1,0 +1,586 @@
+use crate::context::NetworkAddr;
+use crate::context::config::DeviceMode;
+use crate::enhanced_tunnel::outbound::EnhancedOutbound;
+use crate::identity::NetworkId;
+use crate::nat::{AllowSubnetExternalRoute, NetInput};
+use crate::protocol::transmission::TransmissionBytes;
+use crate::tun::general::{BytesCodec, DeviceConfig, create_device};
+use crate::utils::task_control::{SubTask, TaskGroup};
+use anyhow::Context;
+use futures::{SinkExt, StreamExt};
+use ipnet::{Ipv4Net, Ipv6Net};
+use parking_lot::RwLock;
+use pnet_packet::ipv4::Ipv4Packet;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use tokio::sync::mpsc::{Receiver, Sender};
+use tun_rs::AsyncDevice;
+use tun_rs::async_framed::{DeviceFramedRead, DeviceFramedWrite};
+
+/// 单网络挂载在共享 TUN 设备上的描述符与隔离规则。
+#[derive(Clone)]
+pub(crate) struct NetworkTunBinding {
+    pub network_id: NetworkId,
+    pub local_v4: Ipv4Addr,
+    pub prefix_len: u8,
+    pub net_v4: Ipv4Net,
+    pub local_v6: Option<Ipv6Addr>,
+    pub net_v6: Option<Ipv6Net>,
+    pub remote_subnets: Vec<NetInput>,
+    pub allow_subnet: AllowSubnetExternalRoute,
+    pub outbound: Option<EnhancedOutbound>,
+}
+
+/// 纯逻辑的多网共享 TUN 分流索引与防串网隔离守卫（无平台 I/O，便于单测全覆盖）。
+#[derive(Clone, Default)]
+pub(crate) struct TunDispatchTable {
+    inner: Arc<RwLock<HashMap<NetworkId, NetworkTunBinding>>>,
+}
+
+impl TunDispatchTable {
+    pub fn upsert(&self, binding: NetworkTunBinding) {
+        self.inner.write().insert(binding.network_id, binding);
+    }
+
+    pub fn remove(&self, network_id: &NetworkId) {
+        self.inner.write().remove(network_id);
+    }
+
+    pub fn snapshot(&self) -> Vec<NetworkTunBinding> {
+        self.inner.read().values().cloned().collect()
+    }
+
+    /// OS TUN -> gbox 出站包路由判定：返回唯一目标网络 ID，不命中或源 IP 越界则丢弃。
+    pub fn select_outbound_ipv4(&self, src: Ipv4Addr, dst: Ipv4Addr) -> Option<NetworkTunBinding> {
+        if dst.is_unspecified() {
+            return None;
+        }
+        let guard = self.inner.read();
+        // 广播/组播必须按源 IP 严格匹配唯一所属虚拟网络，禁止跨网泛洪
+        if dst.is_broadcast() || dst.is_multicast() {
+            return guard.values().find(|b| b.local_v4 == src).cloned();
+        }
+        // 源地址若伪装成另一个活跃虚网网段内 IP，除非属于允许的出口规则，否则不允许串网
+        let mut best: Option<(u8, &NetworkTunBinding)> = None;
+        for binding in guard.values() {
+            if dst == binding.net_v4.broadcast() && src == binding.local_v4 {
+                return Some(binding.clone());
+            }
+            let mut matched_prefix: Option<u8> = None;
+            if binding.net_v4.contains(&dst) {
+                matched_prefix = Some(binding.net_v4.prefix_len());
+            }
+            for route in &binding.remote_subnets {
+                if route.net.contains(&dst)
+                    && matched_prefix.is_none_or(|p| route.net.prefix_len() > p)
+                {
+                    matched_prefix = Some(route.net.prefix_len());
+                }
+            }
+            if let Some(prefix) = matched_prefix {
+                // 隔离约束：如果源 IP 属于其他活跃虚拟网络的虚拟网段，则绝不转发
+                let source_belongs_to_other_net = guard.values().any(|other| {
+                    other.network_id != binding.network_id && other.net_v4.contains(&src)
+                });
+                if source_belongs_to_other_net {
+                    continue;
+                }
+                if best.is_none_or(|(best_p, _)| prefix > best_p) {
+                    best = Some((prefix, binding));
+                }
+            }
+        }
+        best.map(|(_, binding)| binding.clone())
+    }
+
+    /// OS TUN -> gbox IPv6 出站分流：按 ULA `/64` 与源地址匹配唯一网络。
+    pub fn select_outbound_ipv6(&self, src: Ipv6Addr, dst: Ipv6Addr) -> Option<NetworkTunBinding> {
+        let guard = self.inner.read();
+        if dst.is_multicast() {
+            return guard
+                .values()
+                .find(|b| b.net_v6.is_some_and(|prefix| prefix.contains(&src)))
+                .cloned();
+        }
+        for binding in guard.values() {
+            if let Some(net6) = binding.net_v6
+                && net6.contains(&dst)
+            {
+                let src_from_other = guard.values().any(|other| {
+                    other.network_id != binding.network_id
+                        && other.net_v6.is_some_and(|p| p.contains(&src))
+                });
+                if src_from_other {
+                    continue;
+                }
+                return Some(binding.clone());
+            }
+        }
+        None
+    }
+
+    /// gbox -> OS TUN 入站隔离校验：禁止某网络把其他活跃虚网的地址伪造成源 IP 注入共享 TUN。
+    pub fn validate_inbound_packet(
+        &self,
+        network_id: NetworkId,
+        net: &NetworkAddr,
+        data: &[u8],
+    ) -> bool {
+        let guard = self.inner.read();
+        if data.first().is_some_and(|v| v >> 4 == 6) {
+            let Some(ip) = crate::virtual_ipv6::packet(data) else {
+                return false;
+            };
+            let src = ip.get_source();
+            let dst = ip.get_destination();
+            if net.ipv6 != Some(dst) && !dst.is_multicast() {
+                return false;
+            }
+            let spoofs_other_net = guard.values().any(|other| {
+                other.network_id != network_id && other.net_v6.is_some_and(|p| p.contains(&src))
+            });
+            return !spoofs_other_net;
+        }
+        let Some(ipv4) = Ipv4Packet::new(data) else {
+            return false;
+        };
+        let src = ipv4.get_source();
+        let dst = ipv4.get_destination();
+        let spoofs_other_net = guard
+            .values()
+            .any(|other| other.network_id != network_id && other.net_v4.contains(&src));
+        if spoofs_other_net {
+            return false;
+        }
+        let allow_subnet = guard
+            .get(&network_id)
+            .is_some_and(|b| b.allow_subnet.allow(&dst));
+        dst == net.ip
+            || net.network().contains(&dst)
+            || dst == net.broadcast
+            || dst.is_broadcast()
+            || dst.is_multicast()
+            || allow_subnet
+    }
+}
+
+/// 全局唯一共享 TUN 网卡宿主（多虚拟网络共用单一三层 TUN 接口）。
+#[derive(Clone)]
+pub(crate) struct SharedTunHost {
+    task_group: TaskGroup,
+    dispatch: TunDispatchTable,
+    device: Arc<tokio::sync::Mutex<Option<Arc<AsyncDevice>>>>,
+    sender: Sender<TransmissionBytes>,
+    receiver: Arc<tokio::sync::Mutex<Option<Receiver<TransmissionBytes>>>>,
+    applied_v4: Arc<tokio::sync::Mutex<Vec<(Ipv4Addr, u8)>>>,
+    applied_v6: Arc<tokio::sync::Mutex<Vec<(Ipv6Addr, u8)>>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    ipv6_routes: Arc<tokio::sync::Mutex<Option<crate::system_subnet_routes::VirtualIpv6Routes>>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    system_routes:
+        Arc<tokio::sync::Mutex<Option<crate::system_subnet_routes::SystemRouteReconciler>>>,
+    io_tasks: Arc<tokio::sync::Mutex<Vec<SubTask>>>,
+}
+
+impl SharedTunHost {
+    pub fn new(task_group: TaskGroup) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::channel(2048);
+        Self {
+            task_group,
+            dispatch: TunDispatchTable::default(),
+            device: Arc::new(tokio::sync::Mutex::new(None)),
+            sender,
+            receiver: Arc::new(tokio::sync::Mutex::new(Some(receiver))),
+            applied_v4: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            applied_v6: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+            ipv6_routes: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+            system_routes: Arc::new(tokio::sync::Mutex::new(None)),
+            io_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// 创建一个绑定到固定 `NetworkId` 的发送通道，所有注入都会经过防串网隔离校验。
+    pub fn network_inbound_proxy(
+        &self,
+        network_id: NetworkId,
+    ) -> (crate::tun::TunInbound, SubTask) {
+        let (tx, mut rx) = crate::tun::tun_channel();
+        let host = self.clone();
+        let proxy_task = self.task_group.spawn_restartable(async move {
+            while let Some(data) = rx.receiver.recv().await {
+                let net_opt = host
+                    .dispatch
+                    .inner
+                    .read()
+                    .get(&network_id)
+                    .map(|b| NetworkAddr {
+                        gateway: None,
+                        broadcast: b.net_v4.broadcast(),
+                        ip: b.local_v4,
+                        prefix_len: b.prefix_len,
+                        ipv6: b.local_v6,
+                        ipv6_prefix_len: b.net_v6.map_or(64, |p| p.prefix_len()),
+                    });
+                let Some(net) = net_opt else {
+                    continue;
+                };
+                if !host
+                    .dispatch
+                    .validate_inbound_packet(network_id, &net, data.as_ref())
+                {
+                    continue;
+                }
+                if host.sender.send(data).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (tx, proxy_task)
+    }
+
+    pub async fn ensure_started(
+        &self,
+        tun_name: Option<String>,
+        mtu: Option<u16>,
+        #[cfg(unix)] tun_fd: Option<std::os::fd::OwnedFd>,
+    ) -> anyhow::Result<()> {
+        let mut dev_guard = self.device.lock().await;
+        if dev_guard.is_some() {
+            return Ok(());
+        }
+        let mut cfg = DeviceConfig::default().set_device_mode(DeviceMode::Tun);
+        if let Some(mtu) = mtu {
+            cfg = cfg.set_mtu(mtu);
+        }
+        if let Some(name) = tun_name {
+            cfg = cfg.set_tun_name(name);
+        }
+        #[cfg(unix)]
+        if let Some(fd) = tun_fd {
+            cfg = cfg.set_tun_fd(fd);
+        }
+        let device = Arc::new(create_device(cfg)?);
+        let receiver = self
+            .receiver
+            .lock()
+            .await
+            .take()
+            .context("shared TUN receiver already consumed")?;
+
+        let read_dev = device.clone();
+        let dispatch = self.dispatch.clone();
+        let out_task = self.task_group.spawn_restartable(async move {
+            let mut framed = DeviceFramedRead::new(read_dev, BytesCodec::new());
+            framed.set_read_buffer_size(2048);
+            while let Some(res) = framed.next().await {
+                let Ok(pkt) = res else {
+                    break;
+                };
+                let target = if pkt.first().is_some_and(|v| v >> 4 == 6) {
+                    crate::virtual_ipv6::packet(pkt.as_ref()).and_then(|ip| {
+                        dispatch.select_outbound_ipv6(ip.get_source(), ip.get_destination())
+                    })
+                } else if let Some(ipv4) = Ipv4Packet::new(pkt.as_ref()) {
+                    dispatch.select_outbound_ipv4(ipv4.get_source(), ipv4.get_destination())
+                } else {
+                    None
+                };
+                if let Some(binding) = target
+                    && let Some(outbound) = binding.outbound
+                {
+                    outbound.ip_outbound(pkt).await;
+                }
+            }
+        });
+
+        let write_dev = device.clone();
+        let in_task = self.task_group.spawn_restartable(async move {
+            let mut framed = DeviceFramedWrite::new(write_dev, BytesCodec::new());
+            let mut rx = receiver;
+            while let Some(pkt) = rx.recv().await {
+                if let Err(err) = framed.send(pkt).await {
+                    log::error!("shared TUN write error: {err:?}");
+                    break;
+                }
+            }
+        });
+
+        self.io_tasks.lock().await.extend([in_task, out_task]);
+        *dev_guard = Some(device);
+        Ok(())
+    }
+
+    pub fn dispatch_upsert_only(&self, binding: NetworkTunBinding) {
+        self.dispatch.upsert(binding);
+    }
+
+    pub async fn upsert_network(&self, binding: NetworkTunBinding) -> anyhow::Result<()> {
+        self.dispatch.upsert(binding);
+        self.reconcile_os_state().await
+    }
+
+    pub async fn remove_network(&self, network_id: &NetworkId) -> anyhow::Result<()> {
+        self.dispatch.remove(network_id);
+        self.reconcile_os_state().await
+    }
+
+    pub async fn reconcile_os_state(&self) -> anyhow::Result<()> {
+        let bindings = self.dispatch.snapshot();
+        #[cfg(target_os = "android")]
+        {
+            let _ = bindings;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let device = {
+                let guard = self.device.lock().await;
+                let Some(dev) = guard.as_ref().cloned() else {
+                    return Ok(());
+                };
+                dev
+            };
+            let desired_v4: Vec<(Ipv4Addr, u8)> = bindings
+                .iter()
+                .map(|b| (b.local_v4, b.prefix_len))
+                .collect();
+            let mut applied_v4 = self.applied_v4.lock().await;
+            if !desired_v4.is_empty() && applied_v4.is_empty() {
+                let (primary_ip, primary_prefix) = desired_v4[0];
+                device
+                    .set_network_address(primary_ip, primary_prefix, None)
+                    .context("设置共享TUN主IPv4失败")?;
+                applied_v4.push((primary_ip, primary_prefix));
+            }
+            for &(ip, prefix) in &desired_v4 {
+                if !applied_v4.contains(&(ip, prefix)) {
+                    if let Err(err) = device.add_address_v4(ip, prefix) {
+                        log::warn!("共享TUN追加IPv4 {ip}/{prefix} 失败: {err:#}");
+                    } else {
+                        applied_v4.push((ip, prefix));
+                    }
+                }
+            }
+            let stale_v4: Vec<(Ipv4Addr, u8)> = applied_v4
+                .iter()
+                .copied()
+                .filter(|item| !desired_v4.contains(item))
+                .collect();
+            for (ip, _) in stale_v4 {
+                if let Err(err) = device.remove_address(IpAddr::V4(ip)) {
+                    log::warn!("共享TUN清理过期IPv4 {ip} 失败: {err:#}");
+                } else {
+                    applied_v4.retain(|(existing, _)| *existing != ip);
+                }
+            }
+            drop(applied_v4);
+
+            // ULA /64 地址配置（容错，若宿主 sysctl disable_ipv6=1 则降级告警）
+            let desired_v6: Vec<(Ipv6Addr, u8)> = bindings
+                .iter()
+                .filter_map(|b| Some((b.local_v6?, b.net_v6?.prefix_len())))
+                .collect();
+            let mut applied_v6 = self.applied_v6.lock().await;
+            for &(ip6, prefix6) in &desired_v6 {
+                if !applied_v6.contains(&(ip6, prefix6)) {
+                    match device.add_address_v6(ip6, prefix6) {
+                        Ok(()) => applied_v6.push((ip6, prefix6)),
+                        Err(err) => log::warn!("共享TUN配置ULA IPv6 {ip6}/{prefix6} 失败: {err:#}"),
+                    }
+                }
+            }
+            let stale_v6: Vec<(Ipv6Addr, u8)> = applied_v6
+                .iter()
+                .copied()
+                .filter(|item| !desired_v6.contains(item))
+                .collect();
+            for (ip6, _) in stale_v6 {
+                if device.remove_address(IpAddr::V6(ip6)).is_ok() {
+                    applied_v6.retain(|(existing, _)| *existing != ip6);
+                }
+            }
+            drop(applied_v6);
+
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+            if let Ok(if_index) = device.if_index() {
+                let desired_ulas: Vec<Ipv6Net> = bindings.iter().filter_map(|b| b.net_v6).collect();
+                let mut v6_routes = self.ipv6_routes.lock().await;
+                if v6_routes.is_none()
+                    && let Ok(reconciler) =
+                        crate::system_subnet_routes::VirtualIpv6Routes::new(if_index)
+                {
+                    *v6_routes = Some(reconciler);
+                }
+                if let Some(reconciler) = v6_routes.as_mut()
+                    && let Err(err) = reconciler.reconcile(&desired_ulas)
+                {
+                    log::warn!("共享TUN ULA IPv6路由同步失败: {err:#}");
+                }
+                drop(v6_routes);
+
+                // 关键防坑：单 TUN 承载多虚拟网络时，必须为每条远端子网与 100.124.0.0/14 冲突映射路由
+                // 显式绑定对应网络的本机虚拟 IP 作为首选源地址 (pref_src)！
+                let desired_sys_routes: Vec<(NetInput, Option<Ipv4Addr>)> = bindings
+                    .iter()
+                    .flat_map(|b| {
+                        let local_v4 = b.local_v4;
+                        b.remote_subnets
+                            .iter()
+                            .cloned()
+                            .map(move |input| (input, Some(local_v4)))
+                    })
+                    .collect();
+                let mut sys_routes = self.system_routes.lock().await;
+                if sys_routes.is_none()
+                    && let Ok(reconciler) = crate::system_subnet_routes::prepare(if_index)
+                {
+                    *sys_routes = Some(reconciler);
+                }
+                if let Some(reconciler) = sys_routes.as_mut() {
+                    reconciler.apply_with_pref_src(desired_sys_routes);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub async fn stop(&self) {
+        let mut tasks = std::mem::take(&mut *self.io_tasks.lock().await);
+        for task in tasks.drain(..) {
+            task.stop().await;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            *self.system_routes.lock().await = None;
+            *self.ipv6_routes.lock().await = None;
+        }
+        *self.device.lock().await = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(
+        id_byte: u8,
+        local_v4: &str,
+        remote: Vec<&str>,
+        ula: &str,
+        local_v6: &str,
+    ) -> NetworkTunBinding {
+        let ip: Ipv4Addr = local_v4.parse().unwrap();
+        let net_v4 = Ipv4Net::new_assert(ip, 24).trunc();
+        let net_v6: Ipv6Net = ula.parse().unwrap();
+        NetworkTunBinding {
+            network_id: NetworkId([id_byte; 32]),
+            local_v4: ip,
+            prefix_len: 24,
+            net_v4,
+            local_v6: Some(local_v6.parse().unwrap()),
+            net_v6: Some(net_v6),
+            remote_subnets: remote
+                .into_iter()
+                .map(|r| r.parse::<NetInput>().unwrap())
+                .collect(),
+            allow_subnet: AllowSubnetExternalRoute::new(vec![]),
+            outbound: None,
+        }
+    }
+
+    #[test]
+    fn shared_tun_strictly_isolates_outbound_and_inbound_across_networks() {
+        let table = TunDispatchTable::default();
+        let net_a = NetworkId([0xaa; 32]);
+        let net_b = NetworkId([0xbb; 32]);
+
+        table.upsert(binding(
+            0xaa,
+            "100.64.10.2",
+            vec!["100.124.1.0/24,100.64.10.1"],
+            "fd11:1111:1111:1::/64",
+            "fd11:1111:1111:1::2",
+        ));
+        table.upsert(binding(
+            0xbb,
+            "100.64.20.5",
+            vec!["100.124.2.0/24,100.64.20.1"],
+            "fd22:2222:2222:1::/64",
+            "fd22:2222:2222:1::5",
+        ));
+
+        // 合法出站命中各自网络
+        assert_eq!(
+            table
+                .select_outbound_ipv4(
+                    "100.64.10.2".parse().unwrap(),
+                    "100.64.10.3".parse().unwrap()
+                )
+                .unwrap()
+                .network_id,
+            net_a
+        );
+        assert_eq!(
+            table
+                .select_outbound_ipv4(
+                    "100.64.20.5".parse().unwrap(),
+                    "100.124.2.10".parse().unwrap()
+                )
+                .unwrap()
+                .network_id,
+            net_b
+        );
+
+        // 严禁跨网源地址伪装或串网转发：Net A 的源 IP 发往 Net B 网段必须被拦截
+        assert!(
+            table
+                .select_outbound_ipv4(
+                    "100.64.10.2".parse().unwrap(),
+                    "100.64.20.9".parse().unwrap()
+                )
+                .is_none()
+        );
+
+        // IPv6 按 ULA /64 隔离
+        assert_eq!(
+            table
+                .select_outbound_ipv6(
+                    "fd11:1111:1111:1::2".parse().unwrap(),
+                    "fd11:1111:1111:1::9".parse().unwrap()
+                )
+                .unwrap()
+                .network_id,
+            net_a
+        );
+        assert!(
+            table
+                .select_outbound_ipv6(
+                    "fd11:1111:1111:1::2".parse().unwrap(),
+                    "fd22:2222:2222:1::9".parse().unwrap()
+                )
+                .is_none()
+        );
+
+        // 入站防欺骗校验：Net A 收到的报文如果 src 是 Net B 的虚网 IP，绝不允许注入共享 TUN
+        let mut spoofed = [0u8; 20];
+        spoofed[0] = 0x45;
+        spoofed[12..16].copy_from_slice(&Ipv4Addr::new(100, 64, 20, 9).octets());
+        spoofed[16..20].copy_from_slice(&Ipv4Addr::new(100, 64, 10, 2).octets());
+        let addr_a = NetworkAddr {
+            gateway: None,
+            broadcast: Ipv4Addr::new(100, 64, 10, 255),
+            ip: Ipv4Addr::new(100, 64, 10, 2),
+            prefix_len: 24,
+            ipv6: Some("fd11:1111:1111:1::2".parse().unwrap()),
+            ipv6_prefix_len: 64,
+        };
+        assert!(!table.validate_inbound_packet(net_a, &addr_a, &spoofed));
+
+        // 正常 Net A 入站放行
+        spoofed[12..16].copy_from_slice(&Ipv4Addr::new(100, 64, 10, 9).octets());
+        assert!(table.validate_inbound_packet(net_a, &addr_a, &spoofed));
+    }
+}

@@ -35,6 +35,8 @@ pub struct NetHeader {
     pub seq: U32<NetworkEndian>,
     pub src_id: U32<NetworkEndian>,
     pub dest_id: U32<NetworkEndian>,
+    /// Bytes 16..24: 虚拟网络短标识标签 SHA256("GBOX-NET-TAG-V2\0" || root_pub)[..8]
+    pub network_tag: [u8; 8],
 }
 const COMPRESSED: u8 = 0x80;
 const GATEWAY: u8 = 0x40;
@@ -104,6 +106,9 @@ pub enum MsgType {
 
     NodeAnnouncement = 29,
     DestinationUnreachable = 30,
+    GovernanceUpdate = 31,
+    DnsQuery = 32,
+    DnsResponse = 33,
 }
 impl From<MsgType> for u8 {
     fn from(val: MsgType) -> Self {
@@ -133,6 +138,9 @@ impl TryFrom<u8> for MsgType {
             21 => MsgType::DirectConnectRes,
             29 => MsgType::NodeAnnouncement,
             30 => MsgType::DestinationUnreachable,
+            31 => MsgType::GovernanceUpdate,
+            32 => MsgType::DnsQuery,
+            33 => MsgType::DnsResponse,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -189,6 +197,12 @@ impl<B: AsRef<[u8]>> NetPacket<B> {
         let buf = self.buffer.as_ref();
         u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]])
     }
+    pub fn network_tag(&self) -> [u8; 8] {
+        let buf = self.buffer.as_ref();
+        let mut tag = [0u8; 8];
+        tag.copy_from_slice(&buf[16..24]);
+        tag
+    }
     pub fn is_compressed(&self) -> bool {
         (self.buffer.as_ref()[2] & COMPRESSED) != 0
     }
@@ -236,6 +250,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> NetPacket<B> {
 
     pub fn set_dest_id(&mut self, id: u32) {
         self.buffer.as_mut()[12..16].copy_from_slice(&id.to_be_bytes());
+    }
+    pub fn set_network_tag(&mut self, tag: [u8; 8]) {
+        self.buffer.as_mut()[16..24].copy_from_slice(&tag);
     }
 
     fn set_flag(&mut self, mask: u8, value: bool) {
@@ -327,6 +344,9 @@ mod tests {
             MsgType::DirectConnectRes,
             MsgType::NodeAnnouncement,
             MsgType::DestinationUnreachable,
+            MsgType::GovernanceUpdate,
+            MsgType::DnsQuery,
+            MsgType::DnsResponse,
         ];
         for msg_type in all {
             let byte = u8::from(msg_type);
@@ -338,7 +358,7 @@ mod tests {
         }
         // 未分配或已删除的取值必须报错
         for invalid in [
-            0u8, 3, 7, 8, 13, 14, 15, 18, 19, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 34,
+            0u8, 3, 7, 8, 13, 14, 15, 18, 19, 22, 23, 24, 25, 26, 27, 28, 34, 35,
         ] {
             assert!(
                 MsgType::try_from(invalid).is_err(),

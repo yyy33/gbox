@@ -89,6 +89,11 @@ impl BasicOutbound {
         self.packet_crypto.encrypt_reserve()
     }
 
+    #[cfg(feature = "quic")]
+    pub fn network_tag(&self) -> [u8; crate::identity::NETWORK_TAG_LEN] {
+        self.packet_crypto.network_tag()
+    }
+
     #[cfg(feature = "fec")]
     pub fn fec_auth_reserve(&self) -> usize {
         self.packet_crypto.fec_auth_reserve()
@@ -717,6 +722,7 @@ impl HybridOutbound {
         if packet.src_id() == 0 {
             packet.set_src_id(net.ip.into());
         }
+        packet.set_network_tag(self.basic_outbound.network_tag());
 
         let len = packet.buffer().len() as u64;
 

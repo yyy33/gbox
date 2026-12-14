@@ -100,6 +100,11 @@ impl SubnetMappingTable {
             .map(|rule| translate(actual, rule.actual, rule.mapped))
     }
 
+    pub fn replace(&self, mut rules: Vec<SubnetMapping>) {
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.mapped.prefix_len()));
+        self.rules.store(Arc::new(rules));
+    }
+
     pub fn rules(&self) -> arc_swap::Guard<Arc<Vec<SubnetMapping>>> {
         self.rules.load()
     }

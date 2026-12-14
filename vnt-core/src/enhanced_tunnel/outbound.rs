@@ -8,6 +8,7 @@ use crate::nat::SubnetMappingTable;
 use crate::nat::subnet_packet::SubnetPacketMapper;
 use crate::protocol::transmission::TransmissionBytes;
 use crate::tunnel_core::outbound::HybridOutbound;
+use crate::tunnel_core::p2p::node_info::NodeInfoMap;
 use arc_swap::ArcSwap;
 use pnet_base::MacAddr;
 use pnet_packet::arp::ArpOperations;
@@ -46,10 +47,12 @@ pub struct EnhancedOutbound {
 /// dispatcher. A TUN task holds the outer value for its full lifetime.
 struct EnhancedOutboundInner {
     network: SharedNetworkAddr,
+    node_info_map: NodeInfoMap,
     #[cfg(feature = "quic")]
     enhanced_quic_outbound: EnhancedQuicOutbound,
     hybrid_outbound: HybridOutbound,
     subnet_mapping: SubnetMappingTable,
+    consumer_mapping: SubnetMappingTable,
     subnet_packet_mapper: SubnetPacketMapper,
     mac_table: MacTable,
 }
@@ -64,21 +67,26 @@ impl EnhancedOutbound {
             self.ipv4_outbound(data).await;
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         network: SharedNetworkAddr,
+        node_info_map: NodeInfoMap,
         #[cfg(feature = "quic")] enhanced_quic_outbound: EnhancedQuicOutbound,
         hybrid_outbound: HybridOutbound,
         subnet_mapping: SubnetMappingTable,
+        consumer_mapping: SubnetMappingTable,
         subnet_packet_mapper: SubnetPacketMapper,
         mac_table: MacTable,
     ) -> Self {
         Self {
             inner: Arc::new(ArcSwap::from_pointee(EnhancedOutboundInner {
                 network,
+                node_info_map,
                 #[cfg(feature = "quic")]
                 enhanced_quic_outbound,
                 hybrid_outbound,
                 subnet_mapping,
+                consumer_mapping,
                 subnet_packet_mapper,
                 mac_table,
             })),
@@ -114,7 +122,7 @@ impl EnhancedOutboundInner {
                     .ipv4_broadcast_outbound(net, data)
                     .await?;
             }
-        } else if let Some(peer) = crate::virtual_ipv6::node_id(dest)
+        } else if let Some(peer) = self.node_info_map.peer_by_ipv6(&dest)
             && peer != net.ip
             && net.network().contains(&peer)
             && peer != net.broadcast
@@ -235,6 +243,10 @@ impl EnhancedOutboundInner {
             } else {
                 vec![data]
             }
+        } else if let Some(actual_dest) = self.consumer_mapping.forward(dest) {
+            // 本机消费端冲突透明映射（去程重写：本机 local_mapped 100.124.x.y -> 对端真实 actual_dest）
+            self.subnet_packet_mapper
+                .map_destination(src, data, 0, dest, actual_dest)?
         } else {
             vec![data]
         };

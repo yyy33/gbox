@@ -179,8 +179,14 @@ pub struct TaskGroup {
     inner: Arc<TaskGroupInner>,
 }
 
+impl Default for TaskGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TaskGroup {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(TaskGroupInner::new()),
         }

@@ -19,7 +19,8 @@ public class VntConfig {
     private final List<String> subnetMappings;
     private final List<String> outputRoutes;
     private final boolean autoSyncSubnet;
-    private final String networkCode;
+    private final String networkName;
+    private final String invite;
     private final String password;
     private final String deviceId;
     private final String deviceName;
@@ -47,7 +48,8 @@ public class VntConfig {
         this.subnetMappings = builder.subnetMappings;
         this.outputRoutes = builder.outputRoutes;
         this.autoSyncSubnet = builder.autoSyncSubnet;
-        this.networkCode = builder.networkCode;
+        this.networkName = builder.networkName;
+        this.invite = builder.invite;
         this.password = builder.password;
         this.deviceId = builder.deviceId;
         this.deviceName = builder.deviceName;
@@ -74,8 +76,8 @@ public class VntConfig {
     String toJson() {
         JSONObject json = new JSONObject();
 
-        // 必填项
-        json.put("network_code", networkCode);
+        if (networkName != null) json.put("network_name", networkName);
+        if (invite != null) json.put("invite", invite);
 
         if (!peerAddresses.isEmpty()) {
             JSONArray peerArray = new JSONArray();
@@ -164,7 +166,8 @@ public class VntConfig {
         private List<String> subnetMappings = new ArrayList<>();
         private List<String> outputRoutes = new ArrayList<>();
         private boolean autoSyncSubnet = false;
-        private String networkCode;
+        private String networkName;
+        private String invite;
         private String password;
         private String deviceId;
         private String deviceName;
@@ -235,12 +238,13 @@ public class VntConfig {
             return this;
         }
 
-        /**
-         * 设置网络代码（必填）
-         * @param networkCode 组网代码
-         */
-        public Builder setNetworkCode(String networkCode) {
-            this.networkCode = networkCode;
+        public Builder setNetworkName(String networkName) {
+            this.networkName = networkName;
+            return this;
+        }
+
+        public Builder setInvite(String invite) {
+            this.invite = invite;
             return this;
         }
 
@@ -396,11 +400,8 @@ public class VntConfig {
          * 构建配置对象
          */
         public VntConfig build() {
-            if (ip == null || ip.isEmpty()) {
-                throw new IllegalArgumentException("A fixed IP/CIDR is required");
-            }
-            if (networkCode == null || networkCode.isEmpty()) {
-                throw new IllegalArgumentException("Network code must be specified");
+            if (invite == null || invite.isEmpty()) {
+                throw new IllegalArgumentException("Invite URI must be specified");
             }
             return new VntConfig(this);
         }

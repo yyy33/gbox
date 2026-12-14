@@ -133,6 +133,9 @@ struct RouteState {
     /// One peer may own several RouteKeys, so suppression must not be keyed by
     /// the physical route itself.
     unreachable_paths: HashMap<(Ipv4Addr, Ipv4Addr), Instant>,
+    /// Peers lacking `ANCHOR_RELAY` capability (or revoked) must not be chosen
+    /// as relay next-hops (`metric > 1`) or opportunistic relay candidates.
+    disallowed_relays: HashSet<Ipv4Addr>,
 }
 
 impl Default for RouteTable {
@@ -371,6 +374,9 @@ impl RouteTable {
                     .iter()
                     .filter_map(|route| {
                         let owner = state.route_key_owner.get(&route.route_key()).copied()?;
+                        if !route.is_direct() && state.disallowed_relays.contains(&owner) {
+                            return None;
+                        }
                         (!is_suppressed(&state, *destination, owner, now))
                             .then_some((owner, *route))
                     })
@@ -436,12 +442,56 @@ impl RouteTable {
         self.inner.remove_oldest_route(expired_time)
     }
 
+    pub fn sync_disallowed_relays(&self, disallowed: HashSet<Ipv4Addr>) {
+        self.inner.state.write().disallowed_relays = disallowed;
+    }
+
+    /// 立即移除被吊销节点的全部直连与中继路由，返回涉及的 (dest_ip, RouteKey)。
+    pub fn remove_peer_routes(&self, peer: Ipv4Addr) -> Vec<(Ipv4Addr, RouteKey)> {
+        let mut state = self.inner.state.write();
+        let peer_keys: HashSet<RouteKey> = state
+            .route_key_owner
+            .iter()
+            .filter_map(|(key, owner)| (*owner == peer).then_some(*key))
+            .collect();
+        let mut removed = Vec::new();
+        state.route_table.retain(|dest, routes| {
+            let old_len = routes.len();
+            if *dest == peer {
+                for route in routes.iter() {
+                    removed.push((*dest, route.route_key()));
+                }
+                return false;
+            }
+            routes.retain(|route| {
+                let drop_route = peer_keys.contains(&route.route_key());
+                if drop_route {
+                    removed.push((*dest, route.route_key()));
+                }
+                !drop_route
+            });
+            routes.len() == old_len || !routes.is_empty()
+        });
+        for key in &peer_keys {
+            state.route_key_owner.remove(key);
+        }
+        state
+            .route_key_time
+            .retain(|(dest, key), _| *dest != peer && !peer_keys.contains(key));
+        state
+            .unreachable_paths
+            .retain(|(dest, hop), _| *dest != peer && *hop != peer);
+        state.disallowed_relays.remove(&peer);
+        removed
+    }
+
     pub fn clear(&self) {
         let mut state = self.inner.state.write();
         state.route_table.clear();
         state.route_key_time.clear();
         state.route_key_owner.clear();
         state.unreachable_paths.clear();
+        state.disallowed_relays.clear();
     }
 }
 
@@ -459,6 +509,11 @@ impl RouteTableInner {
                 }
                 let owner = state.route_key_owner.get(&key).copied();
                 if owner.is_some() && owner == excluded_owner {
+                    return false;
+                }
+                if !route.is_direct()
+                    && owner.is_some_and(|next_hop| state.disallowed_relays.contains(&next_hop))
+                {
                     return false;
                 }
                 owner.is_none_or(|next_hop| !is_suppressed(&state, *id, next_hop, now))
@@ -504,7 +559,10 @@ impl RouteTableInner {
         let mut selected = None;
 
         for (peer, routes) in &state.route_table {
-            if excluded_owner == Some(*peer) || is_suppressed(&state, destination, *peer, now) {
+            if excluded_owner == Some(*peer)
+                || state.disallowed_relays.contains(peer)
+                || is_suppressed(&state, destination, *peer, now)
+            {
                 continue;
             }
             let Some(route) = routes
@@ -792,6 +850,7 @@ fn direct_route_matches_policy(route: &Route, policy: PunchPolicy) -> bool {
 mod tests {
     use super::*;
     use crate::tunnel_core::p2p::node_info::{NodeInfo, NodeInfoMap};
+    use ipnet::Ipv4Net;
 
     /// rtt 极大（>39s）时分母不能 u32 溢出（debug 构建下溢出会 panic）
     #[test]
@@ -942,6 +1001,22 @@ mod tests {
         assert_eq!(route.loss_rate(), 375);
     }
 
+    fn test_node(ip: Ipv4Addr, name: &str, advertised_subnets: Vec<Ipv4Net>) -> NodeInfo {
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes[..4].copy_from_slice(&ip.octets());
+        NodeInfo {
+            ip,
+            ipv6: None,
+            node_pub: crate::identity::NodePublicId(pub_bytes),
+            name: name.to_string(),
+            version: "2".to_string(),
+            offered_caps: crate::capabilities::CapabilitySet::DEFAULT_OFFER,
+            effective_caps: crate::capabilities::CapabilitySet::DEFAULT_OFFER,
+            advertised_subnets,
+            seq: 1,
+        }
+    }
+
     #[test]
     fn repeated_gossip_preserves_measured_route_quality_and_refreshes_identity() {
         let table = RouteTable::new();
@@ -952,12 +1027,7 @@ mod tests {
             "127.0.0.1:1991".parse().unwrap(),
             "127.0.0.1:2991".parse().unwrap(),
         );
-        let mut node = NodeInfo {
-            ip: peer,
-            name: "before".to_string(),
-            version: "2".to_string(),
-            advertised_subnets: Vec::new(),
-        };
+        let mut node = test_node(peer, "before", Vec::new());
 
         assert!(table.add_gossip_route(peer, Route::from_default_rt(key, 2)));
         nodes.upsert(node.clone());
@@ -987,12 +1057,11 @@ mod tests {
             "127.0.0.1:1993".parse().unwrap(),
             "127.0.0.1:2993".parse().unwrap(),
         );
-        let node = NodeInfo {
-            ip: peer,
-            name: "known-via-gossip".to_string(),
-            version: "2".to_string(),
-            advertised_subnets: vec!["192.168.4.0/24".parse().unwrap()],
-        };
+        let node = test_node(
+            peer,
+            "known-via-gossip",
+            vec!["192.168.4.0/24".parse().unwrap()],
+        );
 
         table.add_gossip_route(peer, Route::from_default_rt(gossip_key, 2));
         nodes.upsert(node.clone());
@@ -1223,12 +1292,7 @@ mod tests {
             "127.0.0.1:2116".parse().unwrap(),
             "127.0.0.1:3116".parse().unwrap(),
         );
-        let mut identity = NodeInfo {
-            ip: peer,
-            name: "before".to_string(),
-            version: "2".to_string(),
-            advertised_subnets: Vec::new(),
-        };
+        let mut identity = test_node(peer, "before", Vec::new());
 
         table.add_gossip_route(peer, Route::from_default_rt(old_key, 2));
         nodes.upsert(identity.clone());
@@ -1284,12 +1348,7 @@ mod tests {
         assert_eq!(table.direct_routes(None), vec![key]);
         assert!(nodes.get(&peer).is_none());
 
-        let node = NodeInfo {
-            ip: peer,
-            name: "legacy-peer".to_string(),
-            version: "2".to_string(),
-            advertised_subnets: Vec::new(),
-        };
+        let node = test_node(peer, "legacy-peer", Vec::new());
         table.add_gossip_route(peer, Route::from_default_rt(key, 1));
         nodes.upsert(node.clone());
         assert_eq!(nodes.get(&peer), Some(node));
@@ -1305,12 +1364,7 @@ mod tests {
             "127.0.0.1:2191".parse().unwrap(),
             "127.0.0.1:3191".parse().unwrap(),
         );
-        let node = NodeInfo {
-            ip: peer,
-            name: "early-announcement".to_string(),
-            version: "2".to_string(),
-            advertised_subnets: Vec::new(),
-        };
+        let node = test_node(peer, "early-announcement", Vec::new());
 
         table.add_gossip_route(peer, Route::from_default_rt(key, 1));
         nodes.upsert(node.clone());
@@ -1333,12 +1387,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let node = NodeInfo {
-                ip: ip.parse().unwrap(),
-                name: name.to_string(),
-                version: "2".to_string(),
-                advertised_subnets: Vec::new(),
-            };
+            let node = test_node(ip.parse().unwrap(), name, Vec::new());
             if index == 0 {
                 table.add_owner_route(node.ip, via_b);
                 table.add_gossip_route(node.ip, Route::from_default_rt(via_b, 1));

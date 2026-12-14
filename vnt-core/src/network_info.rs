@@ -498,8 +498,7 @@ mod rebuild_recovery_tests {
     use super::*;
 
     fn standalone_config(name: &str) -> Config {
-        Config {
-            network_code: name.into(),
+        let mut config = Config {
             device_id: name.into(),
             device_name: name.into(),
             ip: Some("10.26.0.2/24".parse().unwrap()),
@@ -507,7 +506,9 @@ mod rebuild_recovery_tests {
             device_mode: DeviceMode::No,
             no_punch: true,
             ..Config::default()
-        }
+        };
+        config.generate_identity_for_test(name);
+        config
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -38,9 +38,8 @@ impl TunDataInbound {
             let Some(ip) = crate::virtual_ipv6::packet(data.as_ref()) else {
                 return Ok(());
             };
-            if ip.get_destination() != crate::virtual_ipv6::address(net.ip)
-                && !ip.get_destination().is_multicast()
-            {
+            let dest_v6 = ip.get_destination();
+            if net.ipv6 != Some(dest_v6) && !dest_v6.is_multicast() {
                 return Ok(());
             }
             let length = 40 + usize::from(ip.get_payload_length());
@@ -100,6 +99,8 @@ mod tests {
             broadcast: Ipv4Addr::new(10, 26, 0, 255),
             ip: Ipv4Addr::new(10, 26, 0, 2),
             prefix_len: 24,
+            ipv6: Some("fd11:2233:4455:1::2".parse().unwrap()),
+            ipv6_prefix_len: 64,
         }
     }
 

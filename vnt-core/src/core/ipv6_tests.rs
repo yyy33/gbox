@@ -6,14 +6,14 @@ use crate::utils::task_control::TaskGroupManager;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::time::Duration;
 
-fn ipv6(source: Ipv4Addr, destination: std::net::Ipv6Addr) -> TransmissionBytes {
+fn ipv6(source_v6: std::net::Ipv6Addr, destination: std::net::Ipv6Addr) -> TransmissionBytes {
     let mut data = TransmissionBytes::with_capacity(HEAD_LENGTH + 14, 1600);
     let mut bytes = vec![0u8; 1280];
     bytes[0] = 0x60;
     bytes[4..6].copy_from_slice(&1240u16.to_be_bytes());
     bytes[6] = 17;
     bytes[7] = 64;
-    bytes[8..24].copy_from_slice(&crate::virtual_ipv6::address(source).octets());
+    bytes[8..24].copy_from_slice(&source_v6.octets());
     bytes[24..40].copy_from_slice(&destination.octets());
     bytes[40..].fill(0xab);
     data.put(&bytes).unwrap();
@@ -42,12 +42,25 @@ async fn exercise_ipv6_transports(features: bool) {
         .map(|(udp, _)| udp.local_addr().unwrap().port())
         .collect::<Vec<_>>();
     drop(sockets);
+    let root = crate::identity::NetworkRootFile::generate(&format!("ipv6-test-{}", ports[0]), None)
+        .unwrap();
+    let psk = root.network_psk().unwrap();
     let mut managers = Vec::new();
     let mut guards = Vec::new();
     let mut receivers = Vec::new();
     for (index, mode) in modes.into_iter().enumerate() {
+        let offer_capabilities = if index == 1 {
+            crate::capabilities::CapabilitySet::L3_MESH
+                .union(crate::capabilities::CapabilitySet::ANCHOR_RELAY)
+        } else {
+            crate::capabilities::CapabilitySet::DEFAULT_OFFER
+        };
         let config = Config {
-            network_code: format!("ipv6-test-{}", ports[0]),
+            network_name: root.network_name.clone(),
+            root_pub: Some(root.root_pub),
+            network_psk: Some(psk),
+            ula_prefix: Some(root.ula_prefix_v6),
+            offer_capabilities,
             device_id: format!("ipv6-{index}"),
             device_name: format!("ipv6-{index}"),
             ip: Some(format!("10.26.0.{}/24", index + 2).parse().unwrap()),
@@ -114,7 +127,7 @@ async fn exercise_ipv6_transports(features: bool) {
         for dest in [0, 1] {
             let source_net = managers[source].current_network().await.unwrap();
             let dest_net = managers[dest].current_network().await.unwrap();
-            let mut ns = crate::ethernet::tests::ipv6_ns(dest_net.ip, false, false);
+            let mut ns = crate::ethernet::tests::ipv6_ns(dest_net.ipv6.unwrap(), false, false);
             ns[6..12].copy_from_slice(&crate::ethernet::mac_from_ip(source_net.ip).octets());
             let mut frame = TransmissionBytes::with_capacity(HEAD_LENGTH, HEAD_LENGTH + ns.len());
             frame.put(&ns).unwrap();
@@ -146,10 +159,8 @@ async fn exercise_ipv6_transports(features: bool) {
                 continue;
             }
             let net = managers[source].current_network().await.unwrap();
-            let packet = ipv6(
-                net.ip,
-                crate::virtual_ipv6::address(Ipv4Addr::new(10, 26, 0, dest as u8 + 2)),
-            );
+            let target_net = managers[dest].current_network().await.unwrap();
+            let packet = ipv6(net.ipv6.unwrap(), target_net.ipv6.unwrap());
             let expected = packet.as_ref().to_vec();
             let outbound = managers[source].enhanced_outbound.as_ref().unwrap();
             if modes[source] == DeviceMode::Tap {
@@ -182,7 +193,7 @@ async fn exercise_ipv6_transports(features: bool) {
     // Arbitrary IPv6 addresses remain transparent between TAP endpoints.
     let source_net = managers[2].current_network().await.unwrap();
     let dest_net = managers[3].current_network().await.unwrap();
-    let arbitrary = ipv6(source_net.ip, "2001:db8::1234".parse().unwrap());
+    let arbitrary = ipv6(source_net.ipv6.unwrap(), "2001:db8::1234".parse().unwrap());
     let expected = arbitrary.as_ref().to_vec();
     managers[2]
         .enhanced_outbound
@@ -201,10 +212,8 @@ async fn exercise_ipv6_transports(features: bool) {
 
     // A TAP can host any IPv6, including a derived-looking address whose suffix
     // names a different node. The destination MAC, not that suffix, owns the frame.
-    let misleading = ipv6(
-        source_net.ip,
-        crate::virtual_ipv6::address(Ipv4Addr::new(10, 26, 0, 2)),
-    );
+    let tun0_v6 = managers[0].current_network().await.unwrap().ipv6.unwrap();
+    let misleading = ipv6(source_net.ipv6.unwrap(), tun0_v6);
     let expected = misleading.as_ref().to_vec();
     managers[2]
         .enhanced_outbound
@@ -229,10 +238,7 @@ async fn exercise_ipv6_transports(features: bool) {
 
     // Unknown unicast is flooded. A TUN must still apply the destination MAC
     // filter rather than consume a frame addressed to some other L2 device.
-    let unknown = ipv6(
-        source_net.ip,
-        crate::virtual_ipv6::address(Ipv4Addr::new(10, 26, 0, 2)),
-    );
+    let unknown = ipv6(source_net.ipv6.unwrap(), tun0_v6);
     let mut frame = crate::ethernet::wrap_ipv6(unknown, source_net.ip, &dest_net).unwrap();
     frame[..6].copy_from_slice(&[2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
     let expected = frame.as_ref().to_vec();
@@ -253,7 +259,7 @@ async fn exercise_ipv6_transports(features: bool) {
             .is_err()
     );
 
-    let ns = crate::ethernet::tests::ipv6_ns(Ipv4Addr::new(10, 26, 0, 2), false, true);
+    let ns = crate::ethernet::tests::ipv6_ns(tun0_v6, false, true);
     let mut frame = TransmissionBytes::with_capacity(HEAD_LENGTH, HEAD_LENGTH + ns.len());
     frame.put(&ns).unwrap();
     managers[2]
@@ -281,7 +287,7 @@ async fn exercise_ipv6_transports(features: bool) {
         .enhanced_outbound
         .as_ref()
         .unwrap()
-        .ip_outbound(ipv6(net.ip, multicast))
+        .ip_outbound(ipv6(net.ipv6.unwrap(), multicast))
         .await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), receivers[1].recv())
@@ -295,7 +301,7 @@ async fn exercise_ipv6_transports(features: bool) {
         .enhanced_outbound
         .as_ref()
         .unwrap()
-        .ip_outbound(ipv6(net.ip, multicast))
+        .ip_outbound(ipv6(net.ipv6.unwrap(), multicast))
         .await;
     for dest in 1..4 {
         let received = tokio::time::timeout(Duration::from_secs(3), receivers[dest].recv())

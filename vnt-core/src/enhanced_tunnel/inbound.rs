@@ -38,6 +38,7 @@ struct EnhancedInboundInner {
     device_mode: DeviceMode,
     hybrid_outbound: HybridOutbound,
     subnet_mapping: SubnetMappingTable,
+    consumer_mapping: SubnetMappingTable,
     subnet_packet_mapper: SubnetPacketMapper,
     mac_table: MacTable,
 }
@@ -52,6 +53,7 @@ impl EnhancedInbound {
         device_mode: DeviceMode,
         hybrid_outbound: HybridOutbound,
         subnet_mapping: SubnetMappingTable,
+        consumer_mapping: SubnetMappingTable,
         subnet_packet_mapper: SubnetPacketMapper,
         mac_table: MacTable,
     ) -> Self {
@@ -65,6 +67,7 @@ impl EnhancedInbound {
                 device_mode,
                 hybrid_outbound,
                 subnet_mapping,
+                consumer_mapping,
                 subnet_packet_mapper,
                 mac_table,
             })),
@@ -122,7 +125,9 @@ impl EnhancedInboundInner {
                 && ethernet
                 && crate::virtual_ipv6::is_ndp(&buf[offset..])
             {
-                if let Some(reply) = crate::ethernet::build_ndp_reply(buf.as_ref(), network_addr.ip)
+                if let Some(own_v6) = network_addr.ipv6
+                    && let Some(reply) =
+                        crate::ethernet::build_ndp_reply(buf.as_ref(), network_addr.ip, own_v6)
                 {
                     self.hybrid_outbound
                         .ethernet_unicast_outbound(*network_addr, src, reply)
@@ -170,7 +175,8 @@ impl EnhancedInboundInner {
                     bail!("EnhancedInbound not ipv4")
                 };
                 let mapped = ipv4.get_destination();
-                let buffers = if let Some(actual) = self.subnet_mapping.forward(mapped) {
+                let actual_src = ipv4.get_source();
+                let exporter_buffers = if let Some(actual) = self.subnet_mapping.forward(mapped) {
                     match self
                         .subnet_packet_mapper
                         .map_destination(src, buf, ip_offset, mapped, actual)
@@ -183,6 +189,30 @@ impl EnhancedInboundInner {
                     }
                 } else {
                     vec![buf]
+                };
+                // 本机消费端冲突透明映射（回程还原：远端 actual_src -> 本机 local_mapped 100.124.x.y）
+                let buffers = if let Some(local_mapped) = self.consumer_mapping.reverse(actual_src)
+                {
+                    let mut mapped_packets = Vec::with_capacity(exporter_buffers.len());
+                    for pkt in exporter_buffers {
+                        match self.subnet_packet_mapper.map_source(
+                            src,
+                            pkt,
+                            ip_offset,
+                            actual_src,
+                            local_mapped,
+                        ) {
+                            Ok(res) => mapped_packets.extend(res),
+                            Err(error) => {
+                                log::debug!(
+                                    "drop invalid inbound consumer-mapped IPv4 packet: {error:#}"
+                                );
+                            }
+                        }
+                    }
+                    mapped_packets
+                } else {
+                    exporter_buffers
                 };
                 for buf in buffers {
                     self.inbound_turn(buf, network_addr, src, ethernet).await?;

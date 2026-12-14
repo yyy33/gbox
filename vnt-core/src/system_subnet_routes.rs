@@ -1,8 +1,10 @@
 #![cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 
 use crate::nat::NetInput;
+use ipnet::Ipv6Net;
 #[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
 use route_manager::{Route, RouteManager};
+use std::net::{IpAddr, Ipv4Addr};
 
 #[cfg(all(target_os = "linux", not(feature = "route-manager")))]
 mod ip_command;
@@ -12,7 +14,7 @@ use ip_command::{Route, SystemRouteBackend};
 /// Own only routes actually added by VNT; connected/system routes are left untouched.
 pub(crate) struct VirtualIpv6Routes<B: RouteBackend = SystemRouteBackend> {
     backend: B,
-    installed: Vec<Route>,
+    installed: Vec<(Ipv6Net, Route)>,
     if_index: u32,
 }
 
@@ -27,17 +29,35 @@ impl VirtualIpv6Routes<SystemRouteBackend> {
 }
 
 impl<B: RouteBackend> VirtualIpv6Routes<B> {
-    pub(crate) fn apply(&mut self) -> std::io::Result<()> {
-        for (address, prefix) in [
-            (crate::virtual_ipv6::PREFIX, 96),
-            ("ff00::".parse().unwrap(), 8),
-        ] {
-            let route = Route::new(address.into(), prefix).with_if_index(self.if_index);
+    pub(crate) fn reconcile(&mut self, ula_prefixes: &[Ipv6Net]) -> std::io::Result<()> {
+        let mut desired: Vec<Ipv6Net> = ula_prefixes.to_vec();
+        let ff00: Ipv6Net = "ff00::/8".parse().expect("valid multicast prefix");
+        if !desired.contains(&ff00) {
+            desired.push(ff00);
+        }
+
+        let mut remaining = Vec::with_capacity(self.installed.len());
+        for (prefix, route) in std::mem::take(&mut self.installed) {
+            if desired.contains(&prefix) {
+                remaining.push((prefix, route));
+            } else if let Err(error) = self.backend.delete(&route) {
+                log::warn!("delete stale ipv6 route [{route}] error: {error:?}");
+                remaining.push((prefix, route));
+            }
+        }
+        self.installed = remaining;
+
+        for prefix in desired {
+            if self.installed.iter().any(|(p, _)| *p == prefix) {
+                continue;
+            }
+            let route = Route::new(prefix.network().into(), prefix.prefix_len())
+                .with_if_index(self.if_index);
             if self.backend.contains(&route)? {
                 continue;
             }
             match self.backend.add(&route) {
-                Ok(()) => self.installed.push(route),
+                Ok(()) => self.installed.push((prefix, route)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -48,7 +68,7 @@ impl<B: RouteBackend> VirtualIpv6Routes<B> {
 
 impl<B: RouteBackend> Drop for VirtualIpv6Routes<B> {
     fn drop(&mut self) {
-        for route in &self.installed {
+        for (_, route) in &self.installed {
             let _ = self.backend.delete(route);
         }
     }
@@ -65,8 +85,24 @@ pub(crate) struct SystemRouteReconciler {
 }
 
 impl SystemRouteReconciler {
+    #[allow(dead_code)]
     pub(crate) fn apply(&mut self, desired: Vec<NetInput>) {
-        self.inner.reconcile(desired)
+        let entries = desired
+            .into_iter()
+            .map(|input| SystemRouteSpec {
+                input,
+                pref_src: None,
+            })
+            .collect();
+        self.inner.reconcile(entries)
+    }
+
+    pub(crate) fn apply_with_pref_src(&mut self, desired: Vec<(NetInput, Option<Ipv4Addr>)>) {
+        let entries = desired
+            .into_iter()
+            .map(|(input, pref_src)| SystemRouteSpec { input, pref_src })
+            .collect();
+        self.inner.reconcile(entries)
     }
 }
 
@@ -104,10 +140,16 @@ impl RouteBackend for SystemRouteBackend {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SystemRouteSpec {
+    input: NetInput,
+    pref_src: Option<Ipv4Addr>,
+}
+
 struct RouteReconciler<B: RouteBackend> {
     backend: B,
     if_index: u32,
-    installed: Vec<NetInput>,
+    installed: Vec<SystemRouteSpec>,
 }
 
 impl RouteReconciler<SystemRouteBackend> {
@@ -121,41 +163,51 @@ impl RouteReconciler<SystemRouteBackend> {
 }
 
 impl<B: RouteBackend> RouteReconciler<B> {
-    fn route(&self, input: &NetInput) -> Route {
-        Route::new(input.net.network().into(), input.net.prefix_len())
-            .with_gateway(input.target_ip.into())
-            .with_if_index(self.if_index)
+    fn route(&self, spec: &SystemRouteSpec) -> Route {
+        let route = Route::new(spec.input.net.network().into(), spec.input.net.prefix_len())
+            .with_gateway(spec.input.target_ip.into())
+            .with_if_index(self.if_index);
+        if let Some(pref_src) = spec.pref_src {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            return route.with_pref_source(IpAddr::V4(pref_src));
+        }
+        route
     }
 
     /// 单条路由失败（如同前缀路由已产生的 EEXIST）只告警跳过：路由冲突
     /// 不应让组网启动失败。失败条目不记入 installed，后续 reconcile 会重试；
     /// 删除失败的条目保留在 installed 中，供重试与 Drop 清理。
-    fn reconcile(&mut self, desired: Vec<NetInput>) {
+    fn reconcile(&mut self, desired: Vec<SystemRouteSpec>) {
         let stale = self
             .installed
             .iter()
-            .filter(|route| !desired.contains(route))
+            .filter(|spec| !desired.contains(spec))
             .cloned()
             .collect::<Vec<_>>();
-        for input in stale {
-            let route = self.route(&input);
+        for spec in stale {
+            let route = self.route(&spec);
             match self.backend.delete(&route) {
                 Ok(()) => {
-                    self.installed.retain(|installed| installed != &input);
+                    self.installed.retain(|installed| installed != &spec);
                     log::info!("delete route [{route}] successful");
                 }
                 Err(error) => log::warn!("delete route [{route}] error: {error:?}"),
             }
         }
 
-        for input in desired {
-            if self.installed.contains(&input) {
+        for spec in desired {
+            if self.installed.contains(&spec) {
                 continue;
             }
-            let route = self.route(&input);
+            let route = self.route(&spec);
             match self.backend.add(&route) {
                 Ok(()) => {
-                    self.installed.push(input);
+                    self.installed.push(spec);
                     log::info!("add route [{route}] successful");
                 }
                 Err(error) => log::warn!("add route [{route}] error: {error:?}"),
@@ -167,8 +219,8 @@ impl<B: RouteBackend> RouteReconciler<B> {
 impl<B: RouteBackend> Drop for RouteReconciler<B> {
     fn drop(&mut self) {
         let installed = std::mem::take(&mut self.installed);
-        for input in installed {
-            let route = self.route(&input);
+        for spec in installed {
+            let route = self.route(&spec);
             if let Err(error) = self.backend.delete(&route) {
                 log::warn!("cleanup route [{route}] error: {error:?}");
             }
@@ -206,7 +258,8 @@ mod tests {
 
     #[test]
     fn ipv6_routes_are_idempotent_retry_errors_and_preserve_system_routes() {
-        let connected = Route::new(crate::virtual_ipv6::PREFIX.into(), 96).with_if_index(7);
+        let ula: Ipv6Net = "fd11:2233:4455:1::/64".parse().unwrap();
+        let connected = Route::new(ula.network().into(), ula.prefix_len()).with_if_index(7);
         let routes = Arc::new(Mutex::new(vec![connected.clone()]));
         {
             let mut reconciler = VirtualIpv6Routes {
@@ -217,10 +270,10 @@ mod tests {
                 installed: vec![],
                 if_index: 7,
             };
-            assert!(reconciler.apply().is_err());
+            assert!(reconciler.reconcile(&[ula]).is_err());
             assert!(reconciler.installed.is_empty());
-            reconciler.apply().unwrap();
-            reconciler.apply().unwrap();
+            reconciler.reconcile(&[ula]).unwrap();
+            reconciler.reconcile(&[ula]).unwrap();
             assert_eq!(reconciler.installed.len(), 1);
             assert_eq!(routes.lock().unwrap().len(), 2);
         }
@@ -253,10 +306,13 @@ mod tests {
         }
     }
 
-    fn input(net: &str, target: [u8; 4]) -> NetInput {
-        NetInput {
-            net: net.parse::<Ipv4Net>().unwrap(),
-            target_ip: Ipv4Addr::from(target),
+    fn spec(net: &str, target: [u8; 4], pref_src: Option<[u8; 4]>) -> SystemRouteSpec {
+        SystemRouteSpec {
+            input: NetInput {
+                net: net.parse::<Ipv4Net>().unwrap(),
+                target_ip: Ipv4Addr::from(target),
+            },
+            pref_src: pref_src.map(Ipv4Addr::from),
         }
     }
 
@@ -272,8 +328,8 @@ mod tests {
             if_index: 7,
             installed: Vec::new(),
         };
-        let old = input("192.168.0.0/24", [10, 26, 0, 2]);
-        let new = input("172.16.0.0/16", [10, 26, 0, 3]);
+        let old = spec("192.168.0.0/24", [100, 64, 1, 2], Some([100, 64, 1, 1]));
+        let new = spec("172.16.0.0/16", [100, 64, 2, 3], Some([100, 64, 2, 1]));
 
         reconciler.reconcile(vec![old.clone()]);
         assert!(reconciler.installed.is_empty());
@@ -304,8 +360,8 @@ mod tests {
             if_index: 7,
             installed: Vec::new(),
         };
-        let first = input("192.168.0.0/24", [10, 26, 0, 2]);
-        let second = input("172.16.0.0/16", [10, 26, 0, 3]);
+        let first = spec("192.168.0.0/24", [100, 64, 1, 2], Some([100, 64, 1, 1]));
+        let second = spec("172.16.0.0/16", [100, 64, 1, 3], Some([100, 64, 1, 1]));
 
         reconciler.reconcile(vec![first.clone(), second.clone()]);
         assert_eq!(reconciler.installed, vec![second.clone()]);
@@ -330,7 +386,11 @@ mod tests {
                 if_index: 9,
                 installed: Vec::new(),
             };
-            reconciler.reconcile(vec![input("192.168.1.0/24", [10, 26, 0, 2])]);
+            reconciler.reconcile(vec![spec(
+                "192.168.1.0/24",
+                [100, 64, 1, 2],
+                Some([100, 64, 1, 1]),
+            )]);
         }
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2);

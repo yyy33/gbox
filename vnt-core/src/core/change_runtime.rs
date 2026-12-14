@@ -69,7 +69,7 @@ impl NetworkManager {
     }
 
     /// 判断快照是否包含只能通过重建实例生效的字段：password、
-    /// 身份标识（network_code/device_id/device_name）、绑定出口
+    /// 身份标识（root_pub/network_psk/invite/device_id/device_name）、绑定出口
     /// 网卡（outbound_interface）、本地隧道监听（tunnel_addr）、
     /// device_mode、port_mapping、subnet_mapping、output、event_script。
     pub fn needs_instance_rebuild(&self, change: &RuntimeChange) -> bool {
@@ -215,11 +215,25 @@ impl NetworkManager {
         if self.device_mode().has_device() {
             if let Some(address) = desired {
                 self.device_io_manager
-                    .set_network(address.ip, address.prefix_len)
+                    .set_network(
+                        address.ip,
+                        address.prefix_len,
+                        address.ipv6,
+                        self.config.ula_prefix,
+                    )
                     .await?;
             }
+            let pref_src = desired
+                .map(|a| a.ip)
+                .or_else(|| self.app_state.network.ip());
+            let routes_with_src = change
+                .routes
+                .iter()
+                .cloned()
+                .map(|r| (r, pref_src))
+                .collect();
             self.device_io_manager
-                .apply_system_routes(change.routes.clone())
+                .apply_system_routes_with_pref_src(routes_with_src)
                 .await;
             // MTU 热更新：桌面平台 tun-rs 支持动态修改，无需重建设备
             let mtu = change.config.mtu.or(self.config.mtu).unwrap_or(DEFAULT_MTU);
@@ -316,7 +330,12 @@ impl NetworkManager {
         self.device_io_manager.restart_task(config).await?;
         if let Some(address) = &address {
             self.device_io_manager
-                .set_network(address.ip, address.prefix_len)
+                .set_network(
+                    address.ip,
+                    address.prefix_len,
+                    address.ipv6,
+                    self.config.ula_prefix,
+                )
                 .await?;
         }
         #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
@@ -399,7 +418,9 @@ impl NetworkManager {
                 config = config.set_tun_name(tun_name);
             }
             self.device_io_manager.restart_task(config).await?;
-            self.device_io_manager.set_network(ip, prefix_len).await?;
+            self.device_io_manager
+                .set_network(ip, prefix_len, network.ipv6, self.config.ula_prefix)
+                .await?;
         }
         Ok(())
     }
@@ -434,11 +455,15 @@ impl NetworkManager {
         let previous = self.app_state.network.get();
         let desired = ip.map(|ip| {
             let net = ip.network();
+            let prev_v6 = previous.and_then(|p| p.ipv6);
+            let prev_v6_prefix = previous.map_or(64, |p| p.ipv6_prefix_len);
             NetworkAddr {
                 ip: ip.ip(),
                 gateway: None,
                 prefix_len: ip.prefix_len(),
                 broadcast: net.broadcast(),
+                ipv6: prev_v6,
+                ipv6_prefix_len: prev_v6_prefix,
             }
         });
         let changed = match (&desired, previous) {
@@ -505,7 +530,9 @@ fn policy_fields_differ(current: &Config, target: &Config) -> bool {
 /// 重建实例字段差分：没有运行期应用路径、必须重建 NetworkManager 的字段集合。
 fn instance_rebuild_fields_differ(current: &Config, target: &Config) -> bool {
     current.password != target.password
-        || current.network_code != target.network_code
+        || current.network_name != target.network_name
+        || current.root_pub != target.root_pub
+        || current.network_psk != target.network_psk
         || current.device_id != target.device_id
         || current.device_name != target.device_name
         || current.outbound_interface != target.outbound_interface
@@ -537,14 +564,15 @@ mod tests {
         let owner = crate::utils::task_control::TaskGroupManager::new();
         let (group, _guard) = owner.create_task().unwrap();
         let (routes, _receiver) = tokio::sync::watch::channel(Vec::new());
+        let mut cfg = Config {
+            device_id: "dns-snapshot-device".to_string(),
+            device_mode: crate::context::config::DeviceMode::Tun,
+            ip: Some("10.26.0.2/24".parse().unwrap()),
+            ..Config::default()
+        };
+        cfg.generate_identity_for_test("dns-snapshot-test");
         let mut manager = NetworkManager::create_network(
-            Box::new(Config {
-                network_code: "dns-snapshot-test".to_string(),
-                device_id: "dns-snapshot-device".to_string(),
-                device_mode: crate::context::config::DeviceMode::Tun,
-                ip: Some("10.26.0.2/24".parse().unwrap()),
-                ..Config::default()
-            }),
+            Box::new(cfg),
             group,
             std::sync::Arc::new(crate::log_manager::InstanceLog::new("dns-snapshot-test")),
             routes,

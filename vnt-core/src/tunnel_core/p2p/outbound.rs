@@ -21,9 +21,23 @@ pub(crate) struct P2pOutbound {
 
 impl P2pOutbound {
     pub fn new(puncher: Puncher, route_table: RouteTable, packet_crypto: PacketCrypto) -> Self {
+        Self::with_shared_tunnels(
+            puncher,
+            Arc::new(RwLock::new(HashMap::new())),
+            route_table,
+            packet_crypto,
+        )
+    }
+
+    pub fn with_shared_tunnels(
+        puncher: Puncher,
+        tunnels: Arc<RwLock<HashMap<RouteKey, TunnelWriteHalf>>>,
+        route_table: RouteTable,
+        packet_crypto: PacketCrypto,
+    ) -> Self {
         Self {
             puncher,
-            tunnels: Arc::new(RwLock::new(HashMap::new())),
+            tunnels,
             route_table,
             packet_crypto,
         }

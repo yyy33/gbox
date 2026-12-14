@@ -1,3 +1,4 @@
+use crate::capabilities::CapabilitySet;
 use crate::context::config::allow_punch;
 use crate::context::nat::PunchBackoff;
 use crate::context::{NetworkAddr, NetworkRoute, PacketLossStats, PeerInfoMap};
@@ -5,9 +6,11 @@ use crate::crypto::PacketCrypto;
 use crate::enhanced_tunnel::inbound::EnhancedInbound;
 #[cfg(feature = "fec")]
 use crate::fec::FecDecoder;
+use crate::governance::{GovernanceSnapshot, GovernanceState};
+use crate::identity::NetworkId;
 use crate::protocol::client_message::{
-    NETWORK_CODE_HASH_LEN, NodeIdentityTemplate, PeerHandshake, PunchInfo, SharedNodeIdentity,
-    network_code_hash, network_code_hash_matches,
+    LocalNodeIdentity, NETWORK_HASH_LEN, NodeAnnouncement, PeerHandshake, PunchInfo,
+    SharedNodeIdentity, decode_governance_update, network_punch_hash, network_punch_hash_matches,
 };
 use crate::protocol::control_message::SelectiveBroadcast;
 use crate::protocol::ip_packet_protocol::{HEAD_LENGTH, MsgType, NetPacket};
@@ -19,12 +22,19 @@ use crate::tunnel_core::p2p::route_table::{Route, RouteTable};
 use crate::tunnel_core::p2p::transport::punch::{NatPuncher, PunchInfoGetter};
 use anyhow::bail;
 use bytes::Buf;
+use parking_lot::RwLock;
 use prost::Message;
 use rustp2p_core::endpoint::TunnelWriteHalf;
 use rustp2p_core::route_table::RouteKey;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 const GOSSIP_TTL: u8 = 15;
+
+pub(crate) trait P2pDnsBridge: Send + Sync {
+    fn on_dns_query(&self, src_ip: Ipv4Addr, payload: Vec<u8>);
+    fn on_dns_response(&self, src_ip: Ipv4Addr, payload: Vec<u8>);
+}
 
 #[derive(Clone, Copy)]
 struct PacketContext {
@@ -104,21 +114,19 @@ fn learn_gossip_relay_routes(
 
 fn build_direct_handshake_response(
     msg_type: MsgType,
-    local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     encrypt_reserve: usize,
-    identity: Option<(&NodeIdentityTemplate, u64)>,
+    signed_identity: LocalNodeIdentity,
+    governance: GovernanceSnapshot,
+    request_id: u64,
 ) -> anyhow::Result<NetPacket<TransmissionBytes>> {
-    let payload = if let Some((identity, request_id)) = identity {
-        PeerHandshake {
-            identity: identity.with_ip(local_ip),
-            request_id,
-        }
-        .encode()
-        .to_vec()
-    } else {
-        crate::utils::time::now_ts_ms().to_be_bytes().to_vec()
-    };
+    let local_ip = signed_identity.ip;
+    let payload = PeerHandshake {
+        identity: signed_identity,
+        request_id,
+        governance,
+    }
+    .encode();
     let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
         HEAD_LENGTH + payload.len(),
         encrypt_reserve,
@@ -131,47 +139,26 @@ fn build_direct_handshake_response(
     Ok(packet)
 }
 
-fn direct_identity(
+fn verify_peer_handshake(
     net: &NetworkAddr,
     source: Ipv4Addr,
     payload: &[u8],
-    local: &NodeIdentityTemplate,
-) -> anyhow::Result<Option<(NodeInfo, u64)>> {
-    if payload.len() == 8 {
-        return Ok(None);
-    }
-    let handshake = PeerHandshake::from_slice(payload)?;
-    if handshake.identity.ip != source
-        || handshake.identity.network_code != local.network_code
-        || !net.network().contains(&source)
-    {
+    expected_root: NetworkId,
+) -> anyhow::Result<PeerHandshake> {
+    let handshake = PeerHandshake::from_slice(payload, expected_root)?;
+    if handshake.identity.ip != source || !net.network().contains(&source) {
         bail!("peer identity does not match packet source or local network")
     }
-    Ok(Some((
-        NodeInfo {
-            ip: source,
-            name: handshake.identity.name,
-            version: handshake.identity.version,
-            advertised_subnets: handshake.identity.advertised_subnets,
-        },
-        handshake.request_id,
-    )))
+    Ok(handshake)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PunchPayloadKind {
-    Legacy,
-    Current,
-}
-
-fn validate_punch_payload(payload: &[u8], network_code: &str) -> anyhow::Result<PunchPayloadKind> {
-    match payload.len() {
-        8 => Ok(PunchPayloadKind::Legacy),
-        NETWORK_CODE_HASH_LEN if network_code_hash_matches(network_code, payload) => {
-            Ok(PunchPayloadKind::Current)
-        }
-        NETWORK_CODE_HASH_LEN => bail!("punch network code hash mismatch"),
-        length => bail!("invalid punch payload length: {length}"),
+fn validate_punch_payload(payload: &[u8], root_pub: NetworkId) -> anyhow::Result<()> {
+    if payload.len() == NETWORK_HASH_LEN && network_punch_hash_matches(&root_pub.0, payload) {
+        Ok(())
+    } else if payload.len() == NETWORK_HASH_LEN {
+        bail!("punch network hash mismatch")
+    } else {
+        bail!("invalid punch payload length: {}", payload.len())
     }
 }
 
@@ -179,13 +166,9 @@ fn build_punch_response(
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     encrypt_reserve: usize,
-    kind: PunchPayloadKind,
-    network_code: &str,
+    root_pub: NetworkId,
 ) -> anyhow::Result<NetPacket<TransmissionBytes>> {
-    let payload = match kind {
-        PunchPayloadKind::Legacy => crate::utils::time::now_ts_ms().to_be_bytes().to_vec(),
-        PunchPayloadKind::Current => network_code_hash(network_code).to_vec(),
-    };
+    let payload = network_punch_hash(&root_pub.0);
     let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
         HEAD_LENGTH + payload.len(),
         encrypt_reserve,
@@ -243,6 +226,10 @@ pub(crate) struct P2pInboundConfig {
     pub puncher: NatPuncher,
     pub punch_info_getter: PunchInfoGetter,
     pub peer_map: PeerInfoMap,
+    pub governance: GovernanceState,
+    pub consumer_trust: Arc<RwLock<CapabilitySet>>,
+    pub subnet_sync_notify: Option<Arc<tokio::sync::Notify>>,
+    pub dns_bridge: Option<Arc<dyn P2pDnsBridge>>,
 }
 
 #[derive(Clone)]
@@ -262,6 +249,10 @@ pub(crate) struct P2pInboundHandler {
     puncher: NatPuncher,
     punch_info_getter: PunchInfoGetter,
     peer_map: PeerInfoMap,
+    governance: GovernanceState,
+    consumer_trust: Arc<RwLock<CapabilitySet>>,
+    subnet_sync_notify: Option<Arc<tokio::sync::Notify>>,
+    dns_bridge: Option<Arc<dyn P2pDnsBridge>>,
 }
 
 impl P2pInboundHandler {
@@ -282,6 +273,56 @@ impl P2pInboundHandler {
             puncher: config.puncher,
             punch_info_getter: config.punch_info_getter,
             peer_map: config.peer_map,
+            governance: config.governance,
+            consumer_trust: config.consumer_trust,
+            subnet_sync_notify: config.subnet_sync_notify,
+            dns_bridge: config.dns_bridge,
+        }
+    }
+
+    fn self_effective_caps(&self) -> CapabilitySet {
+        let local = self.identity.get();
+        let grant = self
+            .governance
+            .granted_capabilities(&local.keypair.public_id().0);
+        CapabilitySet::effective(local.offered_caps, grant, CapabilitySet::ALL)
+    }
+
+    pub(crate) fn refresh_governance_enforcement(&self) {
+        let trust = *self.consumer_trust.read();
+        let changed = self
+            .node_info_map
+            .refresh_effective_caps(&self.governance, trust);
+        // 清理任何在 route_table 中但已在 governance 中被吊销的节点
+        let current_peers: Vec<Ipv4Addr> = self
+            .route_table
+            .route_table()
+            .into_iter()
+            .map(|(ip, _)| ip)
+            .collect();
+        for peer_ip in current_peers {
+            let is_revoked = self
+                .node_info_map
+                .get(&peer_ip)
+                .is_some_and(|n| self.governance.is_revoked(&n.node_pub.0));
+            if is_revoked {
+                let removed = self.route_table.remove_peer_routes(peer_ip);
+                self.packet_loss_stats.remove_batch(&removed);
+                self.node_info_map.remove(&peer_ip);
+            }
+        }
+        // 同时清理 node_info_map 已被移出、但 route_table 里尚存的被吊销记录（通过 by_pub 已被删时，若还残留对应 route）
+        let gov_snap = self.governance.snapshot();
+        for rev in &gov_snap.revocations {
+            if let Some(info) = self.node_info_map.remove_by_pub(&rev.revoked_node_pub.0) {
+                let removed = self.route_table.remove_peer_routes(info.ip);
+                self.packet_loss_stats.remove_batch(&removed);
+            }
+        }
+        self.route_table
+            .sync_disallowed_relays(self.node_info_map.disallowed_relay_ips());
+        if changed {
+            self.sync_gossip_subnets();
         }
     }
     fn network_contains(&self, ip: &Ipv4Addr) -> bool {
@@ -326,7 +367,7 @@ impl P2pInboundHandler {
         if src_ip == net.ip {
             return Ok(());
         }
-        if msg_type == MsgType::NodeAnnouncement {
+        if msg_type == MsgType::NodeAnnouncement || msg_type == MsgType::GovernanceUpdate {
             return self
                 .process_graph_packet(&net, route_key, tunnel, net_packet)
                 .await;
@@ -340,6 +381,18 @@ impl P2pInboundHandler {
             // stale notification addressed elsewhere must never recurse into
             // another unreachable notification.
             if msg_type == MsgType::DestinationUnreachable {
+                return Ok(());
+            }
+            // 未开启 ANCHOR_RELAY 的普通节点禁止替他人中继转发业务数据包
+            if !self
+                .self_effective_caps()
+                .contains(CapabilitySet::ANCHOR_RELAY)
+            {
+                return Ok(());
+            }
+            if let Some(next_hop_info) = self.node_info_map.get(&src_ip)
+                && self.governance.is_revoked(&next_hop_info.node_pub.0)
+            {
                 return Ok(());
             }
             // 帮忙转发数据包
@@ -386,18 +439,58 @@ impl P2pInboundHandler {
         let metric = packet.max_ttl().saturating_sub(packet.ttl()).max(1);
         self.packet_crypto.decrypt_in_place(&mut packet)?;
 
-        let announcement = crate::protocol::client_message::NodeAnnouncement::from_slice(
-            packet.payload(),
-            source,
-        )?;
+        let root_pub = self.identity.root_pub();
+        if msg_type == MsgType::GovernanceUpdate {
+            let gov = decode_governance_update(packet.payload(), root_pub)?;
+            let outcome = self.governance.merge_snapshot(gov)?;
+            if outcome.updated {
+                self.refresh_governance_enforcement();
+            }
+            if !self.basic_outbound.graph_first_seen(msg_type, source, seq) {
+                return Ok(());
+            }
+            if packet.ttl() >= 1 {
+                self.basic_outbound
+                    .flood_direct_p2p(&encrypted, Some(&route_key));
+            }
+            return Ok(());
+        }
+
+        let announcement = NodeAnnouncement::from_slice(packet.payload(), source, root_pub)?;
         if !net.network().contains(&source) {
             bail!("invalid gossip node identity from {source}")
         }
+        let gov_outcome = self.governance.merge_snapshot(announcement.governance)?;
+        if gov_outcome.updated {
+            self.refresh_governance_enforcement();
+        }
+        if self
+            .governance
+            .is_revoked(&announcement.identity.node_pub.0)
+        {
+            let removed = self.route_table.remove_peer_routes(source);
+            self.packet_loss_stats.remove_batch(&removed);
+            self.node_info_map.remove(&source);
+            self.sync_gossip_subnets();
+            return Ok(());
+        }
+
+        let grant = self
+            .governance
+            .granted_capabilities(&announcement.identity.node_pub.0);
+        let trust = *self.consumer_trust.read();
+        let effective_caps =
+            CapabilitySet::effective(announcement.identity.offered_caps, grant, trust);
         let node = NodeInfo {
             ip: source,
+            ipv6: announcement.identity.ipv6,
+            node_pub: announcement.identity.node_pub,
             name: announcement.identity.name,
             version: announcement.identity.version,
+            offered_caps: announcement.identity.offered_caps,
+            effective_caps,
             advertised_subnets: announcement.identity.advertised_subnets,
+            seq: announcement.identity.seq,
         };
         // Learning is deliberately done before deduplication: a duplicate
         // arriving on another edge is a useful backup next hop.
@@ -405,17 +498,21 @@ impl P2pInboundHandler {
             .route_table
             .add_gossip_route(node.ip, Route::from_default_rt(route_key, metric));
         let identity_changed = accepted && self.node_info_map.upsert(node);
+        self.route_table
+            .sync_disallowed_relays(self.node_info_map.disallowed_relay_ips());
         if identity_changed {
             self.sync_gossip_subnets();
         }
-        learn_gossip_relay_routes(
-            &self.route_table,
-            net,
-            source,
-            metric,
-            route_key,
-            &announcement.direct_peer_ips,
-        );
+        if effective_caps.contains(CapabilitySet::ANCHOR_RELAY) {
+            learn_gossip_relay_routes(
+                &self.route_table,
+                net,
+                source,
+                metric,
+                route_key,
+                &announcement.direct_peer_ips,
+            );
+        }
         if !self.basic_outbound.graph_first_seen(msg_type, source, seq) {
             return Ok(());
         }
@@ -460,10 +557,35 @@ impl P2pInboundHandler {
         let dest_ip = Ipv4Addr::from(net_packet.dest_id());
 
         if msg_type == MsgType::Quic {
+            let l3_ok = self.self_effective_caps().contains(CapabilitySet::L3_MESH)
+                && self
+                    .node_info_map
+                    .get(&src_ip)
+                    .is_none_or(|n| n.effective_caps.contains(CapabilitySet::L3_MESH));
+            if !l3_ok {
+                return Ok(());
+            }
             return self
                 .enhanced_inbound
                 .inbound(net, msg_type, src_ip, net_packet)
                 .await;
+        }
+
+        if msg_type == MsgType::DnsQuery {
+            if self
+                .self_effective_caps()
+                .contains(CapabilitySet::REMOTE_DNS)
+                && let Some(bridge) = &self.dns_bridge
+            {
+                bridge.on_dns_query(src_ip, net_packet.payload().to_vec());
+            }
+            return Ok(());
+        }
+        if msg_type == MsgType::DnsResponse {
+            if let Some(bridge) = &self.dns_bridge {
+                bridge.on_dns_response(src_ip, net_packet.payload().to_vec());
+            }
+            return Ok(());
         }
 
         if msg_type == MsgType::TargetBroadcast {
@@ -498,12 +620,26 @@ impl P2pInboundHandler {
     ) -> anyhow::Result<()> {
         match ctx.msg_type {
             MsgType::Turn => {
+                let l3_ok = self.self_effective_caps().contains(CapabilitySet::L3_MESH)
+                    && self
+                        .node_info_map
+                        .get(&ctx.src_ip)
+                        .is_none_or(|n| n.effective_caps.contains(CapabilitySet::L3_MESH));
+                if !l3_ok {
+                    return Ok(());
+                }
                 self.enhanced_inbound
                     .inbound(net, ctx.msg_type, ctx.src_ip, net_packet)
                     .await?;
             }
             MsgType::Broadcast => {
-                if net.network().contains(&ctx.src_ip)
+                let l3_ok = self.self_effective_caps().contains(CapabilitySet::L3_MESH)
+                    && self
+                        .node_info_map
+                        .get(&ctx.src_ip)
+                        .is_none_or(|n| n.effective_caps.contains(CapabilitySet::L3_MESH));
+                if l3_ok
+                    && net.network().contains(&ctx.src_ip)
                     && ctx.src_ip != net.ip
                     && ctx.src_ip != net.network().network()
                     && ctx.src_ip != net.broadcast
@@ -645,14 +781,11 @@ impl P2pInboundHandler {
                     ctx.src_ip,
                     ctx.dest_ip
                 );
-                let network_code = self.identity.network_code();
-                let kind = match validate_punch_payload(net_packet.payload(), &network_code) {
-                    Ok(kind) => kind,
-                    Err(error) => {
-                        log::warn!("reject PunchReq from {}: {error}", ctx.src_ip);
-                        return Ok(());
-                    }
-                };
+                let root_pub = self.identity.root_pub();
+                if let Err(error) = validate_punch_payload(net_packet.payload(), root_pub) {
+                    log::warn!("reject PunchReq from {}: {error}", ctx.src_ip);
+                    return Ok(());
+                }
                 let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
                 if first {
                     self.punch_backoff.reset(ctx.src_ip);
@@ -661,8 +794,7 @@ impl P2pInboundHandler {
                     net.ip,
                     ctx.src_ip,
                     self.packet_crypto.encrypt_reserve(),
-                    kind,
-                    &network_code,
+                    root_pub,
                 )?;
 
                 self.packet_crypto.encrypt_in_place(&mut packet)?;
@@ -691,8 +823,8 @@ impl P2pInboundHandler {
                     ctx.src_ip,
                     ctx.dest_ip
                 );
-                let network_code = self.identity.network_code();
-                if let Err(error) = validate_punch_payload(net_packet.payload(), &network_code) {
+                let root_pub = self.identity.root_pub();
+                if let Err(error) = validate_punch_payload(net_packet.payload(), root_pub) {
                     log::warn!("reject PunchRes from {}: {error}", ctx.src_ip);
                     return Ok(());
                 }
@@ -709,15 +841,10 @@ impl P2pInboundHandler {
                     );
                     return Ok(());
                 }
-                log::info!(
-                    "直接连接成功 {}->{},route={route_key:?}",
-                    ctx.src_ip,
-                    net.ip
-                );
-                let local_identity = self.identity.get();
-                let identity =
-                    match direct_identity(net, ctx.src_ip, net_packet.payload(), &local_identity) {
-                        Ok(identity) => identity,
+                let root_pub = self.identity.root_pub();
+                let handshake =
+                    match verify_peer_handshake(net, ctx.src_ip, net_packet.payload(), root_pub) {
+                        Ok(hs) => hs,
                         Err(error) => {
                             log::warn!(
                                 "reject DirectConnectReq identity from {}: {error}",
@@ -726,16 +853,44 @@ impl P2pInboundHandler {
                             return Ok(());
                         }
                     };
-                let (first, identity_changed) = if let Some((node, _)) = identity.as_ref() {
-                    let first = self.route_table.add_owner_route(node.ip, route_key);
-                    let changed = self.node_info_map.upsert(node.clone());
-                    (first, changed)
-                } else {
-                    (
-                        self.route_table.add_owner_route(ctx.src_ip, route_key),
-                        false,
-                    )
+                let gov_outcome = self.governance.merge_snapshot(handshake.governance)?;
+                if gov_outcome.updated {
+                    self.refresh_governance_enforcement();
+                }
+                if self.governance.is_revoked(&handshake.identity.node_pub.0) {
+                    log::warn!(
+                        "reject revoked peer DirectConnectReq from {} ({})",
+                        ctx.src_ip,
+                        handshake.identity.node_pub.short_hex()
+                    );
+                    return Ok(());
+                }
+                log::info!(
+                    "直接连接成功 {}->{},route={route_key:?}",
+                    ctx.src_ip,
+                    net.ip
+                );
+                let grant = self
+                    .governance
+                    .granted_capabilities(&handshake.identity.node_pub.0);
+                let trust = *self.consumer_trust.read();
+                let effective_caps =
+                    CapabilitySet::effective(handshake.identity.offered_caps, grant, trust);
+                let node = NodeInfo {
+                    ip: handshake.identity.ip,
+                    ipv6: handshake.identity.ipv6,
+                    node_pub: handshake.identity.node_pub,
+                    name: handshake.identity.name,
+                    version: handshake.identity.version,
+                    offered_caps: handshake.identity.offered_caps,
+                    effective_caps,
+                    advertised_subnets: handshake.identity.advertised_subnets,
+                    seq: handshake.identity.seq,
                 };
+                let first = self.route_table.add_owner_route(node.ip, route_key);
+                let identity_changed = self.node_info_map.upsert(node);
+                self.route_table
+                    .sync_disallowed_relays(self.node_info_map.disallowed_relay_ips());
                 if identity_changed {
                     self.sync_gossip_subnets();
                 }
@@ -744,12 +899,11 @@ impl P2pInboundHandler {
                 }
                 let mut packet = build_direct_handshake_response(
                     MsgType::DirectConnectRes,
-                    net.ip,
                     ctx.src_ip,
                     self.packet_crypto.encrypt_reserve(),
-                    identity
-                        .as_ref()
-                        .map(|(_, request_id)| (&local_identity, *request_id)),
+                    self.identity.sign_identity(net.ip, net.ipv6),
+                    self.governance.snapshot(),
+                    handshake.request_id,
                 )?;
                 self.packet_crypto.encrypt_in_place(&mut packet)?;
                 tunnel.send(packet.into_bytes().into_buffer()).await?;
@@ -762,15 +916,10 @@ impl P2pInboundHandler {
                     );
                     return Ok(());
                 }
-                log::info!(
-                    "直接连接响应 {}->{},route={route_key:?}",
-                    ctx.src_ip,
-                    ctx.dest_ip
-                );
-                let local_identity = self.identity.get();
-                let identity =
-                    match direct_identity(net, ctx.src_ip, net_packet.payload(), &local_identity) {
-                        Ok(identity) => identity,
+                let root_pub = self.identity.root_pub();
+                let handshake =
+                    match verify_peer_handshake(net, ctx.src_ip, net_packet.payload(), root_pub) {
+                        Ok(hs) => hs,
                         Err(error) => {
                             log::warn!(
                                 "reject DirectConnectRes identity from {}: {error}",
@@ -779,16 +928,44 @@ impl P2pInboundHandler {
                             return Ok(());
                         }
                     };
-                let (first, identity_changed) = if let Some((node, _)) = identity {
-                    let first = self.route_table.add_owner_route(node.ip, route_key);
-                    let changed = self.node_info_map.upsert(node);
-                    (first, changed)
-                } else {
-                    (
-                        self.route_table.add_owner_route(ctx.src_ip, route_key),
-                        false,
-                    )
+                let gov_outcome = self.governance.merge_snapshot(handshake.governance)?;
+                if gov_outcome.updated {
+                    self.refresh_governance_enforcement();
+                }
+                if self.governance.is_revoked(&handshake.identity.node_pub.0) {
+                    log::warn!(
+                        "reject revoked peer DirectConnectRes from {} ({})",
+                        ctx.src_ip,
+                        handshake.identity.node_pub.short_hex()
+                    );
+                    return Ok(());
+                }
+                log::info!(
+                    "直接连接响应 {}->{},route={route_key:?}",
+                    ctx.src_ip,
+                    ctx.dest_ip
+                );
+                let grant = self
+                    .governance
+                    .granted_capabilities(&handshake.identity.node_pub.0);
+                let trust = *self.consumer_trust.read();
+                let effective_caps =
+                    CapabilitySet::effective(handshake.identity.offered_caps, grant, trust);
+                let node = NodeInfo {
+                    ip: handshake.identity.ip,
+                    ipv6: handshake.identity.ipv6,
+                    node_pub: handshake.identity.node_pub,
+                    name: handshake.identity.name,
+                    version: handshake.identity.version,
+                    offered_caps: handshake.identity.offered_caps,
+                    effective_caps,
+                    advertised_subnets: handshake.identity.advertised_subnets,
+                    seq: handshake.identity.seq,
                 };
+                let first = self.route_table.add_owner_route(node.ip, route_key);
+                let identity_changed = self.node_info_map.upsert(node);
+                self.route_table
+                    .sync_disallowed_relays(self.node_info_map.disallowed_relay_ips());
                 if identity_changed {
                     self.sync_gossip_subnets();
                 }
@@ -929,20 +1106,21 @@ impl P2pInboundHandler {
     }
 
     fn sync_gossip_subnets(&self) {
+        if let Some(notify) = &self.subnet_sync_notify {
+            notify.notify_one();
+            return;
+        }
         if !self.policy.load().auto_sync_subnet {
             return;
         }
         let routes = self
             .node_info_map
-            .list()
+            .authorized_exported_subnets()
             .into_iter()
-            .flat_map(|node| {
-                node.advertised_subnets
+            .flat_map(|(ip, _, subnets)| {
+                subnets
                     .into_iter()
-                    .map(move |net| crate::nat::NetInput {
-                        net,
-                        target_ip: node.ip,
-                    })
+                    .map(move |net| crate::nat::NetInput { net, target_ip: ip })
             })
             .collect();
         self.network_route.subnet_route.set_gossip_routes(routes);
@@ -967,6 +1145,7 @@ fn cleanup_tunnel_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::client_message::NodeIdentityTemplate;
     use rustp2p_core::route_table::Protocol;
 
     fn network() -> NetworkAddr {
@@ -975,14 +1154,18 @@ mod tests {
             broadcast: Ipv4Addr::new(10, 26, 0, 255),
             ip: Ipv4Addr::new(10, 26, 0, 2),
             prefix_len: 24,
+            ipv6: None,
+            ipv6_prefix_len: 64,
         }
     }
 
-    fn identity(network_code: &str) -> NodeIdentityTemplate {
+    fn identity(root_pub: NetworkId) -> NodeIdentityTemplate {
         NodeIdentityTemplate {
             name: "node".to_string(),
-            version: "2".to_string(),
-            network_code: network_code.to_string(),
+            version: "0.1.0".to_string(),
+            root_pub,
+            keypair: crate::identity::NodeKeypair::generate().unwrap(),
+            offered_caps: CapabilitySet::DEFAULT_OFFER,
             advertised_subnets: Vec::new(),
         }
     }
@@ -1021,32 +1204,30 @@ mod tests {
     }
 
     #[test]
-    fn direct_identity_accepts_full_identity_and_legacy_payload() {
+    fn direct_identity_verifies_root_and_signature() {
         let net = network();
         let peer: Ipv4Addr = "10.26.0.3".parse().unwrap();
-        let local = identity("mesh");
+        let root_a = NetworkId([0x11; 32]);
+        let root_b = NetworkId([0x22; 32]);
+        let peer_tpl = identity(root_a);
         let payload = PeerHandshake {
-            identity: local.with_ip(peer),
+            identity: peer_tpl.with_ip(peer, None, 1),
             request_id: 7,
+            governance: GovernanceSnapshot::default(),
         }
         .encode();
-        let (node, request_id) = direct_identity(&net, peer, &payload, &local)
-            .unwrap()
-            .unwrap();
-        assert_eq!(node.ip, peer);
-        assert_eq!(request_id, 7);
-        assert!(
-            direct_identity(&net, peer, &[0; 8], &local)
-                .unwrap()
-                .is_none()
-        );
+        let hs = verify_peer_handshake(&net, peer, &payload, root_a).unwrap();
+        assert_eq!(hs.identity.ip, peer);
+        assert_eq!(hs.request_id, 7);
+        assert!(verify_peer_handshake(&net, peer, &[0; 8], root_a).is_err());
 
         let wrong = PeerHandshake {
-            identity: identity("other-mesh").with_ip(peer),
+            identity: identity(root_b).with_ip(peer, None, 1),
             request_id: 8,
+            governance: GovernanceSnapshot::default(),
         }
         .encode();
-        assert!(direct_identity(&net, peer, &wrong, &local).is_err());
+        assert!(verify_peer_handshake(&net, peer, &wrong, root_a).is_err());
     }
 
     #[test]
@@ -1062,44 +1243,42 @@ mod tests {
     fn direct_handshake_response_identifies_the_local_virtual_ip() {
         let local = Ipv4Addr::new(10, 26, 0, 2);
         let peer = Ipv4Addr::new(10, 26, 0, 3);
-        let packet =
-            build_direct_handshake_response(MsgType::DirectConnectRes, local, peer, 0, None)
-                .unwrap();
+        let tpl = identity(NetworkId([0x11; 32]));
+        let packet = build_direct_handshake_response(
+            MsgType::DirectConnectRes,
+            peer,
+            0,
+            tpl.with_ip(local, None, 1),
+            GovernanceSnapshot::default(),
+            9,
+        )
+        .unwrap();
         assert_eq!(packet.msg_type().unwrap(), MsgType::DirectConnectRes);
         assert_eq!(Ipv4Addr::from(packet.src_id()), local);
         assert_eq!(Ipv4Addr::from(packet.dest_id()), peer);
-        assert_eq!(packet.payload().len(), 8);
+        assert!(packet.payload().len() > 8);
     }
 
     #[test]
-    fn punch_payload_accepts_matching_hash_and_legacy_timestamp_only() {
-        let hash = network_code_hash("mesh");
-        assert_eq!(
-            validate_punch_payload(&hash, "mesh").unwrap(),
-            PunchPayloadKind::Current
-        );
-        assert_eq!(
-            validate_punch_payload(&[0; 8], "mesh").unwrap(),
-            PunchPayloadKind::Legacy
-        );
-        assert!(validate_punch_payload(&hash, "other").is_err());
-        assert!(validate_punch_payload(&[0; 7], "mesh").is_err());
-        assert!(validate_punch_payload(&[0; 17], "mesh").is_err());
+    fn punch_payload_accepts_matching_root_hash_only() {
+        let root_a = NetworkId([0x11; 32]);
+        let root_b = NetworkId([0x22; 32]);
+        let hash = network_punch_hash(&root_a.0);
+        assert!(validate_punch_payload(&hash, root_a).is_ok());
+        assert!(validate_punch_payload(&hash, root_b).is_err());
+        assert!(validate_punch_payload(&[0; 8], root_a).is_err());
+        assert!(validate_punch_payload(&[0; 17], root_a).is_err());
     }
 
     #[test]
-    fn punch_response_preserves_legacy_format_or_uses_only_hash() {
+    fn punch_response_uses_only_root_hash() {
         let local = Ipv4Addr::new(10, 26, 0, 2);
         let peer = Ipv4Addr::new(10, 26, 0, 3);
-        let current =
-            build_punch_response(local, peer, 0, PunchPayloadKind::Current, "mesh").unwrap();
+        let root = NetworkId([0x11; 32]);
+        let current = build_punch_response(local, peer, 0, root).unwrap();
         assert_eq!(current.msg_type().unwrap(), MsgType::PunchRes);
-        assert_eq!(current.payload(), network_code_hash("mesh"));
-        assert_eq!(current.payload().len(), NETWORK_CODE_HASH_LEN);
-
-        let legacy =
-            build_punch_response(local, peer, 0, PunchPayloadKind::Legacy, "mesh").unwrap();
-        assert_eq!(legacy.payload().len(), 8);
+        assert_eq!(current.payload(), network_punch_hash(&root.0));
+        assert_eq!(current.payload().len(), NETWORK_HASH_LEN);
     }
 
     #[test]
@@ -1164,15 +1343,25 @@ mod tests {
         route_table.add_gossip_relay_route(relayed, Route::from_default_rt(route_key, 2));
         node_info_map.upsert(NodeInfo {
             ip: direct,
+            ipv6: None,
+            node_pub: crate::identity::NodePublicId([1; 32]),
             name: "direct".to_string(),
-            version: "2".to_string(),
+            version: "0.1.0".to_string(),
+            offered_caps: CapabilitySet::DEFAULT_OFFER,
+            effective_caps: CapabilitySet::DEFAULT_OFFER,
             advertised_subnets: Vec::new(),
+            seq: 1,
         });
         node_info_map.upsert(NodeInfo {
             ip: relayed,
+            ipv6: None,
+            node_pub: crate::identity::NodePublicId([2; 32]),
             name: "relayed".to_string(),
-            version: "2".to_string(),
+            version: "0.1.0".to_string(),
+            offered_caps: CapabilitySet::DEFAULT_OFFER,
+            effective_caps: CapabilitySet::DEFAULT_OFFER,
             advertised_subnets: Vec::new(),
+            seq: 1,
         });
         packet_loss_stats.record_sent(direct, route_key);
         packet_loss_stats.record_sent(relayed, route_key);
@@ -1212,9 +1401,14 @@ mod tests {
         );
         let node = NodeInfo {
             ip: peer,
+            ipv6: None,
+            node_pub: crate::identity::NodePublicId([3; 32]),
             name: "peer".to_string(),
-            version: "2".to_string(),
+            version: "0.1.0".to_string(),
+            offered_caps: CapabilitySet::DEFAULT_OFFER,
+            effective_caps: CapabilitySet::DEFAULT_OFFER,
             advertised_subnets: Vec::new(),
+            seq: 1,
         };
 
         route_table.add_owner_route(peer, first_key);

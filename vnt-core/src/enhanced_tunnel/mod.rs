@@ -42,6 +42,7 @@ pub(crate) struct TunnelComponents {
     #[cfg(feature = "quic")]
     pub external_route: SubnetExternalRoute,
     pub subnet_mapping: SubnetMappingTable,
+    pub consumer_mapping: SubnetMappingTable,
     pub subnet_packet_mapper: SubnetPacketMapper,
     pub internal_nat_inbound: Option<InternalNatInbound>,
     #[cfg(feature = "quic")]
@@ -96,6 +97,7 @@ pub(crate) async fn enhanced_ipv4_tunnel(
         config.device_mode,
         components.hybrid_outbound.clone(),
         components.subnet_mapping.clone(),
+        components.consumer_mapping.clone(),
         components.subnet_packet_mapper.clone(),
         mac_table.clone(),
     );
@@ -103,10 +105,12 @@ pub(crate) async fn enhanced_ipv4_tunnel(
     let enhanced_outbound = quic_outbound.map(|_outbound| {
         EnhancedOutbound::new(
             app_state.network.clone(),
+            app_state.node_info_map.clone(),
             #[cfg(feature = "quic")]
             _outbound,
             components.hybrid_outbound,
             components.subnet_mapping,
+            components.consumer_mapping,
             components.subnet_packet_mapper,
             mac_table,
         )

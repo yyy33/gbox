@@ -69,17 +69,33 @@ jobs:
         env:
           CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64"
           CC_x86_64_unknown_linux_musl: "musl-gcc"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-musl --bin gbox
-          ls -lh target/x86_64-unknown-linux-musl/release/gbox
-          stat -c "SIZE_BYTES=%s" target/x86_64-unknown-linux-musl/release/gbox
 
-      - name: Verify x86-64 baseline ISA (no unguarded BMI1/AVX2 in C/Rust objects)
+      - name: Verify x86-64 baseline ISA & strip final binary
         run: |
           set -euo pipefail
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
           shopt -s nullglob
+
+          # 1. Audit musl libc.a and our own crate (vnt_core) for zero BMI1/AVX2 instructions
+          libc_a="$(musl-gcc -print-file-name=libc.a)"
+          echo "Auditing musl libc.a: $libc_a"
+          if objdump -d "$libc_a" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
+            echo "ERROR: unguarded BMI1/AVX2 instruction found in musl libc.a"
+            exit 1
+          fi
+          for core_rlib in target/x86_64-unknown-linux-musl/release/deps/libvnt_core-*.rlib; do
+            echo "Auditing vnt_core rlib: $core_rlib"
+            if objdump -d "$core_rlib" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
+              echo "ERROR: unguarded BMI1/AVX2 instruction found in $core_rlib"
+              exit 1
+            fi
+          done
+
+          # 2. Audit ring non-CPUID C/assembly objects
           ring_archives=(target/x86_64-unknown-linux-musl/release/build/ring/*/out/libring_core_*[0-9]_.a)
           if [ "${#ring_archives[@]}" -eq 0 ]; then
             echo "ERROR: no main ring_core archive found under target/x86_64-unknown-linux-musl/release/build/ring/*/out/"
@@ -88,64 +104,66 @@ jobs:
           fi
           newest_ring_archive="$(ls -t "${ring_archives[@]}" | head -n1)"
           echo "Auditing ring archive: $newest_ring_archive"
-          archives=("$newest_ring_archive")
-          rlibs=(target/x86_64-unknown-linux-musl/release/deps/libring-*.rlib)
-          if [ "${#rlibs[@]}" -gt 0 ]; then
-            newest_rlib="$(ls -t "${rlibs[@]}" | head -n1)"
-            echo "Auditing ring rlib: $newest_rlib"
-            archives+=("$newest_rlib")
-          fi
-          gated_andn=0
-          gated_bmi2=0
-          idx=0
-          for archive in "${archives[@]}"; do
-            subdir="$tmpdir/a_$idx"
-            idx=$((idx + 1))
-            mkdir -p "$subdir"
-            (cd "$subdir" && ar x "$GITHUB_WORKSPACE/$archive")
-            for obj in "$subdir"/*.o; do
-              case "$(basename "$obj")" in
-                *-elf.o|*_adx*.o)
-                  # ring pregenerated CPUID-dispatched assembly (guarded by OPENSSL_ia32cap_P / adx_bmi2_available)
-                  cnt_andn="$(objdump -d "$obj" | grep -cE '\bandn[a-z]?\b' || true)"
-                  cnt_bmi2="$(objdump -d "$obj" | grep -cE '\b(bzhi|mulx|shlx|shrx|sarx)\b' || true)"
-                  gated_andn=$((gated_andn + cnt_andn))
-                  gated_bmi2=$((gated_bmi2 + cnt_bmi2))
-                  continue
-                  ;;
-              esac
-              if objdump -d "$obj" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
-                echo "ERROR: unguarded BMI1/AVX2 instruction found in $(basename "$archive"):$(basename "$obj")"
-                exit 1
-              fi
-            done
+          subdir="$tmpdir/ring_a"
+          mkdir -p "$subdir"
+          (cd "$subdir" && ar x "$GITHUB_WORKSPACE/$newest_ring_archive")
+          for obj in "$subdir"/*.o; do
+            case "$(basename "$obj")" in
+              *-elf.o|*_adx*.o)
+                continue
+                ;;
+            esac
+            if objdump -d "$obj" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
+              echo "ERROR: unguarded BMI1/AVX2 instruction found in $newest_ring_archive:$(basename "$obj")"
+              exit 1
+            fi
           done
+
+          # 3. Audit EVERY BMI1/BMI2/AVX2 instruction in the unstripped linked gbox binary by owning symbol
           bin="target/x86_64-unknown-linux-musl/release/gbox"
           bin_asm="$tmpdir/gbox.asm"
-          objdump -d "$bin" > "$bin_asm"
-          bin_andn="$(grep -cE '\bandn[a-z]?\b' "$bin_asm" || true)"
-          bin_vpcmpeqb="$(grep -cE '\bvpcmpeqb\b' "$bin_asm" || true)"
-          bin_bmi2="$(grep -cE '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" || true)"
-          echo "gbox ISA audit: andn=$bin_andn (CPUID-gated limit=$gated_andn), bmi2=$bin_bmi2 (CPUID-gated limit=$gated_bmi2), vpcmpeqb=$bin_vpcmpeqb"
-          if [ "$bin_bmi2" -gt "$gated_bmi2" ]; then
-            grep -n -E '\b(bzhi|mulx|shlx|shrx|sarx)\b' "$bin_asm" | sed -n '1,20p' || true
-            echo "ERROR: unguarded BMI1/BMI2 instructions in gbox ($bin_bmi2 > $gated_bmi2)"
-            exit 1
-          fi
-          if [ "$bin_andn" -gt "$gated_andn" ]; then
-            grep -n -B 3 -A 3 -E '\bandn[a-z]?\b' "$bin_asm" | sed -n '1,40p' || true
-            echo "ERROR: unguarded andn found in gbox ($bin_andn > $gated_andn)"
-            exit 1
-          fi
-          if [ "$bin_vpcmpeqb" -gt 4 ]; then
-            grep -n -B 3 -A 3 -E '\bvpcmpeqb\b' "$bin_asm" | sed -n '1,40p' || true
-            echo "ERROR: unexpected unguarded vpcmpeqb instructions in gbox (possibly amd64v3 libc.a?)"
-            exit 1
-          fi
+          objdump -d --demangle "$bin" > "$bin_asm"
+          python3 - "$bin_asm" <<'PY'
+          import re, sys
+          asm_path = sys.argv[1]
+          allowed_re = re.compile(
+              r"(avx2|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20_poly1305|__bn_postx4x)",
+              re.IGNORECASE,
+          )
+          insn_re = re.compile(
+              r"\b(andn[a-z]?|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b"
+          )
+          cur_fn = "<unknown>"
+          counts = {}
+          bad = []
+          with open(asm_path, "r", errors="replace") as f:
+              for lineno, line in enumerate(f, 1):
+                  m = re.match(r"^[0-9a-f]+ <(.+)>:$", line)
+                  if m:
+                      cur_fn = m.group(1)
+                      continue
+                  im = insn_re.search(line)
+                  if im:
+                      op = im.group(1)
+                      counts[op] = counts.get(op, 0) + 1
+                      if not allowed_re.search(cur_fn):
+                          bad.append((lineno, cur_fn, line.strip()))
+          print("Linked gbox SIMD/BMI instruction counts:", dict(sorted(counts.items())))
+          if bad:
+              print("ERROR: unguarded BMI1/BMI2/AVX2 instructions found outside CPUID-gated symbols:", file=sys.stderr)
+              for lineno, fn, text in bad[:30]:
+                  print(f"  line {lineno} [{fn}]: {text}", file=sys.stderr)
+              sys.exit(1)
+          PY
           if grep -B 12 -A 12 'imul[[:space:]]*\$0x300' "$bin_asm" | grep -E '\b(andn|vpbroadcast[bwdq]|vpand|vpxor)\b'; then
             echo "ERROR: unguarded BMI1/AVX2 instruction found in gbox curve25519 table_select"
             exit 1
           fi
+
+          # 4. Strip final binary & record exact shipped byte size
+          strip "$bin"
+          ls -lh "$bin"
+          stat -c "SIZE_BYTES=%s" "$bin"
           echo "Baseline ISA check passed: all non-CPUID-gated objects and linked gbox binary are clean x86-64"
 
       - name: Upload Linux artifact

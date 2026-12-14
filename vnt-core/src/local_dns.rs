@@ -9,11 +9,10 @@ use crate::tunnel_core::p2p::inbound::P2pDnsBridge;
 use crate::tunnel_core::p2p::node_info::NodeInfoMap;
 use anyhow::Context;
 use dns_parser::{Packet, QueryType, RData};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -38,7 +37,7 @@ pub(crate) struct NetworkDnsBridge {
     network: SharedNetworkAddr,
     basic_outbound: BasicOutbound,
     pending: Arc<RwLock<HashMap<u64, oneshot::Sender<Vec<u8>>>>>,
-    next_id: Arc<AtomicU64>,
+    next_id: Arc<Mutex<u64>>,
 }
 
 impl NetworkDnsBridge {
@@ -47,7 +46,7 @@ impl NetworkDnsBridge {
             network,
             basic_outbound,
             pending: Arc::new(RwLock::new(HashMap::new())),
-            next_id: Arc::new(AtomicU64::new(1)),
+            next_id: Arc::new(Mutex::new(1)),
         }
     }
 
@@ -59,7 +58,12 @@ impl NetworkDnsBridge {
         let Some(net) = self.network.get() else {
             anyhow::bail!("network address not active");
         };
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = {
+            let mut id = self.next_id.lock();
+            let current = *id;
+            *id = id.wrapping_add(1);
+            current
+        };
         let (tx, rx) = oneshot::channel();
         self.pending.write().insert(request_id, tx);
 

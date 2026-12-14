@@ -18,7 +18,6 @@ use ring::digest::{SHA256, digest};
 use rustp2p_core::punch::{PunchPolicy, PunchPolicySet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 
 use crate::protocol::ProtoToBytesMut;
@@ -74,7 +73,7 @@ pub struct NodeIdentityTemplate {
 #[derive(Clone)]
 pub(crate) struct SharedNodeIdentity {
     value: Arc<parking_lot::RwLock<NodeIdentityTemplate>>,
-    seq: Arc<AtomicU64>,
+    seq: Arc<parking_lot::Mutex<u64>>,
     changed: Arc<tokio::sync::Notify>,
 }
 
@@ -82,7 +81,7 @@ impl SharedNodeIdentity {
     pub fn new(value: NodeIdentityTemplate) -> Self {
         Self {
             value: Arc::new(parking_lot::RwLock::new(value)),
-            seq: Arc::new(AtomicU64::new(1)),
+            seq: Arc::new(parking_lot::Mutex::new(1)),
             changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -96,7 +95,12 @@ impl SharedNodeIdentity {
     }
 
     pub fn sign_identity(&self, ip: Ipv4Addr, ipv6: Option<Ipv6Addr>) -> LocalNodeIdentity {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let seq = {
+            let mut guard = self.seq.lock();
+            let current = *guard;
+            *guard = guard.wrapping_add(1);
+            current
+        };
         self.value.read().with_ip(ip, ipv6, seq)
     }
 

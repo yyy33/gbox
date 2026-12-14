@@ -100,7 +100,7 @@ jobs:
             fi
           done
 
-          # 2. Audit ring non-CPUID C/assembly objects
+          # 2. Audit ring non-CPUID C/assembly objects & collect CPUID-dispatched assembly symbol names
           ring_archives=(target/x86_64-unknown-linux-musl/release/build/ring/*/out/libring_core_*[0-9]_.a)
           if [ "${#ring_archives[@]}" -eq 0 ]; then
             echo "ERROR: no main ring_core archive found under target/x86_64-unknown-linux-musl/release/build/ring/*/out/"
@@ -112,9 +112,12 @@ jobs:
           subdir="$tmpdir/ring_a"
           mkdir -p "$subdir"
           (cd "$subdir" && ar x "$GITHUB_WORKSPACE/$newest_ring_archive")
+          ring_cpuid_syms="$tmpdir/ring_cpuid_syms.txt"
+          : > "$ring_cpuid_syms"
           for obj in "$subdir"/*.o; do
             case "$(basename "$obj")" in
               *-elf.o|*_adx*.o)
+                nm --defined-only -p "$obj" | awk '{print $NF}' >> "$ring_cpuid_syms"
                 continue
                 ;;
             esac
@@ -128,9 +131,11 @@ jobs:
           bin="target/x86_64-unknown-linux-musl/release/gbox"
           bin_asm="$tmpdir/gbox.asm"
           objdump -d --demangle "$bin" > "$bin_asm"
-          python3 - "$bin_asm" <<'PY'
+          python3 - "$bin_asm" "$ring_cpuid_syms" <<'PY'
           import re, sys
-          asm_path = sys.argv[1]
+          asm_path, syms_path = sys.argv[1], sys.argv[2]
+          with open(syms_path, "r") as sf:
+              ring_syms = {line.strip() for line in sf if line.strip()}
           allowed_re = re.compile(
               r"(avx2|impl_avx|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20|vpaes|__bn_postx4x|base64::engine::simd|ppv_lite86::x86_64|simdutf8|httparse::simd|tun_rs::platform::linux::checksum)",
               re.IGNORECASE,
@@ -151,7 +156,7 @@ jobs:
                   if im:
                       op = im.group(1)
                       counts[op] = counts.get(op, 0) + 1
-                      if not allowed_re.search(cur_fn):
+                      if cur_fn not in ring_syms and not allowed_re.search(cur_fn):
                           bad_by_fn.setdefault(cur_fn, []).append((lineno, line.strip()))
           print("Linked gbox SIMD/BMI instruction counts:", dict(sorted(counts.items())))
           if bad_by_fn:

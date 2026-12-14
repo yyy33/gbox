@@ -80,8 +80,13 @@ jobs:
           trap 'rm -rf "$tmpdir"' EXIT
           shopt -s nullglob
 
-          # 1. Audit musl libc.a and our own crate (vnt_core) for zero BMI1/AVX2 instructions
-          libc_a="$(musl-gcc -print-file-name=libc.a)"
+          # 1. Audit Rust's self-contained musl libc.a and our own crate (vnt_core) for zero BMI1/AVX2 instructions
+          musl_libdir="$(rustc --print target-libdir --target x86_64-unknown-linux-musl)"
+          if [ -f "$musl_libdir/self-contained/libc.a" ]; then
+            libc_a="$musl_libdir/self-contained/libc.a"
+          else
+            libc_a="/usr/lib/x86_64-linux-musl/libc.a"
+          fi
           echo "Auditing musl libc.a: $libc_a"
           if objdump -d "$libc_a" | grep -E '\b(andn|vpcmpeqb|vpbroadcast[bwdq]|vpand|vpxor|bzhi|mulx|shlx|shrx|sarx)\b'; then
             echo "ERROR: unguarded BMI1/AVX2 instruction found in musl libc.a"

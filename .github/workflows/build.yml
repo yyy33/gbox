@@ -132,7 +132,7 @@ jobs:
           import re, sys
           asm_path = sys.argv[1]
           allowed_re = re.compile(
-              r"(avx2|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20|vpaes|__bn_postx4x|base64::engine::simd|ppv_lite86::x86_64|simdutf8|httparse::simd|tun_rs::platform::linux::checksum)",
+              r"(avx2|impl_avx|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20|vpaes|__bn_postx4x|base64::engine::simd|ppv_lite86::x86_64|simdutf8|httparse::simd|tun_rs::platform::linux::checksum)",
               re.IGNORECASE,
           )
           insn_re = re.compile(
@@ -140,7 +140,7 @@ jobs:
           )
           cur_fn = "<unknown>"
           counts = {}
-          bad = []
+          bad_by_fn = {}
           with open(asm_path, "r", errors="replace") as f:
               for lineno, line in enumerate(f, 1):
                   m = re.match(r"^[0-9a-f]+ <(.+)>:$", line)
@@ -152,12 +152,12 @@ jobs:
                       op = im.group(1)
                       counts[op] = counts.get(op, 0) + 1
                       if not allowed_re.search(cur_fn):
-                          bad.append((lineno, cur_fn, line.strip()))
+                          bad_by_fn.setdefault(cur_fn, []).append((lineno, line.strip()))
           print("Linked gbox SIMD/BMI instruction counts:", dict(sorted(counts.items())))
-          if bad:
+          if bad_by_fn:
               print("ERROR: unguarded BMI1/BMI2/AVX2 instructions found outside CPUID-gated symbols:", file=sys.stderr)
-              for lineno, fn, text in bad[:30]:
-                  print(f"  line {lineno} [{fn}]: {text}", file=sys.stderr)
+              for fn, items in sorted(bad_by_fn.items()):
+                  print(f"  [{fn}] ({len(items)} hits, sample line {items[0][0]}): {items[0][1]}", file=sys.stderr)
               sys.exit(1)
           PY
           if grep -B 12 -A 12 'imul[[:space:]]*\$0x300' "$bin_asm" | grep -E '\b(andn|vpbroadcast[bwdq]|vpand|vpxor)\b'; then

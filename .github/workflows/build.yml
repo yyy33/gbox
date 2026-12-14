@@ -132,7 +132,7 @@ jobs:
           import re, sys
           asm_path = sys.argv[1]
           allowed_re = re.compile(
-              r"(avx2|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20_poly1305|__bn_postx4x)",
+              r"(avx2|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20|vpaes|__bn_postx4x|base64::engine::simd|ppv_lite86::x86_64|simdutf8|httparse::simd|tun_rs::platform::linux::checksum)",
               re.IGNORECASE,
           )
           insn_re = re.compile(

@@ -1,4 +1,6 @@
-use crate::context::config::{DeviceMode, KernelConfig};
+use crate::context::config::{
+    DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig, MAX_MTU, MIN_MTU,
+};
 use crate::core::{HubSessionContext, NetworkManager};
 use crate::identity::{NetworkId, NodeKeypair};
 use crate::local_dns::{LocalDnsResolver, run_local_dns_server};
@@ -7,11 +9,11 @@ use crate::nat::conflict_governor::{collect_physical_ipv4_subnets, compute_confl
 use crate::tun::shared_tun::{NetworkTunBinding, SharedTunHost};
 use crate::tunnel_core::p2p::transport::p2p_mux::P2pTransportHub;
 use crate::utils::instance_lock::InstanceLock;
+use crate::utils::paths;
 use crate::utils::task_control::TaskGroup;
 use anyhow::bail;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -43,17 +45,21 @@ impl KernelHub {
     ) -> anyhow::Result<Self> {
         let instance_lock = InstanceLock::acquire_daemon().map_err(anyhow::Error::new)?;
 
-        let id_path = config
-            .global
-            .identity_file
-            .clone()
-            .unwrap_or_else(default_node_identity_path);
+        let id_path = match config.global.identity_file.clone() {
+            Some(path) => path,
+            None => paths::default_config_dir()?.join("node.key"),
+        };
         let node_keypair = NodeKeypair::load_or_generate(&id_path)?;
-        let gov_dir = config
-            .global
-            .governance_dir
-            .clone()
-            .unwrap_or_else(default_governance_dir);
+        let gov_dir = match config.global.governance_dir.clone() {
+            Some(path) => path,
+            None => paths::default_config_dir()?.join("governance"),
+        };
+
+        if let Some(mtu) = config.global.mtu
+            && !(MIN_MTU..=MAX_MTU).contains(&mtu)
+        {
+            bail!("global [tun].mtu must be between {MIN_MTU} and {MAX_MTU} (got {mtu})");
+        }
 
         if config.networks.is_empty() {
             bail!("at least one [[networks]] entry is required");
@@ -62,26 +68,30 @@ impl KernelHub {
         // 先展开所有网络身份并查重 root_pub（同内核严禁重复挂载同一网络）
         let mut seen_roots = HashSet::<NetworkId>::new();
         for net in &mut config.networks {
-            if net.identity_file.is_none() {
-                net.identity_file = Some(id_path.clone());
+            net.identity_file = Some(id_path.clone());
+            net.governance_dir = Some(gov_dir.clone());
+            if net.device_id.is_empty() {
+                net.device_id = if !config.global.device_id.is_empty() {
+                    config.global.device_id.clone()
+                } else {
+                    crate::utils::device_id::get_device_id()?
+                };
             }
-            if net.governance_dir.is_none() {
-                net.governance_dir = Some(gov_dir.clone());
+            if net.device_name.is_empty() && !config.global.device_name.is_empty() {
+                net.device_name = config.global.device_name.clone();
             }
-            if net.mtu.is_none() {
+            net.outbound_interface = config.global.outbound_interface.clone();
+            net.event_script = config.global.event_script.clone();
+            net.tunnel_addr = config.global.tunnel_addr.clone();
+            net.udp_stun = config.global.udp_stun.clone();
+            net.tcp_stun = config.global.tcp_stun.clone();
+            if net.device_mode == DeviceMode::Tap {
+                if net.mtu.is_none() {
+                    net.mtu = config.global.mtu;
+                }
+            } else {
                 net.mtu = config.global.mtu;
-            }
-            if net.outbound_interface.is_none() {
-                net.outbound_interface = config.global.outbound_interface.clone();
-            }
-            if net.tunnel_addr.is_empty() {
-                net.tunnel_addr = config.global.tunnel_addr.clone();
-            }
-            if net.udp_stun.is_empty() {
-                net.udp_stun = config.global.udp_stun.clone();
-            }
-            if net.tcp_stun.is_empty() {
-                net.tcp_stun = config.global.tcp_stun.clone();
+                net.tun_name = None;
             }
             net.normalize()?;
             let (root_pub, _, _) = net.resolve_identity(&node_keypair)?;
@@ -116,17 +126,15 @@ impl KernelHub {
             .iter()
             .any(|n| n.device_mode == DeviceMode::Tun);
         if has_tun_network {
-            let tun_name = config.global.tun_name.clone().or_else(|| {
-                config
-                    .networks
-                    .iter()
-                    .find(|n| n.device_mode == DeviceMode::Tun)
-                    .and_then(|n| n.tun_name.clone())
-            });
+            let tun_name = config
+                .global
+                .tun_name
+                .clone()
+                .or_else(|| Some(DEFAULT_TUN_NAME.to_string()));
             shared_tun
                 .ensure_started(
                     tun_name,
-                    config.global.mtu.or(Some(crate::core::DEFAULT_MTU)),
+                    config.global.mtu.or(Some(DEFAULT_MTU)),
                     #[cfg(unix)]
                     None,
                 )
@@ -358,18 +366,4 @@ async fn reconcile_networks(
     if need_tun_reconcile && let Err(err) = shared_tun.reconcile_os_state().await {
         log::warn!("shared TUN reconcile error: {err:#}");
     }
-}
-
-pub fn default_node_identity_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("node.key")))
-        .unwrap_or_else(|| PathBuf::from("node.key"))
-}
-
-pub fn default_governance_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("governance")))
-        .unwrap_or_else(|| PathBuf::from("governance"))
 }

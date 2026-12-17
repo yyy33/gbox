@@ -213,14 +213,18 @@ impl NodeKeypair {
         })
     }
 
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read node identity file {}", path.display()))?;
+        let pkcs8 = URL_SAFE_NO_PAD.decode(text.trim()).with_context(|| {
+            format!("invalid base64url in node identity file {}", path.display())
+        })?;
+        Self::from_pkcs8_bytes(&pkcs8)
+    }
+
     pub fn load_or_generate(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read node identity file {}", path.display()))?;
-            let pkcs8 = URL_SAFE_NO_PAD.decode(text.trim()).with_context(|| {
-                format!("invalid base64url in node identity file {}", path.display())
-            })?;
-            return Self::from_pkcs8_bytes(&pkcs8);
+            return Self::load(path);
         }
         let generated = Self::generate()?;
         generated.save(path)?;

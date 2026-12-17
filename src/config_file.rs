@@ -1,0 +1,1121 @@
+use crate::override_engine::apply_overrides;
+use anyhow::{Context, anyhow, bail};
+use ipnet::{Ipv4Net, Ipv6Net};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use vnt_core::capabilities::CapabilitySet;
+use vnt_core::context::config::{
+    Config, DEFAULT_DNS_LISTEN, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig,
+    KernelGlobalConfig, LogLevel, MAX_MTU, MIN_MTU, PeerAddress, PunchRule, TurnRule, VirtualIp,
+};
+use vnt_core::identity::{
+    InvitePayload, NetworkId, NetworkRootFile, decode_psk, normalize_network_name,
+};
+use vnt_core::nat::{NetInput, SubnetMapping};
+use vnt_core::port_mapping::PortMapping;
+use vnt_core::utils::paths;
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GboxFileConfig {
+    #[serde(default)]
+    pub device: DeviceSection,
+    #[serde(default)]
+    pub tun: TunSection,
+    #[serde(default)]
+    pub p2p: P2pSection,
+    #[serde(default)]
+    pub networks: Vec<NetworkSection>,
+    #[serde(default)]
+    pub dns: DnsSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSection {
+    pub name: Option<String>,
+    pub id: Option<String>,
+    pub identity_file: Option<PathBuf>,
+    pub governance_dir: Option<PathBuf>,
+    pub outbound_interface: Option<String>,
+    pub event_script: Option<String>,
+    pub log_level: Option<LogLevel>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunSection {
+    pub name: Option<String>,
+    pub mtu: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct P2pSection {
+    pub tunnel_addr: Option<Vec<SocketAddr>>,
+    pub udp_stun: Option<Vec<String>>,
+    pub tcp_stun: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsSection {
+    pub listen: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSection {
+    pub name: String,
+    pub enabled: Option<bool>,
+    pub device_name: Option<String>,
+    pub invite: Option<String>,
+    pub root_key_file: Option<PathBuf>,
+    pub root_pub: Option<String>,
+    pub network_psk: Option<String>,
+    pub password: Option<String>,
+    pub ip: Option<VirtualIp>,
+    pub ula_prefix: Option<Ipv6Net>,
+    pub device_mode: Option<DeviceMode>,
+    pub tap_name: Option<String>,
+    pub tap_mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "NetworkP2pSection::is_empty")]
+    pub p2p: NetworkP2pSection,
+    #[serde(default, skip_serializing_if = "NetworkCapabilitiesSection::is_empty")]
+    pub capabilities: NetworkCapabilitiesSection,
+    #[serde(default, skip_serializing_if = "NetworkSubnetSection::is_empty")]
+    pub subnet: NetworkSubnetSection,
+    #[serde(default, skip_serializing_if = "NetworkPortMappingSection::is_empty")]
+    pub port_mapping: NetworkPortMappingSection,
+    #[serde(default, skip_serializing_if = "NetworkDnsSection::is_empty")]
+    pub dns: NetworkDnsSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkP2pSection {
+    pub peers: Option<Vec<String>>,
+    pub turn: Option<Vec<String>>,
+    pub punch_model: Option<Vec<String>>,
+    pub no_punch: Option<bool>,
+    pub no_broadcast: Option<bool>,
+    pub compress: Option<bool>,
+    pub fec: Option<bool>,
+    pub rtx: Option<bool>,
+}
+
+impl NetworkP2pSection {
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_none()
+            && self.turn.is_none()
+            && self.punch_model.is_none()
+            && self.no_punch.is_none()
+            && self.no_broadcast.is_none()
+            && self.compress.is_none()
+            && self.fec.is_none()
+            && self.rtx.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkCapabilitiesSection {
+    pub offer: Option<Vec<String>>,
+    pub accept: Option<Vec<String>>,
+}
+
+impl NetworkCapabilitiesSection {
+    pub fn is_empty(&self) -> bool {
+        self.offer.is_none() && self.accept.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSubnetSection {
+    pub export: Option<Vec<Ipv4Net>>,
+    pub import: Option<Vec<NetInput>>,
+    pub auto_sync: Option<bool>,
+    pub auto_conflict_nat: Option<bool>,
+    pub manual_mapping: Option<Vec<SubnetMapping>>,
+    pub no_nat: Option<bool>,
+}
+
+impl NetworkSubnetSection {
+    pub fn is_empty(&self) -> bool {
+        self.export.is_none()
+            && self.import.is_none()
+            && self.auto_sync.is_none()
+            && self.auto_conflict_nat.is_none()
+            && self.manual_mapping.is_none()
+            && self.no_nat.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPortMappingSection {
+    pub allow_export: Option<bool>,
+    pub rules: Option<Vec<String>>,
+}
+
+impl NetworkPortMappingSection {
+    pub fn is_empty(&self) -> bool {
+        self.allow_export.is_none() && self.rules.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDnsSection {
+    pub private_suffixes: Option<Vec<String>>,
+    pub lan_hosts: Option<HashMap<String, Ipv4Addr>>,
+}
+
+impl NetworkDnsSection {
+    pub fn is_empty(&self) -> bool {
+        self.private_suffixes.is_none() && self.lan_hosts.is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedConfig {
+    pub conf_path: PathBuf,
+    pub conf_dir: PathBuf,
+    pub effective_file: GboxFileConfig,
+    pub kernel_config: KernelConfig,
+    pub all_networks: Vec<NetworkSection>,
+}
+
+/// 按规范解析目标配置文件路径：`-c/--conf` > `GBOX_CONF`（由 clap 注入） > 固定默认路径。
+pub fn resolve_config_path(cli_or_env_conf: Option<&Path>) -> anyhow::Result<PathBuf> {
+    if let Some(p) = cli_or_env_conf {
+        return Ok(p.to_path_buf());
+    }
+    paths::default_config_path()
+}
+
+/// 读取现有配置文件并应用纯内存 `-o` 覆盖（绝不触碰磁盘原文件）；文件缺失时清晰报错且绝不静默新建。
+pub fn load_file_with_overrides(
+    conf_path: &Path,
+    overrides: &[String],
+) -> anyhow::Result<(GboxFileConfig, PathBuf)> {
+    if !conf_path.exists() {
+        bail!(
+            "配置文件不存在: {}（请先运行 'gbox config init' 创建配置，或通过 -c/--conf / GBOX_CONF 指定路径）",
+            conf_path.display()
+        );
+    }
+    let conf_dir = paths::config_base_dir(conf_path)?;
+    let raw = std::fs::read_to_string(conf_path)
+        .with_context(|| format!("读取配置文件 {} 失败", conf_path.display()))?;
+    let mut doc: toml::Value = toml::from_str(&raw)
+        .with_context(|| format!("解析 TOML 配置文件 {} 失败", conf_path.display()))?;
+    apply_overrides(&mut doc, overrides)?;
+    let file_cfg: GboxFileConfig = doc.try_into().with_context(|| {
+        format!(
+            "校验配置文件 {} 失败（严格 0 向下兼容）",
+            conf_path.display()
+        )
+    })?;
+    Ok((file_cfg, conf_dir))
+}
+
+/// 解析冷启动 / 配置存在的 `identity_file` 路径，遵循 `-c > GBOX_CONF > 固定默认路径` 与 `-o device.identity_file=...`。
+pub fn resolve_identity_file_for_key_cmd(
+    cli_or_env_conf: Option<&Path>,
+    overrides: &[String],
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let conf_path = resolve_config_path(cli_or_env_conf)?;
+    let conf_dir = paths::config_base_dir(&conf_path)?;
+    let file_cfg = if conf_path.exists() {
+        load_file_with_overrides(&conf_path, overrides)?.0
+    } else {
+        let mut doc = toml::Value::Table(toml::Table::new());
+        apply_overrides(&mut doc, overrides)?;
+        doc.try_into::<GboxFileConfig>()
+            .context("应用 -o 覆盖参数失败")?
+    };
+    let id_path = file_cfg
+        .device
+        .identity_file
+        .map(|p| paths::resolve_relative_to(&conf_dir, &p))
+        .unwrap_or_else(|| conf_dir.join("node.key"));
+    Ok((conf_path, id_path))
+}
+
+/// 展开默认值、按 `conf_dir` 锚定相对路径并做完整语义/特性校验。
+pub fn resolve_and_validate(
+    file: &GboxFileConfig,
+    conf_path: &Path,
+    conf_dir: &Path,
+    resolve_device_id: bool,
+) -> anyhow::Result<ResolvedConfig> {
+    let global = build_global_config(
+        &file.device,
+        &file.tun,
+        &file.p2p,
+        &file.dns,
+        conf_dir,
+        resolve_device_id,
+    )?;
+
+    let mut seen_names = HashSet::new();
+    let mut seen_roots = HashSet::new();
+    let mut all_networks = Vec::with_capacity(file.networks.len());
+    let mut active_configs = Vec::new();
+
+    for section in &file.networks {
+        let normalized_name = normalize_network_name(&section.name)?;
+        if !seen_names.insert(normalized_name.clone()) {
+            bail!("duplicate network name '{normalized_name}' in [[networks]]");
+        }
+        let mut mat = materialize_network_section(section, &normalized_name, &global, conf_dir);
+        let cfg = network_section_to_config(&mat, &global, conf_dir)?;
+        if let Some(root_pub) = infer_network_root_pub(&cfg)?
+            && !seen_roots.insert(root_pub)
+        {
+            bail!("duplicate virtual network root_pub in [[networks]]: {root_pub}");
+        }
+        // `effective` 显示保留相对路径已展开后的最终生效字段
+        if let Some(root_file) = &mat.root_key_file {
+            mat.root_key_file = Some(paths::resolve_relative_to(conf_dir, root_file));
+        }
+        if mat.enabled.unwrap_or(true) {
+            active_configs.push(cfg);
+        }
+        all_networks.push(mat);
+    }
+
+    let effective_file = materialize_file_config(&global, all_networks.clone());
+    Ok(ResolvedConfig {
+        conf_path: conf_path.to_path_buf(),
+        conf_dir: conf_dir.to_path_buf(),
+        effective_file,
+        kernel_config: KernelConfig {
+            global,
+            networks: active_configs,
+        },
+        all_networks,
+    })
+}
+
+fn build_global_config(
+    device: &DeviceSection,
+    tun: &TunSection,
+    p2p: &P2pSection,
+    dns: &DnsSection,
+    conf_dir: &Path,
+    resolve_device_id: bool,
+) -> anyhow::Result<KernelGlobalConfig> {
+    let device_name = device
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_hostname);
+    let device_id = match &device.id {
+        Some(id) if !id.trim().is_empty() => id.clone(),
+        _ if resolve_device_id => vnt_core::utils::device_id::get_device_id()?,
+        _ => String::new(),
+    };
+    let identity_file = Some(
+        device
+            .identity_file
+            .as_ref()
+            .map(|p| paths::resolve_relative_to(conf_dir, p))
+            .unwrap_or_else(|| conf_dir.join("node.key")),
+    );
+    let governance_dir = Some(
+        device
+            .governance_dir
+            .as_ref()
+            .map(|p| paths::resolve_relative_to(conf_dir, p))
+            .unwrap_or_else(|| conf_dir.join("governance")),
+    );
+    let event_script = device
+        .event_script
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_event_script(conf_dir, raw));
+
+    let tun_name = Some(
+        tun.name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TUN_NAME.to_string()),
+    );
+    let mtu = tun.mtu.unwrap_or(DEFAULT_MTU);
+    if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
+        bail!("[tun].mtu must be between {MIN_MTU} and {MAX_MTU} (got {mtu})");
+    }
+
+    let tunnel_addr = p2p.tunnel_addr.clone().unwrap_or_default();
+    validate_tunnel_addr(&tunnel_addr)?;
+
+    let dns_listen = match dns.listen.as_deref() {
+        None => Some(
+            DEFAULT_DNS_LISTEN
+                .parse()
+                .expect("valid default dns_listen"),
+        ),
+        Some(raw) => parse_dns_listen(raw)?,
+    };
+
+    Ok(KernelGlobalConfig {
+        device_name,
+        device_id,
+        identity_file,
+        governance_dir,
+        outbound_interface: device.outbound_interface.clone(),
+        event_script,
+        log_level: device.log_level.unwrap_or_default(),
+        tun_name,
+        mtu: Some(mtu),
+        tunnel_addr,
+        udp_stun: normalize_stun_servers(p2p.udp_stun.clone().unwrap_or_default()),
+        tcp_stun: normalize_stun_servers(p2p.tcp_stun.clone().unwrap_or_default()),
+        dns_listen,
+    })
+}
+
+fn resolve_event_script(conf_dir: &Path, raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_relative() && (raw.contains('/') || conf_dir.join(p).exists()) {
+        paths::resolve_relative_to(conf_dir, p)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn materialize_network_section(
+    raw: &NetworkSection,
+    normalized_name: &str,
+    global: &KernelGlobalConfig,
+    _conf_dir: &Path,
+) -> NetworkSection {
+    let mode = raw.device_mode.unwrap_or_default();
+    NetworkSection {
+        name: normalized_name.to_string(),
+        enabled: Some(raw.enabled.unwrap_or(true)),
+        device_name: raw
+            .device_name
+            .clone()
+            .or_else(|| (!global.device_name.is_empty()).then(|| global.device_name.clone())),
+        invite: raw.invite.clone(),
+        root_key_file: raw.root_key_file.clone(),
+        root_pub: raw.root_pub.clone(),
+        network_psk: raw.network_psk.clone(),
+        password: raw.password.clone(),
+        ip: raw.ip,
+        ula_prefix: raw.ula_prefix,
+        device_mode: Some(mode),
+        tap_name: if mode == DeviceMode::Tap {
+            raw.tap_name.clone()
+        } else {
+            None
+        },
+        tap_mtu: if mode == DeviceMode::Tap {
+            raw.tap_mtu.or(global.mtu)
+        } else {
+            None
+        },
+        p2p: NetworkP2pSection {
+            peers: Some(raw.p2p.peers.clone().unwrap_or_default()),
+            turn: Some(raw.p2p.turn.clone().unwrap_or_default()),
+            punch_model: Some(raw.p2p.punch_model.clone().unwrap_or_default()),
+            no_punch: Some(raw.p2p.no_punch.unwrap_or(false)),
+            no_broadcast: Some(raw.p2p.no_broadcast.unwrap_or(false)),
+            compress: Some(raw.p2p.compress.unwrap_or(false)),
+            fec: Some(raw.p2p.fec.unwrap_or(false)),
+            rtx: Some(raw.p2p.rtx.unwrap_or(false)),
+        },
+        capabilities: NetworkCapabilitiesSection {
+            offer: Some(raw.capabilities.offer.clone().unwrap_or_else(|| {
+                CapabilitySet::DEFAULT_OFFER
+                    .names()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })),
+            accept: Some(
+                raw.capabilities
+                    .accept
+                    .clone()
+                    .unwrap_or_else(|| vec!["all".to_string()]),
+            ),
+        },
+        subnet: NetworkSubnetSection {
+            export: Some(raw.subnet.export.clone().unwrap_or_default()),
+            import: Some(raw.subnet.import.clone().unwrap_or_default()),
+            auto_sync: Some(raw.subnet.auto_sync.unwrap_or(false)),
+            auto_conflict_nat: Some(raw.subnet.auto_conflict_nat.unwrap_or(true)),
+            manual_mapping: Some(raw.subnet.manual_mapping.clone().unwrap_or_default()),
+            no_nat: Some(raw.subnet.no_nat.unwrap_or(false)),
+        },
+        port_mapping: NetworkPortMappingSection {
+            allow_export: Some(raw.port_mapping.allow_export.unwrap_or(false)),
+            rules: Some(raw.port_mapping.rules.clone().unwrap_or_default()),
+        },
+        dns: NetworkDnsSection {
+            private_suffixes: Some(raw.dns.private_suffixes.clone().unwrap_or_default()),
+            lan_hosts: Some(raw.dns.lan_hosts.clone().unwrap_or_default()),
+        },
+    }
+}
+
+fn materialize_file_config(
+    global: &KernelGlobalConfig,
+    networks: Vec<NetworkSection>,
+) -> GboxFileConfig {
+    GboxFileConfig {
+        device: DeviceSection {
+            name: (!global.device_name.is_empty()).then(|| global.device_name.clone()),
+            id: (!global.device_id.is_empty()).then(|| global.device_id.clone()),
+            identity_file: global.identity_file.clone(),
+            governance_dir: global.governance_dir.clone(),
+            outbound_interface: global.outbound_interface.clone(),
+            event_script: global.event_script.clone(),
+            log_level: Some(global.log_level),
+        },
+        tun: TunSection {
+            name: global.tun_name.clone(),
+            mtu: global.mtu,
+        },
+        p2p: P2pSection {
+            tunnel_addr: Some(global.tunnel_addr.clone()),
+            udp_stun: Some(global.udp_stun.clone()),
+            tcp_stun: Some(global.tcp_stun.clone()),
+        },
+        networks,
+        dns: DnsSection {
+            listen: Some(
+                global
+                    .dns_listen
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_else(|| "off".to_string()),
+            ),
+        },
+    }
+}
+
+fn network_section_to_config(
+    section: &NetworkSection,
+    global: &KernelGlobalConfig,
+    conf_dir: &Path,
+) -> anyhow::Result<Config> {
+    let mode = section.device_mode.unwrap_or_default();
+    if let Some(tap_mtu) = section.tap_mtu
+        && !(MIN_MTU..=MAX_MTU).contains(&tap_mtu)
+    {
+        bail!(
+            "networks.{}.tap_mtu must be between {MIN_MTU} and {MAX_MTU} (got {tap_mtu})",
+            section.name
+        );
+    }
+
+    let peers = section
+        .p2p
+        .peers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            s.parse::<PeerAddress>()
+                .map_err(|e| anyhow!("invalid peer address '{s}': {e}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let turn = section
+        .p2p
+        .turn
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            s.parse::<TurnRule>()
+                .map_err(|e| anyhow!("invalid turn rule '{s}': {e}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let punch_model = section
+        .p2p
+        .punch_model
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            s.parse::<PunchRule>()
+                .map_err(|e| anyhow!("invalid punch_model rule '{s}': {e}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let port_mapping = section
+        .port_mapping
+        .rules
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            s.parse::<PortMapping>()
+                .map_err(|e| anyhow!("invalid port_mapping '{s}': {e}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let root_pub = section
+        .root_pub
+        .as_deref()
+        .map(NetworkId::from_hex_or_b64)
+        .transpose()?;
+    let network_psk = section.network_psk.as_deref().map(decode_psk).transpose()?;
+    let root_key_file = section
+        .root_key_file
+        .as_ref()
+        .map(|p| paths::resolve_relative_to(conf_dir, p));
+
+    let offer_capabilities = match &section.capabilities.offer {
+        Some(list) => CapabilitySet::from_name_list(list.iter().map(String::as_str))?,
+        None => CapabilitySet::DEFAULT_OFFER,
+    };
+    let accept_capabilities = match &section.capabilities.accept {
+        Some(list) => CapabilitySet::from_name_list(list.iter().map(String::as_str))?,
+        None => CapabilitySet::DEFAULT_TRUST,
+    };
+
+    let lan_hosts = normalize_lan_hosts(section.dns.lan_hosts.as_ref())?;
+
+    let mut cfg = Config {
+        peer_address: peers,
+        turn,
+        punch_model,
+        network_name: section.name.clone(),
+        root_pub,
+        network_psk,
+        root_key_file,
+        invite: section.invite.clone(),
+        identity_file: global.identity_file.clone(),
+        governance_dir: global.governance_dir.clone(),
+        device_id: global.device_id.clone(),
+        device_name: section
+            .device_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| global.device_name.clone()),
+        tun_name: if mode == DeviceMode::Tap {
+            section.tap_name.clone()
+        } else {
+            None
+        },
+        outbound_interface: global.outbound_interface.clone(),
+        ip: section.ip,
+        ula_prefix: section.ula_prefix,
+        password: section.password.clone(),
+        offer_capabilities,
+        accept_capabilities,
+        auto_conflict_nat: section.subnet.auto_conflict_nat.unwrap_or(true),
+        private_dns_suffixes: section.dns.private_suffixes.clone().unwrap_or_default(),
+        lan_hosts,
+        no_punch: section.p2p.no_punch.unwrap_or(false),
+        no_broadcast: section.p2p.no_broadcast.unwrap_or(false),
+        compress: section.p2p.compress.unwrap_or(false),
+        rtx: section.p2p.rtx.unwrap_or(false),
+        fec: section.p2p.fec.unwrap_or(false),
+        input: section.subnet.import.clone().unwrap_or_default(),
+        subnet_mapping: section.subnet.manual_mapping.clone().unwrap_or_default(),
+        output: section.subnet.export.clone().unwrap_or_default(),
+        auto_sync_subnet: section.subnet.auto_sync.unwrap_or(false),
+        no_nat: section.subnet.no_nat.unwrap_or(false),
+        device_mode: mode,
+        mtu: if mode == DeviceMode::Tap {
+            section.tap_mtu.or(global.mtu)
+        } else {
+            global.mtu
+        },
+        port_mapping,
+        allow_port_mapping: section.port_mapping.allow_export.unwrap_or(false),
+        udp_stun: global.udp_stun.clone(),
+        tcp_stun: global.tcp_stun.clone(),
+        tunnel_addr: global.tunnel_addr.clone(),
+        event_script: global.event_script.clone(),
+    };
+
+    ensure_identity_source(&cfg)?;
+    cfg.normalize()?;
+    cfg.check_transport_features()?;
+    Ok(cfg)
+}
+
+pub fn infer_network_root_pub(cfg: &Config) -> anyhow::Result<Option<NetworkId>> {
+    if let Some(id) = cfg.root_pub {
+        return Ok(Some(id));
+    }
+    if let Some(uri) = &cfg.invite {
+        let payload = InvitePayload::from_uri(uri)?;
+        return Ok(Some(payload.root_pub));
+    }
+    if let Some(root_file) = &cfg.root_key_file {
+        let root = NetworkRootFile::load(root_file)?;
+        return Ok(Some(root.root_pub));
+    }
+    Ok(None)
+}
+
+fn ensure_identity_source(cfg: &Config) -> anyhow::Result<()> {
+    if cfg.invite.is_some()
+        || cfg.root_key_file.is_some()
+        || (cfg.root_pub.is_some() && cfg.network_psk.is_some())
+    {
+        return Ok(());
+    }
+    bail!(
+        "network '{}' requires an identity source: set invite, root_key_file, or both root_pub and network_psk",
+        cfg.network_name
+    )
+}
+
+fn normalize_lan_hosts(
+    raw: Option<&HashMap<String, Ipv4Addr>>,
+) -> anyhow::Result<HashMap<String, Ipv4Addr>> {
+    let mut out = HashMap::new();
+    let Some(map) = raw else {
+        return Ok(out);
+    };
+    for (host, ip) in map {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            bail!("empty hostname in [networks.dns].lan_hosts");
+        }
+        out.insert(normalized, *ip);
+    }
+    Ok(out)
+}
+
+fn validate_tunnel_addr(addrs: &[SocketAddr]) -> anyhow::Result<()> {
+    let mut ipv4 = false;
+    let mut ipv6 = false;
+    let mut port = None;
+    for addr in addrs {
+        let seen = match addr {
+            SocketAddr::V4(_) => &mut ipv4,
+            SocketAddr::V6(_) => &mut ipv6,
+        };
+        if *seen {
+            bail!("[p2p].tunnel_addr supports at most one address per IP family");
+        }
+        *seen = true;
+        if let Some(expected) = port
+            && expected != addr.port()
+        {
+            bail!("all [p2p].tunnel_addr entries must use the same port");
+        }
+        port = Some(addr.port());
+    }
+    Ok(())
+}
+
+pub fn parse_dns_listen(raw: &str) -> anyhow::Result<Option<SocketAddr>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
+    }
+    let addr = trimmed
+        .parse::<SocketAddr>()
+        .with_context(|| format!("invalid [dns].listen address '{trimmed}'"))?;
+    Ok(Some(addr))
+}
+
+fn normalize_stun_servers(mut servers: Vec<String>) -> Vec<String> {
+    for server in &mut servers {
+        if !server.contains(':') {
+            server.push_str(":3478");
+        }
+    }
+    servers
+}
+
+fn default_hostname() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|v| v.into_string().ok())
+        .unwrap_or_default()
+}
+
+/// 生成符合 V2 5.2 契约的干净初始 `gbox.toml` 模板。
+pub fn default_template_toml() -> String {
+    format!(
+        r#"# ==========================================================
+# gbox 统一配置文件（v{version}）
+# 说明：
+# - 配置文件内所有相对路径统一以 gbox.toml 所在目录为基准。
+# - 创建/加入网络请使用：gbox net create <name> 或 gbox net join <uri>
+# ==========================================================
+
+[device]
+# name = "my-node"                # 默认取系统 hostname
+# id = ""                         # 可选设备去重 ID
+# identity_file = "./node.key"    # 默认为同配置目录下 node.key（0600 权限）
+# governance_dir = "./governance" # 默认为同配置目录下 governance/
+# outbound_interface = "eth0"     # 可选绑定对外物理出口网卡
+# event_script = "./on_up.sh"     # 可选网卡就绪回调脚本
+log_level = "info"                # trace | debug | info | warn | error
+
+[tun]
+name = "{tun_name}"
+mtu = {mtu}
+
+[p2p]
+# tunnel_addr = ["0.0.0.0:29873", "[::]:29873"]
+# udp_stun = ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"]
+# tcp_stun = ["stun.flashdance.cx:3478", "stun.nextcloud.com:443"]
+
+[dns]
+listen = "{dns_listen}"
+
+# 使用 `gbox net create <name>` 或 `gbox net join <uri>` 自动写入 [[networks]]，
+# 也可参考下方结构手动配置：
+#
+# [[networks]]
+# name = "home"
+# enabled = true
+# invite = "gbox://join?v=2&p=..."
+# device_mode = "tun"             # "tun" | "tap" | "no"
+# # tap_name = "gboxtap-home"     # 仅 device_mode = "tap" 时生效
+# # tap_mtu = 1380                # 仅 device_mode = "tap" 时生效
+#
+# [networks.p2p]
+# peers = ["udp://203.0.113.10:29873", "tcp://203.0.113.10:29873"]
+# fec = false
+#
+# [networks.capabilities]
+# offer = ["l3_mesh"]
+# accept = ["all"]
+#
+# [networks.subnet]
+# export = ["192.168.10.0/24"]
+# auto_sync = true
+# auto_conflict_nat = true
+#
+# [networks.port_mapping]
+# allow_export = false
+# rules = []
+#
+# [networks.dns]
+# private_suffixes = ["home.lan"]
+# lan_hosts = {{ nas = "192.168.10.50" }}
+"#,
+        version = env!("CARGO_PKG_VERSION"),
+        tun_name = DEFAULT_TUN_NAME,
+        mtu = DEFAULT_MTU,
+        dns_listen = DEFAULT_DNS_LISTEN,
+    )
+}
+
+/// 生成供 `net create` / `net join` 新建配置文件使用的最小骨架（不含空子表噪音）。
+fn minimal_base_file_config() -> GboxFileConfig {
+    GboxFileConfig {
+        device: DeviceSection {
+            log_level: Some(LogLevel::Info),
+            ..DeviceSection::default()
+        },
+        tun: TunSection {
+            name: Some(DEFAULT_TUN_NAME.to_string()),
+            mtu: Some(DEFAULT_MTU),
+        },
+        p2p: P2pSection::default(),
+        networks: Vec::new(),
+        dns: DnsSection {
+            listen: Some(DEFAULT_DNS_LISTEN.to_string()),
+        },
+    }
+}
+
+/// 向 `conf_path` 追加一条 `[[networks]]`（若文件尚未创建则先初始化底座配置）；严格查重网络别名与 `root_pub`。
+pub fn append_network_to_file(
+    conf_path: &Path,
+    section: NetworkSection,
+    candidate_root_pub: Option<NetworkId>,
+) -> anyhow::Result<()> {
+    let conf_dir = paths::config_base_dir(conf_path)?;
+    let mut doc = if conf_path.exists() {
+        let raw = std::fs::read_to_string(conf_path)
+            .with_context(|| format!("读取配置文件 {} 失败", conf_path.display()))?;
+        toml::from_str::<GboxFileConfig>(&raw)
+            .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))?
+    } else {
+        minimal_base_file_config()
+    };
+
+    let target_name = normalize_network_name(&section.name)?;
+    for existing in &doc.networks {
+        if normalize_network_name(&existing.name)? == target_name {
+            bail!("网络 '{target_name}' 已存在于 {}", conf_path.display());
+        }
+        if let Some(new_root) = candidate_root_pub
+            && let Some(existing_root) = existing_section_root_pub(existing, &conf_dir)?
+            && existing_root == new_root
+        {
+            bail!(
+                "相同网络 root_pub ({new_root}) 已在 '{}' 中挂载于 {}",
+                existing.name,
+                conf_path.display()
+            );
+        }
+    }
+
+    doc.networks.push(section);
+    let rendered = toml::to_string_pretty(&doc)?;
+    if !conf_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&conf_dir)?;
+    }
+    std::fs::write(conf_path, rendered)
+        .with_context(|| format!("写入配置文件 {} 失败", conf_path.display()))?;
+    Ok(())
+}
+
+fn existing_section_root_pub(
+    section: &NetworkSection,
+    conf_dir: &Path,
+) -> anyhow::Result<Option<NetworkId>> {
+    if let Some(raw) = section.root_pub.as_deref() {
+        return Ok(Some(NetworkId::from_hex_or_b64(raw)?));
+    }
+    if let Some(uri) = section.invite.as_deref() {
+        let payload = InvitePayload::from_uri(uri)?;
+        return Ok(Some(payload.root_pub));
+    }
+    if let Some(root_file) = section.root_key_file.as_ref() {
+        let resolved = paths::resolve_relative_to(conf_dir, root_file);
+        if resolved.exists() {
+            let root = NetworkRootFile::load(&resolved)?;
+            return Ok(Some(root.root_pub));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vnt_core::identity::NetworkRootFile;
+
+    #[test]
+    fn default_template_parses_strictly_with_deny_unknown_fields() {
+        let raw = default_template_toml();
+        let parsed: GboxFileConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.tun.name.as_deref(), Some("gbox0"));
+        assert_eq!(parsed.tun.mtu, Some(1380));
+        assert_eq!(parsed.dns.listen.as_deref(), Some("127.0.0.1:53530"));
+        assert_eq!(parsed.device.log_level, Some(LogLevel::Info));
+    }
+
+    #[test]
+    fn rejects_stage2_global_section_and_duplicate_fields_with_zero_compat() {
+        let inv = NetworkRootFile::generate("home", None)
+            .unwrap()
+            .to_invite(vec![])
+            .unwrap()
+            .to_uri()
+            .unwrap();
+
+        let old_global = format!(
+            r#"
+[global]
+tun_name = "gbox0"
+[[networks]]
+name = "home"
+invite = "{inv}"
+"#
+        );
+        assert!(toml::from_str::<GboxFileConfig>(&old_global).is_err());
+
+        for forbidden_key in [
+            r#"dns = ["10.26.0.3"]"#,
+            r#"identity_file = "./node.key""#,
+            r#"governance_dir = "./gov""#,
+            r#"device_id = "abc""#,
+            r#"outbound_interface = "eth0""#,
+            r#"tunnel_addr = ["0.0.0.0:29873"]"#,
+            r#"udp_stun = ["stun.miwifi.com:3478"]"#,
+            r#"tcp_stun = ["stun.nextcloud.com:443"]"#,
+            r#"event_script = "./up.sh""#,
+            r#"tun_name = "gbox0""#,
+            r#"mtu = 1400"#,
+            r#"network_name = "home""#,
+        ] {
+            let doc = format!(
+                r#"
+[[networks]]
+name = "home"
+invite = "{inv}"
+{forbidden_key}
+"#
+            );
+            assert!(
+                toml::from_str::<GboxFileConfig>(&doc).is_err(),
+                "must reject legacy/duplicate field in [[networks]]: {forbidden_key}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_relative_paths_against_config_dir_and_applies_memory_overrides() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-stage25-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+
+        let root_home = NetworkRootFile::generate("home", None).unwrap();
+        let root_path = temp.join("home.root.json");
+        root_home.save(&root_path).unwrap();
+
+        let original_toml = r#"
+[device]
+name = "edge-box"
+identity_file = "./keys/node.key"
+governance_dir = "gov"
+log_level = "warn"
+
+[tun]
+name = "gbox0"
+mtu = 1380
+
+[p2p]
+tunnel_addr = ["0.0.0.0:29873"]
+
+[dns]
+listen = "127.0.0.1:53530"
+
+[[networks]]
+name = "home"
+root_key_file = "./home.root.json"
+device_mode = "tap"
+tap_name = "gboxtap-custom"
+tap_mtu = 1420
+
+[networks.p2p]
+peers = ["udp://1.2.3.4:29873"]
+fec = false
+
+[networks.capabilities]
+offer = ["l3_mesh"]
+accept = ["all"]
+
+[networks.subnet]
+export = ["192.168.1.0/24"]
+auto_sync = true
+
+[networks.dns]
+private_suffixes = ["home.lan"]
+lan_hosts = { NAS = "192.168.1.50" }
+"#;
+        std::fs::write(&conf_path, original_toml).unwrap();
+
+        let overrides = vec![
+            "tun.mtu=1400".into(),
+            "networks.home.p2p.fec=true".into(),
+            "networks.home.capabilities.offer+=remote_dns".into(),
+            "networks.home.capabilities.accept-=public_egress".into(),
+            "networks.home.subnet.export+=10.10.0.0/16".into(),
+        ];
+        let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, &overrides).unwrap();
+        let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false).unwrap();
+
+        // 磁盘原文件绝不被 -o 修改
+        assert_eq!(std::fs::read_to_string(&conf_path).unwrap(), original_toml);
+
+        assert_eq!(resolved.kernel_config.global.mtu, Some(1400));
+        assert_eq!(
+            resolved.kernel_config.global.identity_file,
+            Some(temp.join("./keys/node.key"))
+        );
+        assert_eq!(
+            resolved.kernel_config.global.governance_dir,
+            Some(temp.join("gov"))
+        );
+        assert_eq!(resolved.kernel_config.global.log_level, LogLevel::Warn);
+
+        let net = &resolved.kernel_config.networks[0];
+        assert_eq!(net.device_mode, DeviceMode::Tap);
+        assert_eq!(net.tun_name.as_deref(), Some("gboxtap-custom"));
+        assert_eq!(net.mtu, Some(1420));
+        assert!(net.fec);
+        assert!(net.auto_sync_subnet);
+        assert_eq!(
+            net.offer_capabilities,
+            CapabilitySet::L3_MESH.union(CapabilitySet::REMOTE_DNS)
+        );
+        assert!(
+            !net.accept_capabilities
+                .contains(CapabilitySet::PUBLIC_EGRESS)
+        );
+        assert!(net.accept_capabilities.contains(CapabilitySet::L3_MESH));
+        assert_eq!(net.output.len(), 2);
+        assert_eq!(
+            net.lan_hosts.get("nas"),
+            Some(&Ipv4Addr::new(192, 168, 1, 50))
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn append_network_omits_empty_subtables() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-stage25-append-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+        let root = NetworkRootFile::generate("office", None).unwrap();
+        let inv = root.to_invite(vec![]).unwrap().to_uri().unwrap();
+
+        append_network_to_file(
+            &conf_path,
+            NetworkSection {
+                name: "office".to_string(),
+                enabled: Some(true),
+                invite: Some(inv),
+                ..NetworkSection::default()
+            },
+            Some(root.root_pub),
+        )
+        .unwrap();
+
+        let written = std::fs::read_to_string(&conf_path).unwrap();
+        assert!(!written.contains("[networks.p2p]"), "{written}");
+        assert!(!written.contains("[networks.capabilities]"), "{written}");
+        assert!(!written.contains("[networks.subnet]"), "{written}");
+        assert!(!written.contains("[networks.port_mapping]"), "{written}");
+        assert!(!written.contains("[networks.dns]"), "{written}");
+        assert!(toml::from_str::<GboxFileConfig>(&written).is_ok());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn missing_config_path_fails_without_writing_any_file() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-stage25-missing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let missing = temp.join("nonexistent/gbox.toml");
+        assert!(load_file_with_overrides(&missing, &[]).is_err());
+        assert!(!missing.exists());
+        assert!(!temp.exists());
+    }
+}

@@ -1,0 +1,224 @@
+use clap::{Parser, Subcommand};
+use ipnet::Ipv4Net;
+use std::path::PathBuf;
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "gbox", author, version, about, long_about = None)]
+pub struct Args {
+    /// 配置文件路径（优先级：-c/--conf > 环境变量 GBOX_CONF > 固定默认路径）
+    #[arg(
+        short = 'c',
+        long = "conf",
+        global = true,
+        env = "GBOX_CONF",
+        value_name = "PATH"
+    )]
+    pub conf: Option<PathBuf>,
+
+    /// 纯内存运行时覆盖（可重复，格式 PATH=VAL / PATH+=VAL / PATH-=VAL）
+    #[arg(short = 'o', long = "override", global = true, value_name = "PATH=VAL")]
+    pub overrides: Vec<String>,
+
+    /// 跨虚拟内网远程操控目标（占位，将在阶段 4 开放）
+    #[arg(
+        short = 't',
+        long = "target",
+        global = true,
+        value_name = "NODE_OR_ADDR"
+    )]
+    pub target: Option<String>,
+
+    /// 以结构化 JSON 输出命令结果
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum Command {
+    /// 前台启动单内核多虚拟网络守护进程（不传子命令默认执行）
+    Run,
+    /// 配置文件生命周期管理（init / check / show）
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// 本机 Ed25519 节点身份密钥管理（init / show）
+    Key {
+        #[command(subcommand)]
+        action: KeyCommand,
+    },
+    /// 无服务器虚拟网络创建、邀请、入网与去中心化治理（create / invite / join / grant / revoke）
+    Net {
+        #[command(subcommand)]
+        action: NetCommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ConfigCommand {
+    /// 在目标配置路径生成初始 gbox.toml 模板（若文件已存在则拒绝覆盖）
+    Init,
+    /// 校验配置文件与 -o 内存覆盖项的语法、字段与身份源合法性
+    Check,
+    /// 打印合并默认值与 -o 覆盖后的最终生效配置（绝不修改磁盘原文件）
+    Show,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum KeyCommand {
+    /// 初始化本机 Ed25519 节点身份密钥（node.key）
+    Init,
+    /// 查看本机 Ed25519 节点公钥指纹（只读，缺失时严格报错）
+    Show,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum NetCommand {
+    /// 创建新虚拟网络根密钥并注册至 gbox.toml
+    Create {
+        /// 虚拟网络别名（同时作为 *.<name>.vnt 命名空间）
+        name: String,
+        /// 可选自定义 IPv4 网段前缀（省略则从 100.64~100.123 确定性派生 /24）
+        ip_prefix: Option<Ipv4Net>,
+    },
+    /// 基于 gbox.toml 中已创建网络的根密钥签发 gbox://join 邀请链接
+    Invite {
+        /// 虚拟网络别名
+        name: String,
+    },
+    /// 解析 gbox://join 邀请链接并将该网络写入 gbox.toml（零附加参数）
+    Join {
+        /// gbox://join?v=2&p=... 邀请链接
+        uri: String,
+    },
+    /// 由网络创建者离线签发节点 5 项原子能力授权并写入 .gov.json
+    Grant {
+        /// 虚拟网络别名
+        name: String,
+        /// 目标节点公钥（hex 或 base64url）
+        target: String,
+        /// 能力列表（逗号分隔，如 l3_mesh,remote_dns 或 all / none）
+        caps: String,
+    },
+    /// 由网络创建者离线签发节点吊销记录并写入 .gov.json
+    Revoke {
+        /// 虚拟网络别名
+        name: String,
+        /// 被吊销节点公钥（hex 或 base64url）
+        target: String,
+        /// 可选吊销原因
+        reason: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_two_level_commands_and_global_flags_in_any_order() {
+        let bare = Args::try_parse_from(["gbox"]).unwrap();
+        assert!(bare.command.is_none());
+
+        let run_cmd =
+            Args::try_parse_from(["gbox", "-c", "/tmp/gbox.toml", "-o", "tun.mtu=1400", "run"])
+                .unwrap();
+        assert!(matches!(run_cmd.command, Some(Command::Run)));
+        assert_eq!(
+            run_cmd.conf.as_deref(),
+            Some(std::path::Path::new("/tmp/gbox.toml"))
+        );
+        assert_eq!(run_cmd.overrides, vec!["tun.mtu=1400"]);
+
+        let show_cmd = Args::try_parse_from([
+            "gbox",
+            "config",
+            "show",
+            "--json",
+            "-o",
+            "networks.home.p2p.fec=true",
+        ])
+        .unwrap();
+        assert!(show_cmd.json);
+        assert!(matches!(
+            show_cmd.command,
+            Some(Command::Config {
+                action: ConfigCommand::Show
+            })
+        ));
+        assert_eq!(show_cmd.overrides, vec!["networks.home.p2p.fec=true"]);
+
+        let key_init = Args::try_parse_from(["gbox", "key", "init"]).unwrap();
+        assert!(matches!(
+            key_init.command,
+            Some(Command::Key {
+                action: KeyCommand::Init
+            })
+        ));
+
+        let join = Args::try_parse_from(["gbox", "net", "join", "gbox://join?v=2&p=abc"]).unwrap();
+        assert!(matches!(
+            join.command,
+            Some(Command::Net {
+                action: NetCommand::Join { .. }
+            })
+        ));
+
+        let grant = Args::try_parse_from([
+            "gbox",
+            "net",
+            "grant",
+            "home",
+            "deadbeef",
+            "l3_mesh,remote_dns",
+        ])
+        .unwrap();
+        assert!(matches!(
+            grant.command,
+            Some(Command::Net {
+                action: NetCommand::Grant { .. }
+            })
+        ));
+
+        let target = Args::try_parse_from(["gbox", "-t", "100.64.0.2", "config", "show"]).unwrap();
+        assert_eq!(target.target.as_deref(), Some("100.64.0.2"));
+    }
+
+    #[test]
+    fn rejects_legacy_flat_flags_and_join_extra_flags() {
+        for bad in [
+            vec!["gbox", "-n", "home"],
+            vec!["gbox", "--network-name", "home"],
+            vec!["gbox", "--network-code", "home"],
+            vec!["gbox", "--invite", "gbox://join?v=2&p=abc"],
+            vec!["gbox", "--tunnel-addr", "0.0.0.0:29873"],
+            vec!["gbox", "--dns-listen", "127.0.0.1:53530"],
+            vec!["gbox", "--conf-example"],
+            vec!["gbox", "create", "--name", "home"],
+            vec!["gbox", "join", "gbox://join?v=2&p=abc"],
+            vec![
+                "gbox",
+                "net",
+                "join",
+                "gbox://join?v=2&p=abc",
+                "--ip",
+                "100.64.0.2",
+            ],
+            vec![
+                "gbox",
+                "net",
+                "join",
+                "gbox://join?v=2&p=abc",
+                "--save-only",
+            ],
+        ] {
+            assert!(
+                Args::try_parse_from(&bad).is_err(),
+                "must reject legacy CLI syntax: {bad:?}"
+            );
+        }
+    }
+}

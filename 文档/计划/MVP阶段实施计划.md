@@ -111,8 +111,9 @@
 3. **L4 代理出口引擎（参考 `shoes` 与 `sing-box` 规范）**：
    * 按“承载传输层（TCP / TLS / Reality / WS / QUIC）”与“代理协议层（Shadowsocks AEAD-2022 / VLESS / Trojan / Hysteria2）”正交积木结构落地。
    * 导入时静态锁定 L4 节点最小能力集（仅公网出口转发 + 自动标注 UDP 能力），与 L3 出口节点统一汇入**节点池**。
-4. **统一规则引擎、订阅源与智能选路**：
-   * 落地跨网统一分流规则（域名、IP、网段、协议、应用标识）。
+4. **统一配置契约、规则引擎、订阅源与智能选路（对齐《V2 规格》第 5.2 节）**：
+   * 将配置结构正式升级为五大业务层次九大区块的 `gbox.toml`（`[device]`/`[control]`/`[tun]`/`[p2p]`/`[[networks]]`/`[[subscriptions]]`/`[[nodes]]`/`[[node_groups]]`/`[dns]`/`[[rule_providers]]`/`[[rules]]`/`[[profiles]]`），归并消除多网重复字段并移除废弃的 `networks[].dns`。
+   * 落地两级分层默认规则集（~30 KB 内置系统防环路铁律 + `builtin:private` + `builtin:cn-core`，以及外置紧凑 `.grs` 规则包断网缓存降级）与场景配置档（`[[profiles]]`）。
    * 实现纯 L4 节点订阅解析（Clash / sing-box / 通用 URI，剥离外部规则与 DNS），支持自动标签、动态节点组与差量容灾刷新。
    * 实现**被动观测优先 + 事件驱动单 URL 探测 + 失败熔断 + 滞回防抖不断流切换**，L3 出口与 L4 代理同组调度。
 

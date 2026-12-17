@@ -1,7 +1,7 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V2.2（阶段 2 全量 24 项真机实测完成：23 项通过，1 项定位高危 Bug `ISS-003` 待修复复测）
+版本: V2.3（阶段 2 全量 24 项真机实测与遗留问题复测全部通过，24/24 全绿收口）
 最后更新: 2026-12-14
 基线提交: 81add70（CI #49212925031）
 ---
@@ -134,7 +134,7 @@
 
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **S2-GOV-01** | 踢人秒级断联且禁重连 | 借助 Linux `ip netns` 拉起第 3 节点（Node-C）；创建者执行 `gbox revoke` 吊销 Node-C 后，`< 2s` 内 Node-C 双向业务流量中断，且重启 Node-C 后无法再通过握手重新入网 | **复现高危漏洞 (`ISS-003`)**：`revoke` 后 `seq=1/2` 丢包，但 `seq=3` 又恢复 ping 通。根因：`inbound.rs` 中 `MsgType::Ping` 无条件 `add_probe_route` 重建被踢节点路由，且 `MsgType::Turn`/`Broadcast` 对未知 `src_ip` 采用 `is_none_or`（Fail-Open）放行 | **失败（待修复复测 `ISS-003`）** |
+| **S2-GOV-01** | 踢人秒级断联且禁重连 | 借助 Linux `ip netns` 拉起第 3 节点（Node-C）；创建者执行 `gbox revoke` 吊销 Node-C 后，`< 2s` 内 Node-C 双向业务流量中断，且重启 Node-C 后无法再通过握手重新入网 | 提交 `62d55a1`（CI `#49242601413`）复测通过：吊销前 3/3 通；`revoke` 后连续 8s ping **8/8 100% 丢包（零回魂）**；重启 `node-c` 后 **5/5 100% 丢包**，日志精准拦截 `reject revoked peer DirectConnectReq` | **通过** |
 | **S2-GOV-02** | 踢人不影响同网其余节点 | 踢掉 Node-C 全过程中，K2P ↔ Linux 主节点持续 `ping` 0 丢包、不断连、无需更换任何密钥 | 全程 K2P ping Linux `100.110.98.7` **3/3 零丢包（avg 12.4 ms）**，无需更换密钥 | **通过** |
 
 ### 3.6 物理子网冲突自动 NAT 与 `*.vnt` 本地 DNS
@@ -143,7 +143,7 @@
 | :--- | :--- | :--- | :--- | :---: |
 | **S2-NAT-01** | 物理子网撞车零配置自动映射 | K2P 暴露 `10.10.10.0/24`，Linux 不配置手工 `--subnet-mapping`：自动检测与 `wlan0` 冲突，从 `100.124.0.0/14` 分配无冲突映射段并下发带 `src` 路由；本机 `wlan0` 访问 `10.10.10.1` 不受影响，同时 `ping <100.124.x.1>` 经隧道 NAT 透明直达 K2P（0% 丢包） | 自动分配 `100.124.41.0/24`，`ping 100.124.41.1` **3/3 零丢包（avg 0.57 ms）**，同时本机 `ping 10.10.10.1` **2/2 零丢包** | **通过** |
 | **S2-NAT-02** | 双网同时暴露相同子网并发访问 | Net-A 与 Net-B 同时暴露 `10.10.10.0/24`，Linux 自动分配两个互不相交的 `100.124.x.0/24` 与 `100.124.y.0/24`，两边可同时 ping 通不打架 | 自动分配 `100.124.41.0/24` 与 `100.125.72.0/24`，双网并发 ping 均 **2/2 零丢包（0.40 ms / 0.39 ms）** | **通过** |
-| **S2-DNS-01** | `*.vnt` 权威直答、多网同名消歧与防泄漏 | 向本地 DNS 监听口查询：单网唯一设备 `<dev>.vnt` 返回正确 `A`（及 `AAAA`）；两网存在同名设备时必须以 `<dev>.<netA>.vnt` / `<dev>.<netB>.vnt` 消歧；未知 `notexist.vnt` 必返 `NXDOMAIN`（永不出公网） | 改绑 `127.0.0.1:15353` 实测通过：`pc-a.vnt` 返 `A+AAAA`；同名 `k2p.vnt` 返 `NXDOMAIN`，`k2p.neta.vnt`/`k2p.netb.vnt` 各自精准返回；`notexist.vnt` 返 `NXDOMAIN`。（注：默认端口 `5353` 与 Linux mDNS 冲突，见 `ISS-004`） | **通过（端口优化见 `ISS-004`）** |
+| **S2-DNS-01** | `*.vnt` 权威直答、多网同名消歧与防泄漏 | 向本地 DNS 监听口查询：单网唯一设备 `<dev>.vnt` 返回正确 `A`（及 `AAAA`）；两网存在同名设备时必须以 `<dev>.<netA>.vnt` / `<dev>.<netB>.vnt` 消歧；未知 `notexist.vnt` 必返 `NXDOMAIN`（永不出公网） | 默认端口已改为 `127.0.0.1:53530`（`62d55a1` 复测通过）：零配置直启自动绑定 `53530`，`pc-main.vnt`/`k2p.vnt` 精准直答，`notexist.vnt` 返 `NXDOMAIN` | **通过** |
 | **S2-DNS-02** | `lan_hosts` 冲突映射联动 & `REMOTE_DNS` 转发 | 1) 配置 `lan_hosts = { router = "10.10.10.1" }`，DNS 查询该主机名时自动返回映射后的 `100.124.x.1`；2) 配置 `private_dns_suffixes = ["home.lan"]` 转发给带 `remote_dns` 能力的 K2P 代解析成功；撤销 `remote_dns` 后立即回退 `SERVFAIL` | `router.neta.vnt` / `router.k2p.neta.vnt` 返回 `100.124.41.1`，`router.netb.vnt` 返回 `100.125.72.1`；有 `remote_dns` 时转发由 K2P 应答，撤销后 2s 内立即回退 `SERVFAIL` | **通过** |
 
 ### 3.7 稳定性、全局锁、共存与优雅退服
@@ -161,8 +161,8 @@
 | :--- | :---: | :--- | :--- | :---: |
 | **ISS-001** | 阶段 1 | GitHub Actions 编出的 `gbox-linux-x86_64-musl` 在 Intel 3 代 `i5-3230M` 上触发 `SIGILL`（退出码 132），崩溃于 `ring` 的 BMI1 `andn` 指令 | `.cargo/config.toml` 增加 `-C target-cpu=x86-64`，CI 设置 `CFLAGS=-march=x86-64` 并加 `objdump` 检查；已在 `CI #49132496174` 下载产物于 `i5-3230M` 复测零 `SIGILL` 启动与退服通过 | **已关闭（真机复测通过）** |
 | **ISS-002** | 阶段 1 / 阶段 2 | K2P 正常分配虚拟 IPv6，但 Linux 测试机虚拟网卡未出现 IPv6 地址 | 已确认根因为宿主 Arch Linux `sysctl net.ipv6.conf.*.disable_ipv6=1` 禁用了 IPv6（非代码缺陷）；同时阶段 2 已将地址族全面升级为每网络独立 RFC 4193 ULA `/64` | **已定位关闭（非代码问题）** |
-| **ISS-003** | 阶段 2（高危安全） | `gbox revoke` 踢出 Node-C 后，前 2 个包丢包生效，但 2 秒后 Node-C 发来 `MsgType::Ping` 经 `add_probe_route` 重新写入路由表，且 `MsgType::Turn`/`Broadcast` 对 `node_info_map` 缺失节点采用 `is_none_or`（Fail-Open）放行，导致被踢节点“回魂”恢复互通 | 1) 业务包（`Turn`/`Broadcast`/中继转发）与 `Ping`/`Pong` 改为 **Fail-Closed**：`src_ip` 必须在 `node_info_map` 存在已验签节点且未被吊销，否则一律丢弃且禁止 `add_probe_route`；2) 补充单测覆盖“吊销后收到 Ping+Turn 不回魂”；3) 真机复测 `S2-GOV-01` 全程 100% 丢包且重启禁重连即关闭 | **待修复复测** |
-| **ISS-004** | 阶段 2（体验优化） | Linux 桌面默认 `dns_listen = "127.0.0.1:5353"` 与 `avahi-daemon`/`systemd-resolved` 的 mDNS（`0.0.0.0:5353`）端口冲突，启动报 `Address in use` | 将默认 `dns_listen` 调整为 `127.0.0.1:53530`，同步更新暴露面文档、示例配置与单测 | **待修复复测** |
+| **ISS-003** | 阶段 2（高危安全） | `gbox revoke` 踢出 Node-C 后，前 2 个包丢包生效，但 2 秒后 Node-C 发来 `MsgType::Ping` 经 `add_probe_route` 重新写入路由表，且 `MsgType::Turn`/`Broadcast` 对 `node_info_map` 缺失节点采用 `is_none_or`（Fail-Open）放行，导致被踢节点“回魂”恢复互通 | 1) 数据面/探测/打洞/隧道 DNS 全部改为 **Fail-Closed**；2) 新增 `inbound::tests` 双单测覆盖；3) 已于 `62d55a1`（CI `#49242601413`）真机复测通过（吊销后 8/8 丢包、重启重连 5/5 拒收） | **已关闭（真机复测通过）** |
+| **ISS-004** | 阶段 2（体验优化） | Linux 桌面默认 `dns_listen = "127.0.0.1:5353"` 与 `avahi-daemon`/`systemd-resolved` 的 mDNS（`0.0.0.0:5353`）端口冲突，启动报 `Address in use` | 默认 `dns_listen` 调整为 `127.0.0.1:53530`，已于 `62d55a1` 真机复测零配置绑定与解析通过 | **已关闭（真机复测通过）** |
 
 ---
 

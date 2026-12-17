@@ -23,7 +23,10 @@ pub const MAX_NETWORK_NAME_LEN: usize = 32;
 pub const MAX_DEVICE_ID_LEN: usize = 64;
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_VERSION_LEN: usize = 32;
+pub const MIN_MTU: u16 = 1280;
+pub const DEFAULT_MTU: u16 = 1380;
 pub const MAX_MTU: u16 = 1500;
+pub const DEFAULT_TUN_NAME: &str = "gbox0";
 pub const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:53530";
 
 /// A fixed overlay node address. Plain IPv4 values keep the historical
@@ -529,41 +532,90 @@ impl FromStr for DeviceMode {
     }
 }
 
-/// 单内核守护进程共享的全局配置（对应配置文件 `[global]` 段）。
+/// 日志输出级别（对应 `[device].log_level`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+impl Display for LogLevel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        })
+    }
+}
+
+impl FromStr for LogLevel {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "trace" => Ok(Self::Trace),
+            "debug" => Ok(Self::Debug),
+            "info" => Ok(Self::Info),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            _ => bail!(
+                "invalid log_level '{value}', expected one of: trace, debug, info, warn, error"
+            ),
+        }
+    }
+}
+
+/// 单内核守护进程共享的全局配置（对应 `[device]` / `[tun]` / `[p2p]` / `[dns]`）。
 #[derive(Debug, Clone)]
 pub struct KernelGlobalConfig {
+    pub device_name: String,
+    pub device_id: String,
     pub identity_file: Option<PathBuf>,
     pub governance_dir: Option<PathBuf>,
-    pub tun_name: Option<String>,
     pub outbound_interface: Option<String>,
+    pub event_script: Option<String>,
+    pub log_level: LogLevel,
+    pub tun_name: Option<String>,
     pub mtu: Option<u16>,
     pub tunnel_addr: Vec<SocketAddr>,
-    pub dns_listen: Option<SocketAddr>,
     pub udp_stun: Vec<String>,
     pub tcp_stun: Vec<String>,
+    pub dns_listen: Option<SocketAddr>,
 }
 
 impl Default for KernelGlobalConfig {
     fn default() -> Self {
         Self {
+            device_name: String::new(),
+            device_id: String::new(),
             identity_file: None,
             governance_dir: None,
-            tun_name: None,
             outbound_interface: None,
-            mtu: None,
+            event_script: None,
+            log_level: LogLevel::default(),
+            tun_name: Some(DEFAULT_TUN_NAME.to_string()),
+            mtu: Some(DEFAULT_MTU),
             tunnel_addr: Vec::new(),
+            udp_stun: Vec::new(),
+            tcp_stun: Vec::new(),
             dns_listen: Some(
                 DEFAULT_DNS_LISTEN
                     .parse()
                     .expect("valid default dns_listen"),
             ),
-            udp_stun: Vec::new(),
-            tcp_stun: Vec::new(),
         }
     }
 }
 
-/// 完整多虚拟网络守护配置（`[global]` + `[[networks]]`）。
+/// 完整多虚拟网络守护配置（底座全局项 + `[[networks]]`）。
 #[derive(Debug, Clone, Default)]
 pub struct KernelConfig {
     pub global: KernelGlobalConfig,
@@ -607,9 +659,6 @@ pub struct Config {
     pub no_nat: bool,
     pub device_mode: DeviceMode,
     pub mtu: Option<u16>,
-    /// 隧道 DNS 服务器地址列表（严格 IPv4 点分十进制），按顺序即主备顺序，
-    /// 第 1 条为主用，其余为备用；为空时使用系统 DNS。
-    pub dns: Vec<Ipv4Addr>,
     pub port_mapping: Vec<PortMapping>,
     pub allow_port_mapping: bool,
     pub udp_stun: Vec<String>,
@@ -657,7 +706,6 @@ impl Default for Config {
             no_nat: false,
             device_mode: DeviceMode::default(),
             mtu: None,
-            dns: Vec::new(),
             port_mapping: Vec::new(),
             allow_port_mapping: false,
             udp_stun: Vec::new(),
@@ -845,7 +893,6 @@ impl Config {
         if let Some(mtu) = self.mtu {
             table.insert("mtu".into(), i64::from(mtu).into());
         }
-        insert_string_array(&mut table, "dns", &self.dns);
         insert_string_array(&mut table, "tunnel_addr", &self.tunnel_addr);
         insert_string_array(&mut table, "input", &self.input);
         insert_string_array(&mut table, "subnet_mapping", &self.subnet_mapping);
@@ -956,7 +1003,7 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn check_transport_features(&self) -> anyhow::Result<()> {
+    pub fn check_transport_features(&self) -> anyhow::Result<()> {
         #[cfg(not(feature = "dynamic-http"))]
         for peer in &self.peer_address {
             if let PeerAddressKind::Dynamic { source } = &peer.kind
@@ -1020,9 +1067,9 @@ impl Config {
             )
         }
         if let Some(mtu) = self.mtu
-            && mtu > MAX_MTU
+            && !(MIN_MTU..=MAX_MTU).contains(&mtu)
         {
-            bail!("MTU is too large (Maximum mtu: {MAX_MTU})",)
+            bail!("MTU must be between {MIN_MTU} and {MAX_MTU} (got {mtu})")
         }
         Ok(())
     }
@@ -1414,33 +1461,7 @@ mod tests {
         assert!(!text.contains("rtx"), "{text}");
         assert!(!text.contains("no_punch"), "{text}");
         assert!(!text.contains("password"), "{text}");
-        // 隧道 DNS 默认不输出
-        assert!(!text.contains("dns_tunnel"), "{text}");
-        assert!(!text.contains("dns ="), "{text}");
         // 输出本身是合法 TOML
         assert!(toml::from_str::<toml::Table>(&text).is_ok(), "{text}");
-    }
-
-    #[test]
-    fn to_toml_string_emits_dns_without_a_separate_switch() {
-        let mut config = Config {
-            device_id: "dev".to_string(),
-            dns: vec![Ipv4Addr::new(10, 26, 0, 3), Ipv4Addr::new(223, 5, 5, 5)],
-            ..Config::default()
-        };
-        config.generate_identity_for_test("net");
-        let text = config.to_toml_string();
-        assert!(!text.contains("dns_tunnel"), "{text}");
-        assert!(
-            text.contains("dns = [\"10.26.0.3\", \"223.5.5.5\"]"),
-            "{text}"
-        );
-        assert!(toml::from_str::<toml::Table>(&text).is_ok(), "{text}");
-    }
-
-    #[test]
-    fn tunnel_dns_defaults_to_system_dns() {
-        let config = Config::default();
-        assert!(config.dns.is_empty());
     }
 }

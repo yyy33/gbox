@@ -39,10 +39,9 @@ pub mod change_runtime;
 mod ipv6_tests;
 pub mod kernel_hub;
 
-pub const DEFAULT_MTU: u16 = 1380;
 /// P2P 栈（rustp2p-core IpStack）要求 IPv6 MTU >= 1280，低于它的配置
 /// 无法创建组网实例
-pub const MIN_MTU: u16 = 1280;
+pub use crate::context::config::{DEFAULT_MTU, MIN_MTU};
 
 #[derive(Clone)]
 pub(crate) struct HubSessionContext {
@@ -605,8 +604,6 @@ impl NetworkManager {
         if let Some(tun_name) = self.config.tun_name.clone() {
             config = config.set_tun_name(tun_name);
         }
-        // 隧道 DNS：建卡时按当前生效配置应用接口 DNS（桌面平台）。
-        config = config.set_dns(self.config.dns.clone());
         // 失败时 tun_receiver/enhanced_outbound 不会被消耗，可以重试
         if let Err(e) = self
             .device_io_manager
@@ -686,10 +683,6 @@ impl NetworkManager {
                 self.device_io_manager
                     .apply_system_routes_with_pref_src(with_pref_src)
                     .await;
-            }
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-            if let Err(error) = self.device_io_manager.set_dns(&self.config.dns).await {
-                log::warn!("应用隧道 DNS 失败，保留待重试状态: {error:#}");
             }
         }
         Ok(())
@@ -785,31 +778,6 @@ mod inspect_change_tests {
         };
         cfg.generate_identity_for_test("inspect-change-test");
         cfg
-    }
-
-    #[tokio::test]
-    async fn dns_only_changes_publish_current_config() {
-        let mut config = standalone_config();
-        let mut manager = RuntimeChangeManager::new(
-            config.clone(),
-            Arc::new(InstanceLog::new("dns-change-test")),
-        )
-        .await
-        .unwrap();
-        for addresses in [vec!["10.26.0.3", "223.5.5.5"], vec!["10.26.0.4"], vec![]] {
-            config.dns = addresses
-                .iter()
-                .map(|address| address.parse().unwrap())
-                .collect();
-            let change = RuntimeChange {
-                config: config.clone(),
-                routes: Vec::new(),
-            };
-            manager.apply_change(&change).await.unwrap();
-            let published = manager.api().unwrap().get_config().unwrap();
-            assert_eq!(published.dns, config.dns);
-        }
-        manager.stop().await;
     }
 
     #[tokio::test]

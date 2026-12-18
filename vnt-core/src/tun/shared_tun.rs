@@ -16,7 +16,7 @@ use pnet_packet::ipv4::Ipv4Packet;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tun_rs::AsyncDevice;
 use tun_rs::async_framed::{DeviceFramedRead, DeviceFramedWrite};
@@ -31,7 +31,7 @@ pub(crate) enum QueuedTunAction {
 struct NetworkOutboundQueue {
     tx: Sender<QueuedTunAction>,
     latest_outbound: Arc<RwLock<Option<EnhancedOutbound>>>,
-    drops: Arc<AtomicU64>,
+    drops: Arc<AtomicUsize>,
     _worker: SubTask,
 }
 
@@ -274,7 +274,7 @@ impl SharedTunHost {
             NetworkOutboundQueue {
                 tx,
                 latest_outbound,
-                drops: Arc::new(AtomicU64::new(0)),
+                drops: Arc::new(AtomicUsize::new(0)),
                 _worker: worker,
             },
         );
@@ -307,7 +307,7 @@ impl SharedTunHost {
     }
 
     #[cfg(test)]
-    pub fn dropped_packets(&self, network_id: &NetworkId) -> u64 {
+    pub fn dropped_packets(&self, network_id: &NetworkId) -> usize {
         self.queues
             .read()
             .get(network_id)
@@ -715,7 +715,7 @@ mod tests {
 
         // 为 Net A 注册一个容量为 1 且无消费者（模拟拥塞卡死）的队列；为 Net B 注册畅通接收队列
         let (tx_a, _stalled_rx_a) = tokio::sync::mpsc::channel(1);
-        let drops_a = Arc::new(AtomicU64::new(0));
+        let drops_a = Arc::new(AtomicUsize::new(0));
         let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(16);
         let dummy_worker = tg.spawn_restartable(async {});
         let dummy_worker_b = tg.spawn_restartable(async {});
@@ -734,7 +734,7 @@ mod tests {
             NetworkOutboundQueue {
                 tx: tx_b,
                 latest_outbound: Arc::new(RwLock::new(None)),
-                drops: Arc::new(AtomicU64::new(0)),
+                drops: Arc::new(AtomicUsize::new(0)),
                 _worker: dummy_worker_b,
             },
         );

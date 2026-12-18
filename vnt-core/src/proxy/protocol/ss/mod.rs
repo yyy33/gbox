@@ -10,7 +10,6 @@ pub mod shadowsocks_stream_type;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes::{Aes128, Aes256};
@@ -169,7 +168,7 @@ pub async fn connect_ss_udp(
                 cipher,
                 psk: key_bytes,
                 session_id,
-                packet_id: AtomicU64::new(0),
+                packet_id: 0,
             }))
         }
     }
@@ -259,7 +258,7 @@ struct Ss2022UdpSession {
     cipher: ShadowsocksCipher,
     psk: Vec<u8>,
     session_id: u64,
-    packet_id: AtomicU64,
+    packet_id: u64,
 }
 
 fn aes_ecb_encrypt_block(psk: &[u8], block: &mut [u8; 16]) -> io::Result<()> {
@@ -318,7 +317,8 @@ impl ProxyUdpSession for Ss2022UdpSession {
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
+            let pid = self.packet_id;
+            self.packet_id = self.packet_id.wrapping_add(1);
             let sid_bytes = self.session_id.to_be_bytes();
             let pid_bytes = pid.to_be_bytes();
 

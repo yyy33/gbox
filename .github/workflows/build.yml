@@ -139,7 +139,7 @@ jobs:
           with open(syms_path, "r") as sf:
               ring_syms = {line.strip() for line in sf if line.strip()}
           allowed_re = re.compile(
-              r"(avx2|impl_avx|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20|vpaes|__bn_postx4x|base64::engine::simd|ppv_lite86::x86_64|simdutf8|httparse::simd|tun_rs::platform::linux::checksum)",
+              r"(avx2|impl_avx|adx|bmi2|ring_core|_sha256_|_aesni_|_gcm_|chacha20|vpaes|__bn_postx4x|base64::engine::simd|ppv_lite86::x86_64|simdutf8|httparse::simd|tun_rs::platform::linux::checksum|_blake3_[a-z0-9_]+_avx512)",
               re.IGNORECASE,
           )
           insn_re = re.compile(

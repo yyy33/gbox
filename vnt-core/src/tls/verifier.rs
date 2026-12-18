@@ -1,7 +1,7 @@
+use ring::digest::{SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, Error, SignatureScheme};
-use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub struct FingerprintVerifier {
@@ -28,9 +28,10 @@ impl ServerCertVerifier for FingerprintVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let mut hasher = Sha256::new();
-        hasher.update(end_entity.as_ref());
-        let calculated_hash: [u8; 32] = hasher.finalize().into();
+        let calculated_hash: [u8; 32] = digest(&SHA256, end_entity.as_ref())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes");
 
         if calculated_hash == self.expected_fingerprint {
             Ok(ServerCertVerified::assertion())
@@ -75,12 +76,14 @@ mod tests {
     use crate::tls::cert::generate_deterministic_cert;
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
-    use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     use std::sync::Arc;
 
     fn fingerprint_of(cert: &CertificateDer<'_>) -> [u8; 32] {
-        Sha256::digest(cert.as_ref()).into()
+        digest(&SHA256, cert.as_ref())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes")
     }
 
     fn try_handshake(

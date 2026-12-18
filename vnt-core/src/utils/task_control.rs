@@ -67,6 +67,18 @@ impl TaskGroupInner {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        let boxed: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            let _ = f.await;
+        });
+        self.spawn_boxed(boxed, stop_all_on_exit, keep_group_alive_on_exit)
+    }
+
+    fn spawn_boxed(
+        self: &Arc<Self>,
+        f: Pin<Box<dyn Future<Output = ()> + Send>>,
+        stop_all_on_exit: bool,
+        keep_group_alive_on_exit: bool,
+    ) -> Option<Id> {
         let mut state = self.state.lock();
         if state.stopped {
             return None;

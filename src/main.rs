@@ -149,10 +149,8 @@ fn handle_config(
             let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
             let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&resolved.effective_file)?
-                );
+                let doc = toml::Value::try_from(&resolved.effective_file)?;
+                println!("{}", serde_json::to_string_pretty(&doc)?);
             } else {
                 print!("{}", toml::to_string_pretty(&resolved.effective_file)?);
             }

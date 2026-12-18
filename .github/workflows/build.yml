@@ -220,7 +220,7 @@ jobs:
           if [ -f "$RUST_LIB_SRC/library/Cargo.lock" ] && [ ! -f "$RUST_LIB_SRC/Cargo.lock" ]; then
             cp "$RUST_LIB_SRC/library/Cargo.lock" "$RUST_LIB_SRC/Cargo.lock"
           fi
-          cargo +nightly build --locked \
+          CARGO_PROFILE_TINY_PANIC=immediate-abort cargo +nightly build --locked \
             --profile tiny \
             -Z build-std=std,panic_abort \
             -Z panic-immediate-abort \

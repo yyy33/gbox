@@ -1325,8 +1325,10 @@ pub fn load_editable_file_config(conf_path: &Path) -> anyhow::Result<GboxFileCon
     }
     let raw = std::fs::read_to_string(conf_path)
         .with_context(|| format!("读取配置文件 {} 失败", conf_path.display()))?;
-    toml::from_str::<GboxFileConfig>(&raw)
-        .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))
+    let val: toml::Value = toml::from_str(&raw)
+        .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))?;
+    val.try_into::<GboxFileConfig>()
+        .with_context(|| format!("校验现有配置文件 {} 失败", conf_path.display()))
 }
 
 pub fn save_editable_file_config(conf_path: &Path, doc: &GboxFileConfig) -> anyhow::Result<()> {
@@ -1349,8 +1351,10 @@ pub fn append_network_to_file(
     let mut doc = if conf_path.exists() {
         let raw = std::fs::read_to_string(conf_path)
             .with_context(|| format!("读取配置文件 {} 失败", conf_path.display()))?;
-        toml::from_str::<GboxFileConfig>(&raw)
-            .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))?
+        let val: toml::Value = toml::from_str(&raw)
+            .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))?;
+        val.try_into::<GboxFileConfig>()
+            .with_context(|| format!("校验现有配置文件 {} 失败", conf_path.display()))?
     } else {
         minimal_base_file_config()
     };

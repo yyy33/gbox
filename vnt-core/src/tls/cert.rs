@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ED25519, SerialNumber};
+use ring::digest::{Context as DigestContext, SHA256, digest};
 use rustls::pki_types;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
 const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
@@ -54,29 +54,29 @@ pub fn generate_deterministic_cert(
 }
 
 fn derive_serial_number(password: &str) -> [u8; 20] {
-    let mut hasher = Sha256::new();
+    let mut hasher = DigestContext::new(&SHA256);
     hasher.update(b"vnt-serial-v1:");
     hasher.update(password.as_bytes());
-    let result = hasher.finalize();
+    let result = hasher.finish();
 
     let mut serial = [0u8; 20];
-    serial.copy_from_slice(&result[..20]);
+    serial.copy_from_slice(&result.as_ref()[..20]);
     serial
 }
 
 fn derive_seed_from_password(password: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = DigestContext::new(&SHA256);
     hasher.update(b"vnt-ed25519-seed-v1:");
     hasher.update(password.as_bytes());
 
-    let mut result = hasher.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(hasher.finish().as_ref());
     for _ in 0..10 {
-        let mut hasher = Sha256::new();
-        hasher.update(result);
-        result = hasher.finalize();
+        let next = digest(&SHA256, &result);
+        result.copy_from_slice(next.as_ref());
     }
 
-    result.into()
+    result
 }
 
 #[cfg(test)]

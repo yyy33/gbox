@@ -49,7 +49,7 @@ transport-quic = ["dep:quinn", "transport-tls"]
 internal-bench = []
 
 [dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros", "process"] }
 tokio-util = { workspace = true, features = ["codec"] }
 futures.workspace = true
 
@@ -75,7 +75,6 @@ h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 serde_yaml = { version = "0.9", optional = true }
 hex = "0.4"
-sha2 = "0.11"
 log.workspace = true
 bytes = "1.11.0"
 rand = "0.10"

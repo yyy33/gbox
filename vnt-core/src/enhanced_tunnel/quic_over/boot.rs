@@ -23,8 +23,8 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
     ClientConfig, Endpoint, EndpointConfig, MtuDiscoveryConfig, TransportConfig, default_runtime,
 };
+use ring::digest::{SHA256, digest};
 use rustls::ServerConfig;
-use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,9 +114,10 @@ async fn create_quic_endpoint(
     hybrid_outbound: HybridOutbound,
 ) -> anyhow::Result<(QuicDataInbound, Endpoint)> {
     let (cert, private_key) = crate::tls::cert::generate_deterministic_cert(&password)?;
-    let mut hasher = Sha256::new();
-    hasher.update(cert.as_ref());
-    let calculated_hash: [u8; 32] = hasher.finalize().into();
+    let calculated_hash: [u8; 32] = digest(&SHA256, cert.as_ref())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes");
     log::info!("QUIC Cert Fingerprint: {}", hex::encode(calculated_hash));
 
     let outbound = create_enhanced_outbound(task_group.clone(), hybrid_outbound).await;

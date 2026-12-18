@@ -16,7 +16,7 @@
 //! - 其它 Unix（macOS 等）：`flock` 锁文件，路径在临时目录下，进程退出自动释放。
 //! - Android / iOS：宿主系统本身即单实例，直接放行。
 
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use std::fmt;
 use std::io;
 
@@ -141,12 +141,12 @@ impl Drop for InstanceLock {
 /// 不同程序（cli 与 Desktop 内核）算出同一个名字，而标准库哈希值不保证稳定。
 fn lock_name(scope_key: &str) -> String {
     let device_id = crate::utils::device_id::get_device_id().unwrap_or_default();
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     hasher.update(device_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(scope_key.as_bytes());
-    let digest = hasher.finalize();
-    format!("vnt-{}", hex::encode(&digest[..8]))
+    let digest = hasher.finish();
+    format!("vnt-{}", hex::encode(&digest.as_ref()[..8]))
 }
 
 #[cfg(target_os = "linux")]

@@ -30,6 +30,8 @@ pub mod override_engine;
 pub mod stage3_cmd;
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(any(feature = "transport-tls", feature = "dynamic-http", feature = "quic"))]
+    vnt_core::ensure_rustls_crypto_provider();
     run_with_args(Args::parse())
 }
 

@@ -204,6 +204,12 @@ impl OutboundDialer {
             Err(_) => false,
         };
 
+        if !would_loop {
+            // 未显式配置 outbound_interface 且内核默认路由不会落入虚拟网/FakeIP 时，
+            // 直接交由宿主系统路由与策略路由选路，避免强绑物理网卡破坏策略路由。
+            return Ok(());
+        }
+
         if let Some(physical) = self.pick_physical_interface(target.is_ipv6()) {
             match bind_socket_to_interface(
                 socket,
@@ -211,10 +217,7 @@ impl OutboundDialer {
                 target.is_ipv6(),
             ) {
                 Ok(()) => return Ok(()),
-                Err(err) if !would_loop && is_permission_denied(&err) => {
-                    // 非特权模式下且未检测到会回环到 gbox0，继续走默认物理路由
-                }
-                Err(err) if would_loop => {
+                Err(err) => {
                     // 明确检测到会回环时，如果 SO_BINDTODEVICE 无权限，退化尝试 bind 物理接口源 IP
                     if let Some(phys_ip) = self.find_interface_ip(&physical.name, target.is_ipv6())
                     {
@@ -230,19 +233,13 @@ impl OutboundDialer {
                         ),
                     ));
                 }
-                Err(err) => return Err(err),
             }
         }
 
-        if would_loop {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!(
-                    "refusing outbound connection to {target}: kernel route enters virtual TUN"
-                ),
-            ));
-        }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("refusing outbound connection to {target}: kernel route enters virtual TUN"),
+        ))
     }
 
     fn find_interface_ip(&self, iface_name: &str, is_ipv6: bool) -> Option<IpAddr> {
@@ -455,11 +452,6 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-fn is_permission_denied(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied
-        || matches!(err.raw_os_error(), Some(code) if code == libc::EPERM || code == libc::EACCES)
-}
-
 pub fn build_simple_dns_query(domain: &str, qtype: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
     let txid: u16 = rand::random();
@@ -528,5 +520,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let dialer = OutboundDialer::default();
         let _stream = dialer.connect_tcp_addr(addr).await.unwrap();
+    }
+
+    #[test]
+    fn dialer_without_explicit_interface_does_not_force_bind_when_non_looping() {
+        let dialer = OutboundDialer::default();
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let target = SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 443));
+        assert!(dialer.bind_socket_bypass_tun(&socket, target).is_ok());
     }
 }

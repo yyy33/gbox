@@ -37,3 +37,9 @@ pub(crate) mod runtime_config;
 pub mod internal_bench {
     pub use crate::tunnel_core::p2p::route_table::{Route, RouteTable};
 }
+
+/// 幂等安装全局 `rustls` `ring` CryptoProvider（`reqwest` `rustls-no-provider`、DoH、订阅与 TLS/QUIC 共享必需）。
+#[cfg(any(feature = "transport-tls", feature = "dynamic-http", feature = "quic"))]
+pub fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

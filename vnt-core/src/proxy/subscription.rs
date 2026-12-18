@@ -232,6 +232,8 @@ pub async fn update_subscription(
     cache_dir: &Path,
     dialer: &OutboundDialer,
 ) -> anyhow::Result<SubscriptionParseOutcome> {
+    #[cfg(any(feature = "transport-tls", feature = "dynamic-http", feature = "quic"))]
+    crate::ensure_rustls_crypto_provider();
     let bytes = fetch_url_bytes_bypass_tun(&src.url, dialer).await?;
     let text = String::from_utf8(bytes)?;
     let parsed = parse_subscription_payload(&text, &src.name, src.auto_tags, &src.default_tags);
@@ -386,7 +388,7 @@ fn parse_singbox_outbound(item: &Value, kind: &str) -> Option<ProxyNodeConfig> {
         .to_string();
     let port = item.get("server_port").and_then(Value::as_u64)? as u16;
 
-    let mut transport = parse_singbox_transport(item);
+    let mut transport = parse_singbox_transport(item, kind)?;
     let protocol = match kind {
         "shadowsocks" => ProtocolConfig::Shadowsocks {
             cipher: item.get("method").and_then(Value::as_str)?.to_string(),
@@ -444,8 +446,47 @@ fn parse_singbox_outbound(item: &Value, kind: &str) -> Option<ProxyNodeConfig> {
     })
 }
 
-fn parse_singbox_transport(item: &Value) -> TransportConfig {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParsedNetKind {
+    DefaultTcp,
+    Ws,
+    Quic,
+}
+
+fn validate_sub_network(
+    kind: &str,
+    network: Option<&str>,
+    has_reality: bool,
+) -> Option<ParsedNetKind> {
+    let net = network.unwrap_or("").trim().to_ascii_lowercase();
+    if kind == "hysteria2" {
+        return match net.as_str() {
+            "" | "quic" | "udp" => Some(ParsedNetKind::Quic),
+            _ => None,
+        };
+    }
+    if has_reality {
+        return match net.as_str() {
+            "" | "tcp" | "raw" => Some(ParsedNetKind::DefaultTcp),
+            _ => None,
+        };
+    }
+    match net.as_str() {
+        "" | "tcp" | "raw" => Some(ParsedNetKind::DefaultTcp),
+        "ws" | "websocket" => Some(ParsedNetKind::Ws),
+        _ => None,
+    }
+}
+
+fn parse_singbox_transport(item: &Value, kind: &str) -> Option<TransportConfig> {
+    let tr_obj = item.get("transport");
+    let tr_type = tr_obj.and_then(|tr| tr.get("type")).and_then(Value::as_str);
+    if tr_obj.is_some() && tr_type.is_none() {
+        return None;
+    }
+
     let mut cfg = TransportConfig::default();
+    let mut has_reality = false;
     if let Some(tls) = item
         .get("tls")
         .filter(|t| t.get("enabled").and_then(Value::as_bool) == Some(true))
@@ -462,11 +503,12 @@ fn parse_singbox_transport(item: &Value) -> TransportConfig {
         if let Some(reality) = tls
             .get("reality")
             .filter(|r| r.get("enabled").and_then(Value::as_bool) == Some(true))
-            && let Some(pbk) = reality
+        {
+            let pbk = reality
                 .get("public_key")
                 .and_then(Value::as_str)
-                .and_then(|s| decode_32byte_b64(s).ok())
-        {
+                .and_then(|s| decode_32byte_b64(s).ok())?;
+            has_reality = true;
             cfg.kind = TransportKind::Reality;
             cfg.tls = false;
             cfg.reality_public_key = Some(pbk);
@@ -474,30 +516,41 @@ fn parse_singbox_transport(item: &Value) -> TransportConfig {
                 .get("short_id")
                 .and_then(Value::as_str)
                 .and_then(|s| hex::decode(s).ok());
-            return cfg;
         }
     }
-    if let Some(tr) = item.get("transport") {
-        let t = tr.get("type").and_then(Value::as_str).unwrap_or("");
-        if t == "ws" {
-            cfg.kind = TransportKind::Ws;
-            cfg.ws_path = tr
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("/")
-                .to_string();
-            cfg.ws_host = tr
-                .get("headers")
-                .and_then(|h| h.get("Host"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            return cfg;
+
+    let net_kind = validate_sub_network(kind, tr_type, has_reality)?;
+    if !has_reality {
+        match net_kind {
+            ParsedNetKind::Ws => {
+                cfg.kind = TransportKind::Ws;
+                if let Some(tr) = tr_obj {
+                    cfg.ws_path = tr
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("/")
+                        .to_string();
+                    cfg.ws_host = tr
+                        .get("headers")
+                        .and_then(|h| h.get("Host"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                }
+                return Some(cfg);
+            }
+            ParsedNetKind::Quic => {
+                cfg.kind = TransportKind::Quic;
+                cfg.tls = true;
+                return Some(cfg);
+            }
+            ParsedNetKind::DefaultTcp => {
+                if cfg.tls {
+                    cfg.kind = TransportKind::Tls;
+                }
+            }
         }
     }
-    if cfg.tls {
-        cfg.kind = TransportKind::Tls;
-    }
-    cfg
+    Some(cfg)
 }
 
 fn parse_clash_yaml(
@@ -616,6 +669,21 @@ fn parse_clash_proxy_object(item: &Value) -> Option<ProxyNodeConfig> {
     let port = item.get("port")?.as_u64()? as u16;
     let udp = item.get("udp").and_then(Value::as_bool).unwrap_or(true);
 
+    let raw_network = item.get("network").and_then(Value::as_str);
+    let ropts = item.get("reality-opts");
+    let net_kind = validate_sub_network(&kind, raw_network, ropts.is_some())?;
+
+    if let Some(mode) = item
+        .get("plugin-opts")
+        .and_then(|o| o.get("mode"))
+        .and_then(Value::as_str)
+    {
+        let m_lower = mode.trim().to_ascii_lowercase();
+        if !matches!(m_lower.as_str(), "" | "websocket" | "ws" | "tls" | "http") {
+            return None;
+        }
+    }
+
     let mut transport = TransportConfig {
         tls: item.get("tls").and_then(Value::as_bool).unwrap_or(false),
         sni: item
@@ -629,21 +697,19 @@ fn parse_clash_proxy_object(item: &Value) -> Option<ProxyNodeConfig> {
             .unwrap_or(false),
         ..Default::default()
     };
-    if let Some(ropts) = item.get("reality-opts") {
-        if let Some(pbk) = ropts
+    if let Some(ropts) = ropts {
+        let pbk = ropts
             .get("public-key")
             .and_then(Value::as_str)
-            .and_then(|s| decode_32byte_b64(s).ok())
-        {
-            transport.kind = TransportKind::Reality;
-            transport.tls = false;
-            transport.reality_public_key = Some(pbk);
-            transport.reality_short_id = ropts
-                .get("short-id")
-                .and_then(Value::as_str)
-                .and_then(|s| hex::decode(s).ok());
-        }
-    } else if item.get("network").and_then(Value::as_str) == Some("ws") {
+            .and_then(|s| decode_32byte_b64(s).ok())?;
+        transport.kind = TransportKind::Reality;
+        transport.tls = false;
+        transport.reality_public_key = Some(pbk);
+        transport.reality_short_id = ropts
+            .get("short-id")
+            .and_then(Value::as_str)
+            .and_then(|s| hex::decode(s).ok());
+    } else if net_kind == ParsedNetKind::Ws {
         transport.kind = TransportKind::Ws;
         if let Some(ws) = item.get("ws-opts") {
             if let Some(p) = ws.get("path").and_then(Value::as_str) {
@@ -723,9 +789,18 @@ fn parse_clash_kv_map(m: &HashMap<String, String>) -> Option<ProxyNodeConfig> {
     let port: u16 = m.get("port")?.parse().ok()?;
     let udp = m.get("udp").map(String::as_str) != Some("false");
 
+    let has_reality = m.contains_key("public-key");
+    let net_kind = validate_sub_network(&kind, m.get("network").map(String::as_str), has_reality)?;
+    if let Some(mode) = m.get("mode") {
+        let m_lower = mode.trim().to_ascii_lowercase();
+        if !matches!(m_lower.as_str(), "" | "websocket" | "ws" | "tls" | "http") {
+            return None;
+        }
+    }
+
     let tls = m.get("tls").is_some_and(|v| v == "true");
     let mut transport = TransportConfig {
-        kind: if m.get("network").map(String::as_str) == Some("ws") {
+        kind: if net_kind == ParsedNetKind::Ws {
             TransportKind::Ws
         } else if tls {
             TransportKind::Tls
@@ -739,7 +814,10 @@ fn parse_clash_kv_map(m: &HashMap<String, String>) -> Option<ProxyNodeConfig> {
         ws_host: m.get("host").cloned(),
         ..Default::default()
     };
-    if let Some(pbk) = m.get("public-key").and_then(|s| decode_32byte_b64(s).ok()) {
+    if has_reality {
+        let pbk = m
+            .get("public-key")
+            .and_then(|s| decode_32byte_b64(s).ok())?;
         transport.kind = TransportKind::Reality;
         transport.tls = false;
         transport.reality_public_key = Some(pbk);
@@ -915,5 +993,51 @@ proxies:
         assert_eq!(out2.skipped_count, 1);
         assert_eq!(out2.nodes[0].transport.kind, TransportKind::Reality);
         assert!(out2.nodes[0].tags.contains(&"sg".to_string()));
+    }
+
+    #[test]
+    fn skips_unsupported_transports_in_clash_singbox_and_uri() {
+        let pbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let clash = format!(
+            r#"
+proxies:
+  - {{ name: "OK-WS", type: vless, server: 1.1.1.1, port: 443, uuid: "11111111-2222-3333-4444-555555555555", tls: true, network: ws }}
+  - {{ name: "Skip-XHTTP", type: vless, server: 1.1.1.2, port: 443, uuid: "11111111-2222-3333-4444-555555555555", tls: true, network: xhttp }}
+  - {{ name: "Skip-GRPC", type: trojan, server: 1.1.1.3, port: 443, password: "pw", network: grpc }}
+  - {{ name: "Skip-Reality-XHTTP", type: vless, server: 1.1.1.4, port: 443, uuid: "11111111-2222-3333-4444-555555555555", network: xhttp, reality-opts: {{ public-key: "{pbk}" }} }}
+  - {{ name: "Skip-SplitHTTP", type: vless, server: 1.1.1.5, port: 443, uuid: "11111111-2222-3333-4444-555555555555", network: splithttp }}
+  - {{ name: "Skip-H2", type: trojan, server: 1.1.1.6, port: 443, password: "pw", network: h2 }}
+"#
+        );
+        let out_clash = parse_subscription_payload(&clash, "airport", false, &[]);
+        assert_eq!(out_clash.format, "clash-yaml");
+        assert_eq!(out_clash.nodes.len(), 1);
+        assert_eq!(out_clash.nodes[0].name, "OK-WS");
+        assert_eq!(out_clash.skipped_count, 5);
+
+        let uris = format!(
+            "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?type=ws&security=tls#OK-URI-WS\n\
+             vless://11111111-2222-3333-4444-555555555555@1.1.1.2:443?type=xhttp&security=reality&pbk={pbk}#Skip-URI-XHTTP\n\
+             vless://11111111-2222-3333-4444-555555555555@1.1.1.3:443?type=grpc&security=tls#Skip-URI-GRPC\n\
+             trojan://pw@1.1.1.4:443?type=httpupgrade#Skip-URI-HttpUpgrade"
+        );
+        let out_uri = parse_subscription_payload(&uris, "airport", false, &[]);
+        assert_eq!(out_uri.format, "uri");
+        assert_eq!(out_uri.nodes.len(), 1);
+        assert_eq!(out_uri.nodes[0].name, "OK-URI-WS");
+        assert_eq!(out_uri.skipped_count, 3);
+
+        let singbox = r#"{
+            "outbounds": [
+                {"type": "vless", "tag": "OK-SB-WS", "server": "1.1.1.1", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "transport": {"type": "ws", "path": "/ws"}},
+                {"type": "vless", "tag": "Skip-SB-XHTTP", "server": "1.1.1.2", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "transport": {"type": "xhttp"}},
+                {"type": "trojan", "tag": "Skip-SB-GRPC", "server": "1.1.1.3", "server_port": 443, "password": "pw", "transport": {"type": "grpc"}}
+            ]
+        }"#;
+        let out_sb = parse_subscription_payload(singbox, "sb", false, &[]);
+        assert_eq!(out_sb.format, "sing-box");
+        assert_eq!(out_sb.nodes.len(), 1);
+        assert_eq!(out_sb.nodes[0].name, "OK-SB-WS");
+        assert_eq!(out_sb.skipped_count, 2);
     }
 }

@@ -119,14 +119,22 @@ fn parse_ss_uri(before_frag: &str, name: String) -> anyhow::Result<ProxyNodeConf
 
     let mut transport = TransportConfig::default();
     if let Some(plugin) = query.get("plugin") {
-        // 识别常见 v2ray-plugin / simple-obfs ws 参数，保持零侵入
-        if plugin.contains("mode=websocket") || plugin.contains("ws") {
+        let lower = plugin.to_ascii_lowercase();
+        if lower.contains("mode=websocket") || lower.contains("mode=ws") {
             transport.kind = TransportKind::Ws;
-            transport.tls = plugin.contains("tls");
+            transport.tls = lower.contains("tls");
+        } else if lower.contains("mode=") {
+            bail!("ss:// 不支持的 plugin mode: {plugin}");
         }
     }
-    if query.get("type").map(String::as_str) == Some("ws") {
-        transport.kind = TransportKind::Ws;
+    if let Some(net_type) = query.get("type").map(|s| s.trim().to_ascii_lowercase()) {
+        match net_type.as_str() {
+            "" | "tcp" | "raw" => {}
+            "ws" | "websocket" => {
+                transport.kind = TransportKind::Ws;
+            }
+            other => bail!("ss:// 不支持的传输类型: {other}"),
+        }
     }
     if let Some(path) = query.get("path") {
         transport.ws_path = path.clone();
@@ -200,6 +208,11 @@ fn parse_trojan_uri(before_frag: &str, name: String) -> anyhow::Result<ProxyNode
 
 fn parse_hy2_uri(before_frag: &str, name: String) -> anyhow::Result<ProxyNodeConfig> {
     let (userinfo, host, port, query) = split_auth_host_query(before_frag)?;
+    if let Some(net_type) = query.get("type").map(|s| s.trim().to_ascii_lowercase())
+        && !matches!(net_type.as_str(), "" | "quic" | "udp")
+    {
+        bail!("hy2:// 不支持的传输类型: {net_type}");
+    }
     let password = percent_decode_str(userinfo.context("hy2:// 缺少认证密码")?)?;
     let sni = query.get("sni").cloned().filter(|s| !s.is_empty());
     let skip_cert_verify = query
@@ -294,6 +307,9 @@ fn parse_common_transport(
     };
 
     if security == "reality" {
+        if !matches!(net_type.as_str(), "" | "tcp" | "raw") {
+            bail!("REALITY 不支持的底层传输类型: {net_type}");
+        }
         let pbk_str = query.get("pbk").context("REALITY 节点缺少 pbk 公钥参数")?;
         cfg.reality_public_key = Some(decode_32byte_b64(pbk_str)?);
         if let Some(sid_hex) = query.get("sid").filter(|s| !s.is_empty()) {
@@ -463,5 +479,48 @@ mod tests {
             let err = check_node_compiled_features(&hy2).unwrap_err();
             assert!(err.to_string().contains("proxy-hy2"), "{err}");
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_transports_without_silent_downgrade() {
+        let pbk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        for bad_transport in [
+            "xhttp",
+            "splithttp",
+            "grpc",
+            "httpupgrade",
+            "h2",
+            "http",
+            "kcp",
+        ] {
+            let vless = format!(
+                "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type={bad_transport}&security=tls#bad"
+            );
+            assert!(
+                parse_proxy_uri(&vless, None).is_err(),
+                "VLESS transport={bad_transport} must be rejected"
+            );
+
+            let vless_reality = format!(
+                "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type={bad_transport}&security=reality&pbk={pbk}#bad"
+            );
+            assert!(
+                parse_proxy_uri(&vless_reality, None).is_err(),
+                "VLESS+REALITY transport={bad_transport} must be rejected"
+            );
+
+            let trojan = format!("trojan://pw@1.2.3.4:443?type={bad_transport}#bad");
+            assert!(
+                parse_proxy_uri(&trojan, None).is_err(),
+                "Trojan transport={bad_transport} must be rejected"
+            );
+        }
+
+        let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("aes-128-gcm:pw");
+        let ss_grpc = format!("ss://{userinfo}@1.2.3.4:8388?type=grpc#bad");
+        assert!(parse_proxy_uri(&ss_grpc, None).is_err());
+        let ss_plugin_grpc =
+            format!("ss://{userinfo}@1.2.3.4:8388?plugin=v2ray-plugin%3Bmode%3Dgrpc#bad");
+        assert!(parse_proxy_uri(&ss_plugin_grpc, None).is_err());
     }
 }

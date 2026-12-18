@@ -108,6 +108,7 @@ pub extern "system" fn Java_com_vnt_VntManager_nativeInit(
         if state.is_some() {
             return 1; // 已经初始化
         }
+        vnt_core::ensure_rustls_crypto_provider();
 
         match GlobalState::new() {
             Ok(global_state) => {

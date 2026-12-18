@@ -52,6 +52,8 @@ impl KernelHub {
         mut config: KernelConfig,
         log_manager: Arc<LogManager>,
     ) -> anyhow::Result<Self> {
+        #[cfg(any(feature = "transport-tls", feature = "dynamic-http", feature = "quic"))]
+        crate::ensure_rustls_crypto_provider();
         let instance_lock = InstanceLock::acquire_daemon().map_err(anyhow::Error::new)?;
 
         let id_path = match config.global.identity_file.clone() {

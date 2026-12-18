@@ -730,6 +730,7 @@ pub async fn fetch_url_bytes_bypass_tun(
     if trimmed.starts_with("https://") {
         #[cfg(feature = "dynamic-http")]
         {
+            crate::ensure_rustls_crypto_provider();
             // 先使用 OutboundDialer 进行引导解析并确认未命中虚拟网段，再走 HTTPS 请求
             let without = trimmed.trim_start_matches("https://");
             let host_port = without.split('/').next().unwrap_or("");

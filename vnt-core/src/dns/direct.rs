@@ -278,6 +278,7 @@ impl DirectDnsResolver {
     async fn query_doh(&self, url: &str, wire_query: &[u8]) -> io::Result<Vec<u8>> {
         #[cfg(feature = "dynamic-http")]
         {
+            crate::ensure_rustls_crypto_provider();
             let without = url.trim_start_matches("https://");
             let host_port = without.split('/').next().unwrap_or("");
             let (host, port) = split_host_port_default(host_port, 443);
@@ -401,5 +402,31 @@ mod tests {
             resolver.active_upstream().as_deref(),
             Some(format!("udp://{srv_addr}").as_str())
         );
+    }
+
+    #[cfg(feature = "dynamic-http")]
+    #[tokio::test]
+    async fn doh_and_subscription_reqwest_client_without_manual_provider_do_not_panic() {
+        // 连续幂等调用，模拟主入口或直接工具入口均未手动安装默认 provider 的并发路径
+        crate::ensure_rustls_crypto_provider();
+        crate::ensure_rustls_crypto_provider();
+
+        let dialer = OutboundDialer::default();
+        let cfg = DirectDnsConfig {
+            upstreams: vec!["https://127.0.0.1:9/dns-query".to_string()],
+            timeout_ms: 250,
+            ..Default::default()
+        };
+        let resolver = DirectDnsResolver::new(cfg, dialer.clone());
+        let q = build_simple_dns_query("example.com", 1);
+        // 连接 127.0.0.1:9 仅应返回网络错误，绝不可在 reqwest::Client::builder().build() 处 panic
+        let doh_res = resolver
+            .query_doh("https://127.0.0.1:9/dns-query", &q)
+            .await;
+        assert!(doh_res.is_err());
+
+        let fetch_res =
+            crate::rules::fetch_url_bytes_bypass_tun("https://127.0.0.1:9/sub", &dialer).await;
+        assert!(fetch_res.is_err());
     }
 }

@@ -19,7 +19,7 @@ pub(crate) async fn http_get_text(url: &str) -> anyhow::Result<String> {
 
     // reqwest 以 rustls-no-provider 模式集成：本 crate 的 rustls 启用 ring 特性，
     // 构建 client 前确保进程内已安装默认 CryptoProvider（已安装则忽略冲突）
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::ensure_rustls_crypto_provider();
 
     let client_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))

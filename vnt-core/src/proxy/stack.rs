@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tcp_ip::tcp::TcpListener;
 use tcp_ip::udp::UdpSocket as StackUdpSocket;
 use tcp_ip::{IpStackConfig, IpStackRecv, IpStackSend, ip_stack};
@@ -44,15 +45,54 @@ impl Default for SniffConfig {
     }
 }
 
+const MAX_RECENT_CONNS: usize = 128;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConnRecord {
+    pub proto: String,
+    pub src: String,
+    pub dest: String,
+    pub matched_rule: String,
+    pub action: String,
+    pub resolved_via: String,
+    pub timestamp_unix: u64,
+}
+
+fn push_conn_record(ring: &Arc<Mutex<VecDeque<ConnRecord>>>, rec: ConnRecord) {
+    let mut g = ring.lock();
+    if g.len() >= MAX_RECENT_CONNS {
+        g.pop_front();
+    }
+    g.push_back(rec);
+}
+
 #[derive(Clone)]
 pub(crate) struct ProxyStackHandle {
     packet_tx: mpsc::Sender<TransmissionBytes>,
+    sniff: Arc<RwLock<SniffConfig>>,
+    hijack_dns_53: Arc<AtomicBool>,
+    recent_conns: Arc<Mutex<VecDeque<ConnRecord>>>,
     _tasks: Arc<AsyncMutex<Vec<SubTask>>>,
 }
 
 impl ProxyStackHandle {
     pub fn try_send(&self, pkt: TransmissionBytes) -> bool {
         self.packet_tx.try_send(pkt).is_ok()
+    }
+
+    pub fn update_runtime(&self, sniff_cfg: SniffConfig, hijack_dns_53: bool) {
+        *self.sniff.write() = sniff_cfg;
+        self.hijack_dns_53.store(hijack_dns_53, Ordering::Relaxed);
+    }
+
+    pub fn recent_connections(&self, limit: usize) -> Vec<ConnRecord> {
+        let g = self.recent_conns.lock();
+        let skip = if limit > 0 && g.len() > limit {
+            g.len() - limit
+        } else {
+            0
+        };
+        g.iter().skip(skip).cloned().collect()
     }
 }
 
@@ -116,6 +156,10 @@ pub(crate) async fn start_proxy_stack(
         }
     });
 
+    let sniff = Arc::new(RwLock::new(sniff_cfg));
+    let hijack = Arc::new(AtomicBool::new(hijack_dns_53));
+    let recent_conns = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_CONNS)));
+
     // Task 3: TCP handler
     let tcp_task = task_group.spawn_restartable({
         let rules = rules.clone();
@@ -124,6 +168,9 @@ pub(crate) async fn start_proxy_stack(
         let fakeip = fakeip.clone();
         let dialer = dialer.clone();
         let group = task_group.clone();
+        let sniff = sniff.clone();
+        let hijack = hijack.clone();
+        let recent_conns = recent_conns.clone();
         async move {
             run_tcp_accept_loop(
                 group,
@@ -133,8 +180,9 @@ pub(crate) async fn start_proxy_stack(
                 local_dns,
                 fakeip,
                 dialer,
-                sniff_cfg,
-                hijack_dns_53,
+                sniff,
+                hijack,
+                recent_conns,
             )
             .await;
         }
@@ -143,6 +191,8 @@ pub(crate) async fn start_proxy_stack(
     // Task 4: UDP + TUN :53 hijack handler
     let udp_task = task_group.spawn_restartable({
         let group = task_group.clone();
+        let hijack = hijack.clone();
+        let recent_conns = recent_conns.clone();
         async move {
             run_udp_loop(
                 group,
@@ -152,7 +202,8 @@ pub(crate) async fn start_proxy_stack(
                 local_dns,
                 fakeip,
                 dialer,
-                hijack_dns_53,
+                hijack,
+                recent_conns,
             )
             .await;
         }
@@ -160,6 +211,9 @@ pub(crate) async fn start_proxy_stack(
 
     Ok(ProxyStackHandle {
         packet_tx,
+        sniff,
+        hijack_dns_53: hijack,
+        recent_conns,
         _tasks: Arc::new(AsyncMutex::new(vec![
             feed_task, recv_task, tcp_task, udp_task,
         ])),
@@ -175,8 +229,9 @@ async fn run_tcp_accept_loop(
     local_dns: LocalDnsResolver,
     fakeip: FakeIpPool,
     dialer: OutboundDialer,
-    sniff_cfg: SniffConfig,
-    hijack_dns_53: bool,
+    sniff_cfg_lock: Arc<RwLock<SniffConfig>>,
+    hijack_dns_53: Arc<AtomicBool>,
+    recent_conns: Arc<Mutex<VecDeque<ConnRecord>>>,
 ) {
     loop {
         let (stream, _) = match listener.accept().await {
@@ -196,7 +251,9 @@ async fn run_tcp_accept_loop(
         let local_dns = local_dns.clone();
         let fakeip = fakeip.clone();
         let dialer = dialer.clone();
-        let sniff_cfg = sniff_cfg.clone();
+        let sniff_cfg = sniff_cfg_lock.read().clone();
+        let hijack = hijack_dns_53.load(Ordering::Relaxed);
+        let recent_conns = recent_conns.clone();
 
         task_group.spawn(async move {
             let Ok((mut tun_write, mut tun_read)) = stream.split() else {
@@ -204,7 +261,7 @@ async fn run_tcp_accept_loop(
             };
 
             // 1. TUN TCP 53 端口劫持
-            if hijack_dns_53 && dst.port() == 53 {
+            if hijack && dst.port() == 53 {
                 let mut len_b = [0u8; 2];
                 while tun_read.read_exact(&mut len_b).await.is_ok() {
                     let qlen = u16::from_be_bytes(len_b) as usize;
@@ -264,12 +321,41 @@ async fn run_tcp_accept_loop(
                 Some(ref dom) => TargetAddr::Domain(dom.clone(), dst.port()),
                 None => TargetAddr::Ip(dst),
             };
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
 
             let mut tun_read_prepended = PrependStream::new(tun_read, Some(buffered));
 
             match outcome.action {
-                RuleAction::Reject => {}
+                RuleAction::Reject => {
+                    push_conn_record(
+                        &recent_conns,
+                        ConnRecord {
+                            proto: "tcp".into(),
+                            src: src.to_string(),
+                            dest: target_addr.to_string(),
+                            matched_rule: outcome.matched_rule,
+                            action: "REJECT".into(),
+                            resolved_via: "reject".into(),
+                            timestamp_unix: now_ts,
+                        },
+                    );
+                }
                 RuleAction::Direct => {
+                    push_conn_record(
+                        &recent_conns,
+                        ConnRecord {
+                            proto: "tcp".into(),
+                            src: src.to_string(),
+                            dest: target_addr.to_string(),
+                            matched_rule: outcome.matched_rule,
+                            action: "DIRECT".into(),
+                            resolved_via: "direct".into(),
+                            timestamp_unix: now_ts,
+                        },
+                    );
                     let dial_res = match &target_addr {
                         TargetAddr::Domain(host, port) => dialer.connect_tcp_host(host, *port).await,
                         TargetAddr::Ip(sa) => dialer.connect_tcp_addr(*sa).await,
@@ -289,6 +375,18 @@ async fn run_tcp_accept_loop(
                     };
                     match candidate {
                         ResolvedCandidate::L4(node) => {
+                            push_conn_record(
+                                &recent_conns,
+                                ConnRecord {
+                                    proto: "tcp".into(),
+                                    src: src.to_string(),
+                                    dest: target_addr.to_string(),
+                                    matched_rule: outcome.matched_rule,
+                                    action: target_name.clone(),
+                                    resolved_via: format!("node:{}", node.name),
+                                    timestamp_unix: now_ts,
+                                },
+                            );
                             let start = Instant::now();
                             match dial_node_tcp(&node, &target_addr, &dialer).await {
                                 Ok(proxy_stream) => {
@@ -343,7 +441,8 @@ async fn run_udp_loop(
     local_dns: LocalDnsResolver,
     fakeip: FakeIpPool,
     dialer: OutboundDialer,
-    hijack_dns_53: bool,
+    hijack_dns_53: Arc<AtomicBool>,
+    recent_conns: Arc<Mutex<VecDeque<ConnRecord>>>,
 ) {
     let nat_table: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpNatEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -368,7 +467,7 @@ async fn run_udp_loop(
         }
 
         // 1. TUN UDP 53 端口劫持：直交三层 DNS 并立即原路写回
-        if hijack_dns_53 && dst.port() == 53 {
+        if hijack_dns_53.load(Ordering::Relaxed) && dst.port() == 53 {
             let query = buf[..len].to_vec();
             let dns = local_dns.clone();
             let sock = udp_socket.clone();
@@ -420,6 +519,22 @@ async fn run_udp_loop(
             TargetAddr::Ip(_) => None,
         };
         let outcome = rules.evaluate(domain_opt, Some(dst.ip()), dst.port());
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        push_conn_record(
+            &recent_conns,
+            ConnRecord {
+                proto: "udp".into(),
+                src: src.to_string(),
+                dest: target_addr.to_string(),
+                matched_rule: outcome.matched_rule.clone(),
+                action: outcome.action.as_str().to_string(),
+                resolved_via: outcome.action.as_str().to_string(),
+                timestamp_unix: now_ts,
+            },
+        );
         match outcome.action {
             RuleAction::Reject => continue,
             RuleAction::Direct => {

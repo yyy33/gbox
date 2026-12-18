@@ -1,9 +1,9 @@
 use crate::capabilities::CapabilitySet;
 use crate::crypto::PacketCrypto;
 use crate::identity::{
-    InvitePayload, NETWORK_PSK_LEN, NetworkId, NetworkRootFile, NodeKeypair, decode_psk,
-    derive_network_v4_prefix, derive_network_v6_ula, derive_node_v4_with_probe, derive_node_v6_ula,
-    encode_psk, normalize_network_name,
+    InvitePayload, NETWORK_PSK_LEN, NetworkId, NetworkRootFile, NodeKeypair, NodePublicId,
+    decode_psk, derive_network_v4_prefix, derive_network_v6_ula, derive_node_v4_with_probe,
+    derive_node_v6_ula, encode_psk, normalize_network_name,
 };
 use crate::nat::{NetInput, SubnetMapping};
 use crate::port_mapping::PortMapping;
@@ -28,6 +28,8 @@ pub const DEFAULT_MTU: u16 = 1380;
 pub const MAX_MTU: u16 = 1500;
 pub const DEFAULT_TUN_NAME: &str = "gbox0";
 pub const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:53530";
+pub const DEFAULT_CONTROL_LISTEN: &str = "127.0.0.1:53531";
+pub const DEFAULT_CONTROL_ROLLBACK_TIMEOUT_SEC: u64 = 30;
 
 /// A fixed overlay node address. Plain IPv4 values keep the historical
 /// configuration shape and use /24 when no prefix is provided.
@@ -573,7 +575,58 @@ impl FromStr for LogLevel {
     }
 }
 
-/// 单内核守护进程共享的全局配置（对应 `[device]` / `[tun]` / `[p2p]` / `[dns]`）。
+/// 控制接口配置（对应 `[control]` 区块）：默认仅绑定回环与已激活虚网 IP，严格公网零暴露。
+#[derive(Debug, Clone)]
+pub struct ControlConfig {
+    pub enabled: bool,
+    pub listen: Vec<SocketAddr>,
+    pub admin_peers: Vec<NodePublicId>,
+    pub rollback_timeout_sec: u64,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: vec![
+                DEFAULT_CONTROL_LISTEN
+                    .parse()
+                    .expect("valid default control listen"),
+            ],
+            admin_peers: Vec::new(),
+            rollback_timeout_sec: DEFAULT_CONTROL_ROLLBACK_TIMEOUT_SEC,
+        }
+    }
+}
+
+/// 校验 `[control].listen` 严格零公网暴露：禁止 `0.0.0.0`、`::` 与任何公网/非虚网非回环地址。
+pub fn validate_control_listen_addr(addr: SocketAddr) -> anyhow::Result<()> {
+    let ip = addr.ip();
+    if ip.is_unspecified() {
+        bail!(
+            "[control].listen 禁止通配监听地址 {addr}（公网零暴露红线：仅允许回环或虚拟内网 IP）"
+        );
+    }
+    if ip.is_loopback() {
+        return Ok(());
+    }
+    let allowed_virtual = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 100.64.0.0/10 虚拟内网池
+            o[0] == 100 && (o[1] & 0b1100_0000) == 64
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00, // RFC 4193 ULA fc00::/7
+    };
+    if !allowed_virtual {
+        bail!(
+            "[control].listen 地址 {addr} 不属于本机回环或虚拟内网（100.64.0.0/10 / ULA），拒绝潜在公网/物理网段暴露"
+        );
+    }
+    Ok(())
+}
+
+/// 单内核守护进程共享的全局配置（对应 `[device]` / `[control]` / `[tun]` / `[p2p]` / `[dns]`）。
 #[derive(Debug, Clone)]
 pub struct KernelGlobalConfig {
     pub device_name: String,
@@ -589,6 +642,7 @@ pub struct KernelGlobalConfig {
     pub udp_stun: Vec<String>,
     pub tcp_stun: Vec<String>,
     pub dns_listen: Option<SocketAddr>,
+    pub control: ControlConfig,
 }
 
 impl Default for KernelGlobalConfig {
@@ -611,6 +665,7 @@ impl Default for KernelGlobalConfig {
                     .parse()
                     .expect("valid default dns_listen"),
             ),
+            control: ControlConfig::default(),
         }
     }
 }
@@ -660,6 +715,7 @@ impl Default for KernelProxyConfig {
 pub struct KernelConfig {
     pub global: KernelGlobalConfig,
     pub networks: Vec<Config>,
+    pub disabled_networks: Vec<Config>,
     pub proxy: KernelProxyConfig,
 }
 

@@ -183,6 +183,38 @@ impl FakeIpPool {
         let g = self.inner.read();
         (g.v4_to_domain.len(), g.v6_to_domain.len())
     }
+
+    pub fn config(&self) -> FakeIpConfig {
+        self.inner.read().cfg.clone()
+    }
+
+    pub fn flush(&self) {
+        let mut g = self.inner.write();
+        g.domain_to_v4.clear();
+        g.v4_to_domain.clear();
+        g.lru_v4.clear();
+        g.domain_to_v6.clear();
+        g.v6_to_domain.clear();
+        g.lru_v6.clear();
+        g.cursor_v4 = 1;
+        g.cursor_v6 = 1;
+    }
+
+    pub fn reload_config(&self, cfg: FakeIpConfig) {
+        let mut g = self.inner.write();
+        let cidr_changed = g.cfg.ipv4_cidr != cfg.ipv4_cidr || g.cfg.ipv6_cidr != cfg.ipv6_cidr;
+        g.cfg = cfg;
+        if cidr_changed {
+            g.domain_to_v4.clear();
+            g.v4_to_domain.clear();
+            g.lru_v4.clear();
+            g.domain_to_v6.clear();
+            g.v6_to_domain.clear();
+            g.lru_v6.clear();
+            g.cursor_v4 = 1;
+            g.cursor_v6 = 1;
+        }
+    }
 }
 
 #[cfg(test)]

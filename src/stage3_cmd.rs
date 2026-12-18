@@ -50,12 +50,63 @@ fn load_effective_proxy(
 
 pub fn handle_node(
     action: NodeCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
         NodeCommand::List => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "node.list",
+                serde_json::json!({}),
+            )? {
+                let items = val
+                    .get("nodes")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else if items.is_empty() {
+                    println!("(暂无节点)");
+                } else {
+                    for it in &items {
+                        let lat = it["latency_ms"]
+                            .as_u64()
+                            .map(|ms| format!("{ms}ms"))
+                            .unwrap_or_else(|| "-".into());
+                        let state = if it["circuit_open"].as_bool() == Some(true) {
+                            "open"
+                        } else {
+                            "ok"
+                        };
+                        println!(
+                            "{:<24} {:<12} {:<8} {}:{}  [{}] lat={} circuit={} tags={}",
+                            it["name"].as_str().unwrap_or(""),
+                            it["protocol"].as_str().unwrap_or(""),
+                            it["transport"].as_str().unwrap_or(""),
+                            it["server"].as_str().unwrap_or(""),
+                            it["port"].as_u64().unwrap_or(0),
+                            it["source"].as_str().unwrap_or(""),
+                            lat,
+                            state,
+                            it["tags"]
+                                .as_array()
+                                .map(|a| a
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(","))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let mut items: Vec<serde_json::Value> = resolved
                 .kernel_config
@@ -117,6 +168,11 @@ pub fn handle_node(
             Ok(())
         }
         NodeCommand::Add { name, uri } => {
+            if target.is_some() {
+                bail!(
+                    "gbox node add 仅支持修改本机配置；远程更新请使用 gbox -t <target> config push"
+                );
+            }
             if !overrides.is_empty() {
                 bail!("gbox node add 不接受 -o/--override 参数");
             }
@@ -148,6 +204,11 @@ pub fn handle_node(
             Ok(())
         }
         NodeCommand::Remove { name } => {
+            if target.is_some() {
+                bail!(
+                    "gbox node remove 仅支持修改本机配置；远程更新请使用 gbox -t <target> config push"
+                );
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let mut doc = load_editable_file_config(&conf_path)?;
             let before = doc.nodes.len();
@@ -170,6 +231,35 @@ pub fn handle_node(
             Ok(())
         }
         NodeCommand::Test { name, probe_url } => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "node.test",
+                serde_json::json!({ "name": name, "url": probe_url }),
+            )? {
+                let results = val
+                    .get("results")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                } else {
+                    for r in &results {
+                        let n = r["name"].as_str().unwrap_or("");
+                        if r["ok"].as_bool() == Some(true) {
+                            println!("{n:<24} {} ms", r["latency_ms"].as_u64().unwrap_or(0));
+                        } else {
+                            println!(
+                                "{n:<24} FAILED ({})",
+                                r["error"].as_str().unwrap_or("unknown")
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let mut nodes = resolved.kernel_config.proxy.nodes.clone();
             for sub in &resolved.kernel_config.proxy.subscriptions {
@@ -220,12 +310,51 @@ pub fn handle_node(
 
 pub fn handle_group(
     action: GroupCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
         GroupCommand::List => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "group.list",
+                serde_json::json!({}),
+            )? {
+                let groups = val
+                    .get("groups")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&groups)?);
+                } else if groups.is_empty() {
+                    println!("(暂无 [[node_groups]])");
+                } else {
+                    for g in &groups {
+                        let members = g["members"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        println!(
+                            "{} (strategy={}, active={}) -> [{}]",
+                            g["name"].as_str().unwrap_or(""),
+                            g["strategy"].as_str().unwrap_or(""),
+                            g["current"].as_str().unwrap_or("-"),
+                            members
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let mut all_nodes = resolved.kernel_config.proxy.nodes.clone();
             for sub in &resolved.kernel_config.proxy.subscriptions {
@@ -276,6 +405,20 @@ pub fn handle_group(
             Ok(())
         }
         GroupCommand::Select { group, member } => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "group.select",
+                serde_json::json!({ "group": group, "member": member }),
+            )? {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("group '{group}' selected '{member}' (live)");
+                }
+                return Ok(());
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let mut doc = load_editable_file_config(&conf_path)?;
             let gs = doc
@@ -305,12 +448,18 @@ pub fn handle_group(
 
 pub fn handle_sub(
     action: SubCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
         SubCommand::List => {
+            if target.is_some() {
+                bail!(
+                    "gbox sub list 仅读取本机配置；远程节点请使用 gbox -t <target> node list 或 sub update"
+                );
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let items: Vec<_> = resolved
                 .kernel_config
@@ -346,6 +495,9 @@ pub fn handle_sub(
             Ok(())
         }
         SubCommand::Add { name, url } => {
+            if target.is_some() {
+                bail!("gbox sub add 仅修改本机配置；远程更新请使用 gbox -t <target> config push");
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let mut doc = load_editable_file_config(&conf_path)?;
             if doc.subscriptions.iter().any(|s| s.name == name) {
@@ -363,6 +515,11 @@ pub fn handle_sub(
             Ok(())
         }
         SubCommand::Remove { name } => {
+            if target.is_some() {
+                bail!(
+                    "gbox sub remove 仅修改本机配置；远程更新请使用 gbox -t <target> config push"
+                );
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let mut doc = load_editable_file_config(&conf_path)?;
             let before = doc.subscriptions.len();
@@ -375,6 +532,33 @@ pub fn handle_sub(
             Ok(())
         }
         SubCommand::Update { name } => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "sub.update",
+                serde_json::json!({ "name": name }),
+            )? {
+                let results = val
+                    .get("results")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                } else {
+                    for r in &results {
+                        println!(
+                            "updated sub '{}': format={} nodes={} skipped={}",
+                            r["name"].as_str().unwrap_or(""),
+                            r["format"].as_str().unwrap_or(""),
+                            r["nodes"].as_u64().unwrap_or(0),
+                            r["skipped"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let mut subs = resolved.kernel_config.proxy.subscriptions.clone();
             if let Some(target) = name {
@@ -429,12 +613,80 @@ pub fn handle_sub(
 
 pub fn handle_rule(
     action: RuleCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
+        RuleCommand::List => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "rule.list",
+                serde_json::json!({}),
+            )? {
+                print_rule_list(&val, json)?;
+                return Ok(());
+            }
+            let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
+            let p = &resolved.kernel_config.proxy;
+            let engine =
+                RuleEngine::new(p.rules_mode, p.default_rule_action.clone(), p.rules.clone());
+            engine.load_cached_providers(&p.rule_providers, &cache_dir);
+            let (mode, default_act, items, providers) = engine.snapshot();
+            let rule_list: Vec<_> = items
+                .iter()
+                .map(|r| {
+                    let (kind, value, action) = r.spec();
+                    serde_json::json!({ "type": kind, "value": value, "action": action })
+                })
+                .collect();
+            let prov_list: Vec<_> = providers
+                .into_iter()
+                .map(|(name, (e, s, v4, v6))| {
+                    serde_json::json!({
+                        "name": name,
+                        "domains_exact": e,
+                        "domain_suffixes": s,
+                        "v4_cidrs": v4,
+                        "v6_cidrs": v6,
+                    })
+                })
+                .collect();
+            let val = serde_json::json!({
+                "mode": format!("{mode:?}").to_ascii_lowercase(),
+                "default_action": default_act.as_str(),
+                "rules": rule_list,
+                "providers": prov_list,
+            });
+            print_rule_list(&val, json)?;
+            Ok(())
+        }
         RuleCommand::Test { host_or_ip, port } => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "rule.test",
+                serde_json::json!({ "host_or_ip": host_or_ip, "port": port }),
+            )? {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("action       = {}", val["action"].as_str().unwrap_or(""));
+                    println!(
+                        "matched_rule = {}",
+                        val["matched_rule"].as_str().unwrap_or("")
+                    );
+                    println!(
+                        "is_layer0    = {}",
+                        val["layer0"].as_bool().unwrap_or(false)
+                    );
+                }
+                return Ok(());
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let p = &resolved.kernel_config.proxy;
             let engine =
@@ -466,6 +718,34 @@ pub fn handle_rule(
             Ok(())
         }
         RuleCommand::Update { name } => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "rule.update",
+                serde_json::json!({ "name": name }),
+            )? {
+                let results = val
+                    .get("results")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                } else {
+                    for r in &results {
+                        println!(
+                            "updated provider '{}': exact={} suffix={} v4={} v6={}",
+                            r["name"].as_str().unwrap_or(""),
+                            r["domains_exact"].as_u64().unwrap_or(0),
+                            r["domain_suffixes"].as_u64().unwrap_or(0),
+                            r["v4_cidrs"].as_u64().unwrap_or(0),
+                            r["v6_cidrs"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
             let mut defs = resolved.kernel_config.proxy.rule_providers.clone();
             if let Some(target) = name {
@@ -504,10 +784,79 @@ pub fn handle_rule(
 
 pub fn handle_dns(
     action: DnsCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
+    if matches!(action, DnsCommand::Flush) {
+        let val = crate::control_cmd::rpc_call(
+            target,
+            cli_conf,
+            overrides,
+            "dns.flush",
+            serde_json::json!({}),
+        )?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        } else {
+            println!("DNS cache and FakeIP pool flushed");
+        }
+        return Ok(());
+    }
+    if let Some(val) = match &action {
+        DnsCommand::Status => crate::control_cmd::try_daemon_rpc(
+            target,
+            cli_conf,
+            overrides,
+            "dns.status",
+            serde_json::json!({}),
+        )?,
+        DnsCommand::Resolve { domain, qtype } => crate::control_cmd::try_daemon_rpc(
+            target,
+            cli_conf,
+            overrides,
+            "dns.resolve",
+            serde_json::json!({ "domain": domain, "qtype": qtype }),
+        )?,
+        DnsCommand::Flush => unreachable!(),
+    } {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        } else {
+            match &action {
+                DnsCommand::Status => {
+                    println!(
+                        "listen        = {}",
+                        val["listen"].as_str().unwrap_or("off")
+                    );
+                    println!(
+                        "hijack_tun_53 = {}",
+                        val["hijack_tun_53"].as_bool().unwrap_or(false)
+                    );
+                    println!(
+                        "fakeip        = {} ({}, v4_used={}, v6_used={})",
+                        val["fakeip"]["enabled"].as_bool().unwrap_or(false),
+                        val["fakeip"]["ipv4_cidr"].as_str().unwrap_or("-"),
+                        val["fakeip"]["allocated_v4"].as_u64().unwrap_or(0),
+                        val["fakeip"]["allocated_v6"].as_u64().unwrap_or(0),
+                    );
+                    println!(
+                        "direct_active = {} (cache={})",
+                        val["direct"]["active_upstream"].as_str().unwrap_or("-"),
+                        val["direct"]["cache_entries"].as_u64().unwrap_or(0),
+                    );
+                }
+                DnsCommand::Resolve { domain, qtype } => {
+                    println!("domain  = {domain} ({qtype})");
+                    println!("rcode   = {}", val["rcode"].as_u64().unwrap_or(0));
+                    println!("answers = {}", val["answers"]);
+                }
+                DnsCommand::Flush => unreachable!(),
+            }
+        }
+        return Ok(());
+    }
     let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
     let p = &resolved.kernel_config.proxy;
     match action {
@@ -598,17 +947,76 @@ pub fn handle_dns(
             }
             Ok(())
         }
+        DnsCommand::Flush => unreachable!(),
     }
+}
+
+fn print_rule_list(val: &serde_json::Value, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(val)?);
+        return Ok(());
+    }
+    println!(
+        "mode={}, default_action={}",
+        val["mode"].as_str().unwrap_or(""),
+        val["default_action"].as_str().unwrap_or("")
+    );
+    if let Some(provs) = val["providers"].as_array()
+        && !provs.is_empty()
+    {
+        println!("providers:");
+        for p in provs {
+            println!(
+                "  {}: exact={} suffix={} v4={} v6={}",
+                p["name"].as_str().unwrap_or(""),
+                p["domains_exact"].as_u64().unwrap_or(0),
+                p["domain_suffixes"].as_u64().unwrap_or(0),
+                p["v4_cidrs"].as_u64().unwrap_or(0),
+                p["v6_cidrs"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    if let Some(rules) = val["rules"].as_array() {
+        println!("rules ({}):", rules.len());
+        for r in rules {
+            println!(
+                "  {}, {}, {}",
+                r["type"].as_str().unwrap_or(""),
+                r["value"].as_str().unwrap_or(""),
+                r["action"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn handle_profile(
     action: ProfileCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
         ProfileCommand::List => {
+            if target.is_some() {
+                let val = crate::control_cmd::rpc_call(
+                    target,
+                    cli_conf,
+                    overrides,
+                    "profile.list",
+                    serde_json::json!({}),
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!(
+                        "active_profile = {}",
+                        val["active_profile"].as_str().unwrap_or("-")
+                    );
+                }
+                return Ok(());
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let (file_cfg, _) = load_file_with_overrides(&conf_path, overrides)?;
             let list: Vec<_> = file_cfg
@@ -649,6 +1057,20 @@ pub fn handle_profile(
             Ok(())
         }
         ProfileCommand::Use { name } => {
+            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+                target,
+                cli_conf,
+                overrides,
+                "profile.use",
+                serde_json::json!({ "name": name }),
+            )? {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("active_profile = {name} (applied & committed)");
+                }
+                return Ok(());
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let mut doc = load_editable_file_config(&conf_path)?;
             if !doc.profiles.iter().any(|p| p.name == name) {

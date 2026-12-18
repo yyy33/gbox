@@ -1,6 +1,6 @@
 use anyhow::{Context, anyhow, bail};
 use clap::Parser;
-use cli::{Args, Command, ConfigCommand, KeyCommand, NetCommand};
+use cli::{Args, Command, ConfigCommand, DaemonCommand, KeyCommand, NetCommand};
 use config_file::{
     NetworkSection, append_network_to_file, default_template_toml, load_file_with_overrides,
     resolve_and_validate, resolve_config_path, resolve_identity_file_for_key_cmd,
@@ -25,6 +25,7 @@ use vnt_core::utils::paths;
 
 pub mod cli;
 pub mod config_file;
+pub mod control_cmd;
 pub mod log;
 pub mod override_engine;
 pub mod stage3_cmd;
@@ -36,40 +37,99 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_with_args(args: Args) -> anyhow::Result<()> {
-    if let Some(target) = &args.target {
-        bail!("远程控制面将在阶段 4 开放（暂不支持 -t/--target '{target}'），请省略 -t 以操控本机");
-    }
-
+    let target = args.target.as_deref();
     let command = args.command.unwrap_or(Command::Run);
     match command {
-        Command::Run => handle_run(args.conf.as_deref(), &args.overrides),
-        Command::Config { action } => {
-            handle_config(action, args.conf.as_deref(), &args.overrides, args.json)
+        Command::Run => {
+            if let Some(t) = target {
+                bail!("gbox run 仅能在当前宿主机启动守护进程（不支持 -t/--target '{t}'）");
+            }
+            handle_run(args.conf.as_deref(), &args.overrides)
         }
+        Command::Config { action } => handle_config(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
         Command::Key { action } => {
+            if let Some(t) = target {
+                bail!("gbox key 命令仅支持操控本机身份密钥文件（不支持 -t/--target '{t}'）");
+            }
             handle_key(action, args.conf.as_deref(), &args.overrides, args.json)
         }
-        Command::Net { action } => {
-            handle_net(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
-        Command::Node { action } => {
-            stage3_cmd::handle_node(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
-        Command::Group { action } => {
-            stage3_cmd::handle_group(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
-        Command::Sub { action } => {
-            stage3_cmd::handle_sub(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
-        Command::Rule { action } => {
-            stage3_cmd::handle_rule(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
-        Command::Dns { action } => {
-            stage3_cmd::handle_dns(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
-        Command::Profile { action } => {
-            stage3_cmd::handle_profile(action, args.conf.as_deref(), &args.overrides, args.json)
-        }
+        Command::Net { action } => handle_net(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Node { action } => stage3_cmd::handle_node(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Group { action } => stage3_cmd::handle_group(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Sub { action } => stage3_cmd::handle_sub(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Rule { action } => stage3_cmd::handle_rule(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Dns { action } => stage3_cmd::handle_dns(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Profile { action } => stage3_cmd::handle_profile(
+            action,
+            target,
+            args.conf.as_deref(),
+            &args.overrides,
+            args.json,
+        ),
+        Command::Daemon { action } => match action {
+            DaemonCommand::Status => control_cmd::handle_daemon_status(
+                target,
+                args.conf.as_deref(),
+                &args.overrides,
+                args.json,
+            ),
+            DaemonCommand::Conn { limit } => control_cmd::handle_daemon_conn(
+                target,
+                args.conf.as_deref(),
+                &args.overrides,
+                limit,
+                args.json,
+            ),
+            DaemonCommand::Log { limit } => control_cmd::handle_daemon_log(
+                target,
+                args.conf.as_deref(),
+                &args.overrides,
+                limit,
+                args.json,
+            ),
+        },
     }
 }
 
@@ -77,24 +137,28 @@ fn handle_run(cli_conf: Option<&Path>, overrides: &[String]) -> anyhow::Result<(
     let conf_path = resolve_config_path(cli_conf)?;
     let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
     let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, true)?;
-    if resolved.kernel_config.networks.is_empty() {
+    if resolved.all_networks.is_empty() {
         bail!(
-            "配置文件 {} 中没有已启用的 [[networks]]（请先运行 'gbox net create <name>' 或 'gbox net join <uri>'）",
+            "配置文件 {} 中没有配置 [[networks]]（请先运行 'gbox net create <name>' 或 'gbox net join <uri>'）",
             conf_path.display()
         );
     }
     let level = resolved.kernel_config.global.log_level;
-    run_kernel_daemon(resolved.kernel_config, level)
+    run_kernel_daemon(resolved.kernel_config, level, conf_path, conf_dir)
 }
 
 fn handle_config(
     action: ConfigCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
         ConfigCommand::Init => {
+            if let Some(t) = target {
+                bail!("gbox config init 仅支持本机初始化（不支持 -t/--target '{t}'）");
+            }
             if !overrides.is_empty() {
                 bail!("gbox config init 不接受 -o/--override 参数");
             }
@@ -123,6 +187,9 @@ fn handle_config(
             Ok(())
         }
         ConfigCommand::Check => {
+            if let Some(t) = target {
+                bail!("gbox config check 仅支持校验本机配置（不支持 -t/--target '{t}'）");
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
             let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false)?;
@@ -147,6 +214,9 @@ fn handle_config(
             Ok(())
         }
         ConfigCommand::Show => {
+            if let Some(t) = target {
+                bail!("gbox config show 仅支持查看本机有效配置（不支持 -t/--target '{t}'）");
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
             let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false)?;
@@ -157,6 +227,15 @@ fn handle_config(
                 print!("{}", toml::to_string_pretty(&resolved.effective_file)?);
             }
             Ok(())
+        }
+        ConfigCommand::Push { file } => {
+            control_cmd::handle_config_push(target, cli_conf, overrides, &file, json)
+        }
+        ConfigCommand::Confirm => {
+            control_cmd::handle_config_confirm(target, cli_conf, overrides, json)
+        }
+        ConfigCommand::Rollback => {
+            control_cmd::handle_config_rollback(target, cli_conf, overrides, json)
         }
     }
 }
@@ -220,12 +299,16 @@ fn handle_key(
 
 fn handle_net(
     action: NetCommand,
+    target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
         NetCommand::Create { name, ip_prefix } => {
+            if let Some(t) = target {
+                bail!("gbox net create 仅支持本机初始化（不支持 -t/--target '{t}'）");
+            }
             let normalized = normalize_network_name(&name)?;
             let conf_path = resolve_config_path(cli_conf)?;
             let conf_dir = paths::config_base_dir(&conf_path)?;
@@ -288,6 +371,9 @@ fn handle_net(
             Ok(())
         }
         NetCommand::Invite { name } => {
+            if let Some(t) = target {
+                bail!("gbox net invite 仅支持读取本机根密钥签发（不支持 -t/--target '{t}'）");
+            }
             let conf_path = resolve_config_path(cli_conf)?;
             let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
             let normalized = normalize_network_name(&name)?;
@@ -317,6 +403,9 @@ fn handle_net(
             Ok(())
         }
         NetCommand::Join { uri } => {
+            if let Some(t) = target {
+                bail!("gbox net join 仅支持写入本机配置文件（不支持 -t/--target '{t}'）");
+            }
             let payload = InvitePayload::from_uri(&uri)?;
             let conf_path = resolve_config_path(cli_conf)?;
             let net_name = normalize_network_name(&payload.network_name)?;
@@ -352,6 +441,11 @@ fn handle_net(
             node_pub,
             caps,
         } => {
+            if let Some(t) = target {
+                bail!(
+                    "gbox net grant 须在本机用根密钥签发并经 Gossip 自动全网广播（不支持 -t/--target '{t}'）"
+                );
+            }
             let (root, gov_dir) = load_network_root_and_gov_dir(cli_conf, overrides, &name)?;
             let target_pub = NodePublicId::from_hex_or_b64(&node_pub)?;
             let cap_list: Vec<&str> = caps
@@ -389,6 +483,7 @@ fn handle_net(
                 println!("seq             = {seq}");
                 println!("note            = 守护进程将在 1s 内自动热加载或通过 SIGHUP 立即同步");
             }
+            control_cmd::try_notify_local_gov_reload(cli_conf, overrides, json);
             Ok(())
         }
         NetCommand::Revoke {
@@ -396,6 +491,11 @@ fn handle_net(
             node_pub,
             reason,
         } => {
+            if let Some(t) = target {
+                bail!(
+                    "gbox net revoke 须在本机用根密钥签发并经 Gossip 自动全网广播（不支持 -t/--target '{t}'）"
+                );
+            }
             let (root, gov_dir) = load_network_root_and_gov_dir(cli_conf, overrides, &name)?;
             let target_pub = NodePublicId::from_hex_or_b64(&node_pub)?;
             let reason = reason.unwrap_or_else(|| "revoked by owner".to_string());
@@ -425,7 +525,18 @@ fn handle_net(
                 println!("seq             = {seq}");
                 println!("note            = 守护进程将在 1s 内自动热加载或通过 SIGHUP 立即同步");
             }
+            control_cmd::try_notify_local_gov_reload(cli_conf, overrides, json);
             Ok(())
+        }
+        NetCommand::List => control_cmd::handle_net_list(target, cli_conf, overrides, json),
+        NetCommand::Up { name } => {
+            control_cmd::handle_net_up(target, cli_conf, overrides, &name, json)
+        }
+        NetCommand::Down { name } => {
+            control_cmd::handle_net_down(target, cli_conf, overrides, &name, json)
+        }
+        NetCommand::Peers { name } => {
+            control_cmd::handle_net_peers(target, cli_conf, overrides, &name, json)
         }
     }
 }
@@ -457,20 +568,38 @@ fn load_network_root_and_gov_dir(
     Ok((root, gov_dir))
 }
 
-fn run_kernel_daemon(kernel_config: KernelConfig, log_level: LogLevel) -> anyhow::Result<()> {
+fn run_kernel_daemon(
+    kernel_config: KernelConfig,
+    log_level: LogLevel,
+    conf_path: std::path::PathBuf,
+    conf_dir: std::path::PathBuf,
+) -> anyhow::Result<()> {
     log::log_init("gbox", log_level);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async_main(kernel_config))
+    runtime.block_on(async_main(kernel_config, conf_path, conf_dir))
 }
 
-async fn async_main(kernel_config: KernelConfig) -> anyhow::Result<()> {
+async fn async_main(
+    kernel_config: KernelConfig,
+    conf_path: std::path::PathBuf,
+    conf_dir: std::path::PathBuf,
+) -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     let shutdown_signal = shutdown.clone();
     tokio::spawn(wait_for_shutdown_signal(shutdown_signal));
 
-    let hub = match KernelHub::start(kernel_config, Arc::new(LogManager::new())).await {
+    let bridge: Arc<dyn vnt_core::control::ControlConfigBridge> = Arc::new(
+        control_cmd::GboxControlConfigBridge::new(conf_path, conf_dir),
+    );
+    let hub = match KernelHub::start_with_control_bridge(
+        kernel_config,
+        Arc::new(LogManager::new()),
+        Some(bridge),
+    )
+    .await
+    {
         Ok(hub) => hub,
         Err(error) => {
             if let Some(held) = error.downcast_ref::<LockHeld>() {
@@ -587,16 +716,17 @@ mod tests {
         let conf_a = dir.join("node-a/gbox.toml");
         let conf_b = dir.join("node-b/gbox.toml");
 
-        handle_config(ConfigCommand::Init, Some(&conf_a), &[], false).unwrap();
+        handle_config(ConfigCommand::Init, None, Some(&conf_a), &[], false).unwrap();
         assert!(conf_a.exists());
         // 禁止重复 config init 覆盖
-        assert!(handle_config(ConfigCommand::Init, Some(&conf_a), &[], false).is_err());
+        assert!(handle_config(ConfigCommand::Init, None, Some(&conf_a), &[], false).is_err());
 
         handle_net(
             NetCommand::Create {
                 name: "home".into(),
                 ip_prefix: None,
             },
+            None,
             Some(&conf_a),
             &[],
             false,
@@ -608,6 +738,7 @@ mod tests {
             NetCommand::Invite {
                 name: "home".into(),
             },
+            None,
             Some(&conf_a),
             &["networks.home.p2p.peers+=udp://1.2.3.4:29873".into()],
             false,
@@ -624,6 +755,7 @@ mod tests {
         // 冷启动一行 net join <URI> 写入 node-b/gbox.toml 且不生成空子表
         handle_net(
             NetCommand::Join { uri: invite_uri },
+            None,
             Some(&conf_b),
             &[],
             false,
@@ -631,7 +763,7 @@ mod tests {
         .unwrap();
         let raw_b = std::fs::read_to_string(&conf_b).unwrap();
         assert!(!raw_b.contains("[networks.p2p]"), "{raw_b}");
-        handle_config(ConfigCommand::Check, Some(&conf_b), &[], false).unwrap();
+        handle_config(ConfigCommand::Check, None, Some(&conf_b), &[], false).unwrap();
 
         let peer_kp = NodeKeypair::generate().unwrap();
         let peer_b64 = peer_kp.public_id().to_b64();
@@ -669,6 +801,7 @@ mod tests {
 
         handle_config(
             ConfigCommand::Show,
+            None,
             Some(&conf_a),
             &["tun.mtu=1400".into()],
             true,
@@ -677,15 +810,28 @@ mod tests {
         // -o 绝不修改磁盘原文件
         assert!(!std::fs::read_to_string(&conf_a).unwrap().contains("1400"));
 
-        // -t/--target 占位必须明确提示阶段 4 开放
-        let target_err = run_with_args(
-            Args::try_parse_from(["gbox", "-t", "100.64.0.2", "config", "show"]).unwrap(),
-        )
-        .unwrap_err();
-        assert!(
-            target_err.to_string().contains("阶段 4"),
-            "unexpected error: {target_err}"
-        );
+        // 离线磁盘/身份/治理命令仍明确禁止使用 -t/--target
+        for offline_cmd in [
+            vec!["gbox", "-t", "100.64.0.2", "config", "show"],
+            vec!["gbox", "-t", "100.64.0.2", "key", "show"],
+            vec!["gbox", "-t", "100.64.0.2", "net", "create", "lab"],
+            vec![
+                "gbox",
+                "-t",
+                "100.64.0.2",
+                "net",
+                "grant",
+                "home",
+                &peer_b64,
+                "l3_mesh",
+            ],
+        ] {
+            let err = run_with_args(Args::try_parse_from(offline_cmd).unwrap()).unwrap_err();
+            assert!(
+                err.to_string().contains("-t/--target"),
+                "unexpected error: {err}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,7 @@
 pub mod capabilities;
 pub(crate) mod compression;
 pub mod context;
+pub mod control;
 pub mod core;
 pub mod crypto;
 pub mod dns;

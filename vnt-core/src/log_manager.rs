@@ -120,6 +120,21 @@ impl LogManager {
     pub fn remove(&self, id: &str) {
         self.instances.lock().remove(id);
     }
+
+    pub fn all_entries(&self, limit: usize) -> Vec<(String, LogEntry)> {
+        let instances = self.instances.lock();
+        let mut all = Vec::new();
+        for (id, inst) in instances.iter() {
+            for entry in inst.entries() {
+                all.push((id.clone(), entry));
+            }
+        }
+        all.sort_by(|a, b| a.1.time.cmp(&b.1.time));
+        if limit > 0 && all.len() > limit {
+            all.drain(..all.len() - limit);
+        }
+        all
+    }
 }
 
 #[cfg(test)]

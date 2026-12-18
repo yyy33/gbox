@@ -1,30 +1,36 @@
 use crate::context::config::{
-    DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig, MAX_MTU, MIN_MTU,
+    Config, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig, KernelGlobalConfig, MAX_MTU,
+    MIN_MTU, validate_control_listen_addr,
 };
+use crate::control::ControlConfigBridge;
+use crate::control::rollback::{ControlRollbackManager, RollbackStatus};
+use crate::control::server::ControlServer;
 use crate::core::{HubSessionContext, NetworkManager};
 use crate::dns::UnifiedDnsEngine;
 use crate::dns::direct::DirectDnsResolver;
 use crate::dns::fakeip::FakeIpPool;
-use crate::identity::{NetworkId, NodeKeypair};
+use crate::identity::{NetworkId, NodeKeypair, normalize_network_name};
 use crate::local_dns::{LocalDnsResolver, run_local_dns_server};
-use crate::log_manager::LogManager;
+use crate::log_manager::{InstanceLog, LogManager};
 use crate::nat::conflict_governor::{collect_physical_ipv4_subnets, compute_conflict_plans};
 use crate::proxy::check_node_compiled_features;
-use crate::proxy::dialer::OutboundDialer;
+use crate::proxy::dialer::{OutboundDialer, build_simple_dns_query};
 use crate::proxy::health::NodePool;
-use crate::proxy::stack::start_proxy_stack;
-use crate::proxy::subscription::load_cached_subscription;
-use crate::rules::RuleEngine;
+use crate::proxy::stack::{ConnRecord, ProxyStackHandle, start_proxy_stack};
+use crate::proxy::subscription::{load_cached_subscription, update_subscription};
+use crate::rules::{RuleEngine, refresh_rule_provider};
 use crate::tun::shared_tun::{NetworkTunBinding, SharedTunHost};
 use crate::tunnel_core::p2p::transport::p2p_mux::P2pTransportHub;
 use crate::utils::instance_lock::InstanceLock;
 use crate::utils::paths;
-use crate::utils::task_control::TaskGroup;
-use anyhow::bail;
-use std::collections::HashSet;
+use crate::utils::task_control::{SubTask, TaskGroup};
+use anyhow::{Context, bail};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
 /// 单内核多虚拟网络守护宿主：
@@ -32,28 +38,50 @@ use tokio::sync::{Mutex, Notify};
 /// - 全局唯一 `P2pTransportHub`（UDP/TCP `tunnel_addr` 复用）
 /// - 全局唯一 `SharedTunHost`（所有 TUN 网络共享同一三层虚网卡并严格隔离）
 /// - Linux/OpenWrt 每个 TAP 网络独占一张独立 TAP 网卡
-/// - 全局 `LocalDnsResolver`（`*.vnt` 直答 + `REMOTE_DNS` 转发）
+/// - 全局 `LocalDnsResolver`（`*.vnt` 直答 + `REMOTE_DNS` 转发 + 三层 DNS/FakeIP）
 /// - 统一物理子网冲突治理（`100.124.0.0/14` + `pref_src` 系统路由）
+/// - 统一控制面 `ControlServer`（本机回环 + 已激活虚网 IP，公网零暴露 + Ed25519 鉴权）
 pub struct KernelHub {
     task_group: TaskGroup,
     node_keypair: NodeKeypair,
+    id_path: PathBuf,
+    gov_dir: PathBuf,
+    cache_dir: PathBuf,
+    started_at: Instant,
+    log_manager: Arc<LogManager>,
+    kernel_log: Arc<InstanceLog>,
     p2p_hub: P2pTransportHub,
     shared_tun: SharedTunHost,
     dns_resolver: LocalDnsResolver,
+    unified_dns: Arc<UnifiedDnsEngine>,
+    rule_engine: RuleEngine,
+    node_pool: NodePool,
+    dialer: OutboundDialer,
+    proxy_stack: Mutex<Option<ProxyStackHandle>>,
+    local_dns_task: Mutex<Option<(Option<SocketAddr>, SubTask)>>,
+    active_config: Mutex<KernelConfig>,
     networks: Arc<Mutex<Vec<NetworkManager>>>,
+    op_lock: Mutex<()>,
     conflict_notify: Arc<Notify>,
     gov_reload_notify: Arc<Notify>,
+    control_server: Arc<ControlServer>,
     #[allow(dead_code)]
     instance_lock: Arc<InstanceLock>,
 }
 
 impl KernelHub {
     pub async fn start(
+        config: KernelConfig,
+        log_manager: Arc<LogManager>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::start_with_control_bridge(config, log_manager, None).await
+    }
+
+    pub async fn start_with_control_bridge(
         mut config: KernelConfig,
         log_manager: Arc<LogManager>,
-    ) -> anyhow::Result<Self> {
-        #[cfg(any(feature = "transport-tls", feature = "dynamic-http", feature = "quic"))]
-        crate::ensure_rustls_crypto_provider();
+        bridge: Option<Arc<dyn ControlConfigBridge>>,
+    ) -> anyhow::Result<Arc<Self>> {
         let instance_lock = InstanceLock::acquire_daemon().map_err(anyhow::Error::new)?;
 
         let id_path = match config.global.identity_file.clone() {
@@ -66,56 +94,7 @@ impl KernelHub {
             None => paths::default_config_dir()?.join("governance"),
         };
 
-        if let Some(mtu) = config.global.mtu
-            && !(MIN_MTU..=MAX_MTU).contains(&mtu)
-        {
-            bail!("global [tun].mtu must be between {MIN_MTU} and {MAX_MTU} (got {mtu})");
-        }
-
-        if config.networks.is_empty() && !config.proxy.proxy_enabled {
-            bail!("at least one [[networks]] or proxy node/subscription entry is required");
-        }
-
-        // 启动时校验显式节点所需 Cargo features 是否已编译进当前二进制
-        for node in &config.proxy.nodes {
-            check_node_compiled_features(node)?;
-        }
-
-        // 先展开所有网络身份并查重 root_pub（同内核严禁重复挂载同一网络）
-        let mut seen_roots = HashSet::<NetworkId>::new();
-        for net in &mut config.networks {
-            net.identity_file = Some(id_path.clone());
-            net.governance_dir = Some(gov_dir.clone());
-            if net.device_id.is_empty() {
-                net.device_id = if !config.global.device_id.is_empty() {
-                    config.global.device_id.clone()
-                } else {
-                    crate::utils::device_id::get_device_id()?
-                };
-            }
-            if net.device_name.is_empty() && !config.global.device_name.is_empty() {
-                net.device_name = config.global.device_name.clone();
-            }
-            net.outbound_interface = config.global.outbound_interface.clone();
-            net.event_script = config.global.event_script.clone();
-            net.tunnel_addr = config.global.tunnel_addr.clone();
-            net.udp_stun = config.global.udp_stun.clone();
-            net.tcp_stun = config.global.tcp_stun.clone();
-            if net.device_mode == DeviceMode::Tap {
-                if net.mtu.is_none() {
-                    net.mtu = config.global.mtu;
-                }
-            } else {
-                net.mtu = config.global.mtu;
-                net.tun_name = None;
-            }
-            net.normalize()?;
-            let (root_pub, _, _) = net.resolve_identity(&node_keypair)?;
-            net.check()?;
-            if !seen_roots.insert(root_pub) {
-                bail!("duplicate virtual network root_pub in kernel: {root_pub}");
-            }
-        }
+        validate_kernel_config_static(&mut config, &id_path, &gov_dir, &node_keypair)?;
 
         let outbound_iface_name = config
             .global
@@ -158,7 +137,6 @@ impl KernelHub {
                 .await?;
         }
 
-        // 初始化阶段 3 规则引擎、防环路拨号器、节点健康池与三层 DNS
         let bootstrap_addrs: Vec<SocketAddr> = config
             .proxy
             .dns_direct
@@ -177,58 +155,14 @@ impl KernelHub {
             Some(d) => d,
             None => paths::default_cache_dir()?,
         };
+
         let rule_engine = RuleEngine::new(
             config.proxy.rules_mode,
             config.proxy.default_rule_action.clone(),
             config.proxy.rules.clone(),
         );
-        rule_engine.load_cached_providers(&config.proxy.rule_providers, &cache_dir);
-
-        let mut all_nodes = config.proxy.nodes.clone();
-        for sub in &config.proxy.subscriptions {
-            if let Some((cached_nodes, meta)) = load_cached_subscription(&cache_dir, &sub.name) {
-                log::info!(
-                    "loaded {} cached nodes from subscription '{}' (format={}, skipped={})",
-                    cached_nodes.len(),
-                    sub.name,
-                    meta.format,
-                    meta.skipped_count
-                );
-                for n in cached_nodes {
-                    if check_node_compiled_features(&n).is_ok() {
-                        all_nodes.push(n);
-                    }
-                }
-            }
-        }
-
-        let mut l0_hosts: Vec<String> = all_nodes.iter().map(|n| n.server.clone()).collect();
-        for up in &config.proxy.dns_direct.upstreams {
-            if let Some(rest) = up
-                .strip_prefix("https://")
-                .or_else(|| up.strip_prefix("tls://"))
-            {
-                let h = rest
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .split(':')
-                    .next()
-                    .unwrap_or("");
-                if !h.is_empty() {
-                    l0_hosts.push(h.to_string());
-                }
-            }
-        }
-        rule_engine.update_layer0_bypass(l0_hosts, [], []);
-
-        let l3_net_names: Vec<String> = config
-            .networks
-            .iter()
-            .map(|n| n.network_name.clone())
-            .collect();
         let node_pool = NodePool::default();
-        node_pool.reload(all_nodes, config.proxy.groups.clone(), l3_net_names);
+        apply_proxy_materials(&config, &cache_dir, &rule_engine, &node_pool);
 
         let fakeip_pool = FakeIpPool::new(config.proxy.dns_fakeip.clone());
         let direct_dns = DirectDnsResolver::new(config.proxy.dns_direct.clone(), dialer.clone());
@@ -240,9 +174,9 @@ impl KernelHub {
         ));
 
         let dns_resolver = LocalDnsResolver::default();
-        dns_resolver.set_unified_dns(Some(unified_dns));
+        dns_resolver.set_unified_dns(Some(unified_dns.clone()));
 
-        if config.proxy.proxy_enabled {
+        let initial_proxy_handle = if config.proxy.proxy_enabled {
             let mtu = config.global.mtu.unwrap_or(DEFAULT_MTU);
             let proxy_handle = start_proxy_stack(
                 &task_group,
@@ -257,110 +191,76 @@ impl KernelHub {
                 config.proxy.dns_hijack_tun_53,
             )
             .await?;
-            shared_tun.attach_proxy_stack(proxy_handle);
+            shared_tun.attach_proxy_stack(proxy_handle.clone());
             let hijack = config.proxy.dns_hijack_tun_53;
+            let re = rule_engine.clone();
             shared_tun.configure_router(move |r| {
-                r.enable_proxy(rule_engine, fakeip_pool, hijack);
+                r.enable_proxy(re, fakeip_pool, hijack);
             });
-        }
-
-        if let Some(listen_addr) = config.global.dns_listen {
-            let resolver = dns_resolver.clone();
-            task_group.spawn(async move {
-                if let Err(err) = run_local_dns_server(listen_addr, resolver).await {
-                    log::error!("local DNS server stopped: {err:#}");
-                }
-            });
-        }
-
-        let conflict_notify = Arc::new(Notify::new());
-        let gov_reload_notify = Arc::new(Notify::new());
-        let mut managers = Vec::with_capacity(config.networks.len());
-
-        let mut tun_local_ips = Vec::new();
-        let mut tun_cidrs = Vec::new();
-        for mut net_cfg in config.networks {
-            let net_alias = net_cfg.network_name.clone();
-            let root_pub = net_cfg.root_pub.expect("validated root_pub");
-            shared_tun.register_network_alias(net_alias, root_pub);
-            if net_cfg.device_mode == DeviceMode::Tap && net_cfg.tun_name.is_none() {
-                // 每个 TAP 网络默认生成独立接口名，保广播域与 MAC 表物理隔离
-                net_cfg.tun_name = Some(format!("gboxtap-{}", root_pub.short_hex()));
-            }
-            let log = log_manager.instance(&format!("net-{}", root_pub.short_hex()));
-            let (_routes_tx, _routes_rx) = tokio::sync::watch::channel(Vec::new());
-            let hub_ctx = HubSessionContext {
-                node_keypair: node_keypair.clone(),
-                p2p_hub: p2p_hub.clone(),
-                shared_tun: (net_cfg.device_mode == DeviceMode::Tun).then(|| shared_tun.clone()),
-                dns_resolver: dns_resolver.clone(),
-                conflict_notify: conflict_notify.clone(),
-                gov_reload_notify: gov_reload_notify.clone(),
-            };
-            let mut manager = NetworkManager::create_network_in_hub(
-                Box::new(net_cfg),
-                task_group.child_scope(),
-                log,
-                _routes_tx,
-                hub_ctx,
-            )
-            .await?;
-
-            if manager.device_mode() == DeviceMode::Tap {
-                manager.start_device().await?;
-                manager.notify_device_applied().await;
-            } else if manager.device_mode() == DeviceMode::Tun {
-                let net = manager.current_network().await?;
-                let routes = manager.app_state.subnet_route.all_route();
-                shared_tun
-                    .upsert_network(NetworkTunBinding {
-                        network_id: root_pub,
-                        local_v4: net.ip,
-                        prefix_len: net.prefix_len,
-                        net_v4: net.network(),
-                        local_v6: net.ipv6,
-                        net_v6: net.ipv6_network(),
-                        remote_subnets: routes,
-                        allow_subnet: crate::nat::AllowSubnetExternalRoute::new(
-                            manager.config.output.clone(),
-                        ),
-                        outbound: manager.enhanced_outbound.clone(),
-                    })
-                    .await?;
-                manager.notify_device_applied().await;
-                tun_local_ips.push(IpAddr::V4(net.ip));
-                tun_cidrs.push(ipnet::IpNet::V4(net.network()));
-                if let Some(v6) = net.ipv6_network() {
-                    tun_cidrs.push(ipnet::IpNet::V6(v6));
-                }
-            }
-            managers.push(manager);
-        }
-
-        let tun_names = config
-            .global
-            .tun_name
-            .clone()
-            .into_iter()
-            .collect::<Vec<_>>();
-        dialer.update_virtual_guard(tun_names, tun_cidrs, tun_local_ips);
-
-        let networks = Arc::new(Mutex::new(managers));
-        let hub = Self {
-            task_group: task_group.clone(),
-            node_keypair,
-            p2p_hub,
-            shared_tun: shared_tun.clone(),
-            dns_resolver,
-            networks: networks.clone(),
-            conflict_notify: conflict_notify.clone(),
-            gov_reload_notify: gov_reload_notify.clone(),
-            instance_lock,
+            Some(proxy_handle)
+        } else {
+            None
         };
 
-        // 触发一次首轮冲突治理 + 系统路由对齐
+        let dns_task_entry =
+            spawn_local_dns_task(&task_group, config.global.dns_listen, dns_resolver.clone());
+
+        let control_server = Arc::new(ControlServer::new(
+            task_group.child_scope(),
+            node_keypair.public_id(),
+            &config.global.control,
+        ));
+        if let Some(b) = bridge {
+            control_server.set_config_bridge(b);
+        }
+
+        let kernel_log = log_manager.instance("kernel");
+        let conflict_notify = Arc::new(Notify::new());
+        let gov_reload_notify = Arc::new(Notify::new());
+        let networks_vec = config.networks.clone();
+
+        let hub = Arc::new(Self {
+            task_group: task_group.clone(),
+            node_keypair,
+            id_path,
+            gov_dir,
+            cache_dir,
+            started_at: Instant::now(),
+            log_manager,
+            kernel_log: kernel_log.clone(),
+            p2p_hub,
+            shared_tun,
+            dns_resolver,
+            unified_dns,
+            rule_engine,
+            node_pool,
+            dialer,
+            proxy_stack: Mutex::new(initial_proxy_handle),
+            local_dns_task: Mutex::new(dns_task_entry),
+            active_config: Mutex::new(config),
+            networks: Arc::new(Mutex::new(Vec::new())),
+            op_lock: Mutex::new(()),
+            conflict_notify,
+            gov_reload_notify,
+            control_server,
+            instance_lock,
+        });
+
+        for net_cfg in networks_vec {
+            hub.start_single_network(net_cfg).await?;
+        }
+
+        // 先触发首轮冲突治理 + OS 虚网 IP 就绪，再绑定控制面虚网 IP 监听（防 EADDRNOTAVAIL）
         hub.reconcile_conflicts_once().await;
+        hub.refresh_dialer_virtual_guard().await;
+        hub.reconcile_control_listeners().await;
         hub.spawn_background_coordinators();
+
+        kernel_log.info(format!(
+            "KernelHub started: node_pub={}, networks={}",
+            hub.node_keypair.public_id().to_b64(),
+            hub.network_count().await
+        ));
 
         Ok(hub)
     }
@@ -375,6 +275,783 @@ impl KernelHub {
 
     pub fn notify_governance_reload(&self) {
         self.gov_reload_notify.notify_waiters();
+    }
+
+    pub async fn control_bound_addrs(&self) -> Vec<SocketAddr> {
+        self.control_server.bound_addrs().await
+    }
+
+    pub fn control_rollback_manager(&self) -> &Arc<ControlRollbackManager> {
+        self.control_server.rollback_manager()
+    }
+
+    pub fn resolve_node_control_ip(&self, target: &str) -> anyhow::Result<IpAddr> {
+        self.dns_resolver.resolve_node_control_ip(target)
+    }
+
+    pub async fn current_kernel_config(&self) -> KernelConfig {
+        self.active_config.lock().await.clone()
+    }
+
+    pub async fn reconcile_control_listeners(self: &Arc<Self>) {
+        let ctrl_cfg = self.active_config.lock().await.global.control.clone();
+        let mut vips = Vec::new();
+        {
+            let guard = self.networks.lock().await;
+            for manager in guard.iter() {
+                if let Some(net) = manager.app_state.network.get() {
+                    vips.push(IpAddr::V4(net.ip));
+                    if let Some(v6) = net.ipv6 {
+                        vips.push(IpAddr::V6(v6));
+                    }
+                }
+            }
+        }
+        self.control_server
+            .reconcile_listeners(self, &ctrl_cfg, &vips)
+            .await;
+    }
+
+    async fn start_single_network(&self, mut net_cfg: Config) -> anyhow::Result<()> {
+        let net_alias = net_cfg.network_name.clone();
+        let root_pub = net_cfg.root_pub.expect("validated root_pub");
+        self.shared_tun.register_network_alias(net_alias, root_pub);
+        if net_cfg.device_mode == DeviceMode::Tap && net_cfg.tun_name.is_none() {
+            net_cfg.tun_name = Some(format!("gboxtap-{}", root_pub.short_hex()));
+        }
+        if net_cfg.device_mode == DeviceMode::Tun {
+            let active = self.active_config.lock().await;
+            let tun_name = active
+                .global
+                .tun_name
+                .clone()
+                .or_else(|| Some(DEFAULT_TUN_NAME.to_string()));
+            let mtu = active.global.mtu.or(Some(DEFAULT_MTU));
+            drop(active);
+            self.shared_tun
+                .ensure_started(
+                    tun_name,
+                    mtu,
+                    #[cfg(unix)]
+                    None,
+                )
+                .await?;
+        }
+
+        let log = self
+            .log_manager
+            .instance(&format!("net-{}", root_pub.short_hex()));
+        let (routes_tx, _routes_rx) = tokio::sync::watch::channel(Vec::new());
+        let hub_ctx = HubSessionContext {
+            node_keypair: self.node_keypair.clone(),
+            p2p_hub: self.p2p_hub.clone(),
+            shared_tun: (net_cfg.device_mode == DeviceMode::Tun).then(|| self.shared_tun.clone()),
+            dns_resolver: self.dns_resolver.clone(),
+            conflict_notify: self.conflict_notify.clone(),
+            gov_reload_notify: self.gov_reload_notify.clone(),
+        };
+        let mut manager = NetworkManager::create_network_in_hub(
+            Box::new(net_cfg),
+            self.task_group.child_scope(),
+            log,
+            routes_tx,
+            hub_ctx,
+        )
+        .await?;
+
+        if manager.device_mode() == DeviceMode::Tap {
+            manager.start_device().await?;
+            manager.notify_device_applied().await;
+        } else if manager.device_mode() == DeviceMode::Tun {
+            let net = manager.current_network().await?;
+            let routes = manager.app_state.subnet_route.all_route();
+            self.shared_tun
+                .upsert_network(NetworkTunBinding {
+                    network_id: root_pub,
+                    local_v4: net.ip,
+                    prefix_len: net.prefix_len,
+                    net_v4: net.network(),
+                    local_v6: net.ipv6,
+                    net_v6: net.ipv6_network(),
+                    remote_subnets: routes,
+                    allow_subnet: crate::nat::AllowSubnetExternalRoute::new(
+                        manager.config.output.clone(),
+                    ),
+                    outbound: manager.enhanced_outbound.clone(),
+                })
+                .await?;
+            manager.notify_device_applied().await;
+        }
+
+        self.networks.lock().await.push(manager);
+        Ok(())
+    }
+
+    async fn stop_single_network(&self, root_pub: NetworkId) {
+        let removed = {
+            let mut guard = self.networks.lock().await;
+            guard
+                .iter()
+                .position(|m| m.config.root_pub == Some(root_pub))
+                .map(|pos| guard.remove(pos))
+        };
+        if let Some(manager) = removed {
+            let _ = self.shared_tun.remove_network(&root_pub).await;
+            self.dns_resolver.remove_network(&root_pub);
+            self.p2p_hub.unregister_network(root_pub);
+            manager.stop().await;
+        }
+    }
+
+    async fn refresh_dialer_virtual_guard(&self) {
+        let mut tun_local_ips = Vec::new();
+        let mut tun_cidrs = Vec::new();
+        let guard = self.networks.lock().await;
+        for manager in guard.iter() {
+            if manager.device_mode() == DeviceMode::Tun
+                && let Some(net) = manager.app_state.network.get()
+            {
+                tun_local_ips.push(IpAddr::V4(net.ip));
+                tun_cidrs.push(ipnet::IpNet::V4(net.network()));
+                if let Some(v6) = net.ipv6_network() {
+                    tun_cidrs.push(ipnet::IpNet::V6(v6));
+                }
+            }
+        }
+        drop(guard);
+        let tun_names = self
+            .active_config
+            .lock()
+            .await
+            .global
+            .tun_name
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.dialer
+            .update_virtual_guard(tun_names, tun_cidrs, tun_local_ips);
+    }
+
+    /// 热重载全量 `KernelConfig`（供 `config push` / `config rollback` / `profile use` 调用）。
+    pub fn apply_runtime_config(
+        self: &Arc<Self>,
+        mut new_config: KernelConfig,
+        rebind_control_now: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let _op = self.op_lock.lock().await;
+            validate_kernel_config_static(
+                &mut new_config,
+                &self.id_path,
+                &self.gov_dir,
+                &self.node_keypair,
+            )?;
+
+            // 1. 代理池 / 规则 / 三层 DNS 热更新
+            apply_proxy_materials(
+                &new_config,
+                &self.cache_dir,
+                &self.rule_engine,
+                &self.node_pool,
+            );
+            self.unified_dns.reload_config(
+                new_config.proxy.dns_direct.clone(),
+                new_config.proxy.dns_fakeip.clone(),
+                new_config.proxy.dns_hijack_tun_53,
+            );
+
+            let hijack = new_config.proxy.dns_hijack_tun_53;
+            if new_config.proxy.proxy_enabled {
+                let mut ps = self.proxy_stack.lock().await;
+                if let Some(handle) = ps.as_ref() {
+                    handle.update_runtime(new_config.proxy.sniff.clone(), hijack);
+                } else {
+                    let tun_name = new_config
+                        .global
+                        .tun_name
+                        .clone()
+                        .or_else(|| Some(DEFAULT_TUN_NAME.to_string()));
+                    let mtu = new_config.global.mtu.unwrap_or(DEFAULT_MTU);
+                    self.shared_tun
+                        .ensure_started(
+                            tun_name,
+                            Some(mtu),
+                            #[cfg(unix)]
+                            None,
+                        )
+                        .await?;
+                    let handle = start_proxy_stack(
+                        &self.task_group,
+                        mtu,
+                        self.shared_tun.tun_write_sender(),
+                        self.rule_engine.clone(),
+                        self.node_pool.clone(),
+                        self.dns_resolver.clone(),
+                        self.unified_dns.fakeip.clone(),
+                        self.dialer.clone(),
+                        new_config.proxy.sniff.clone(),
+                        hijack,
+                    )
+                    .await?;
+                    self.shared_tun.attach_proxy_stack(handle.clone());
+                    *ps = Some(handle);
+                }
+                let re = self.rule_engine.clone();
+                let fp = self.unified_dns.fakeip.clone();
+                self.shared_tun.configure_router(move |r| {
+                    r.enable_proxy(re, fp, hijack);
+                });
+            } else {
+                self.shared_tun.configure_router(|r| {
+                    r.disable_proxy();
+                });
+            }
+
+            // 若本地 DNS 监听地址变化则平滑重启监听器
+            {
+                let mut dns_guard = self.local_dns_task.lock().await;
+                let current_addr = dns_guard.as_ref().and_then(|(a, _)| *a);
+                if current_addr != new_config.global.dns_listen {
+                    if let Some((_, old_task)) = dns_guard.take() {
+                        old_task.stop().await;
+                    }
+                    *dns_guard = spawn_local_dns_task(
+                        &self.task_group,
+                        new_config.global.dns_listen,
+                        self.dns_resolver.clone(),
+                    );
+                }
+            }
+
+            // 2. 多虚拟网络按 root_pub 差量热收敛（未变更网络保持不断线）
+            let desired_map: HashMap<NetworkId, Config> = new_config
+                .networks
+                .iter()
+                .filter_map(|c| Some((c.root_pub?, c.clone())))
+                .collect();
+
+            let existing_snapshot: Vec<(NetworkId, Config)> = {
+                let guard = self.networks.lock().await;
+                guard
+                    .iter()
+                    .filter_map(|m| Some((m.config.root_pub?, (*m.config).clone())))
+                    .collect()
+            };
+
+            let mut to_stop = Vec::new();
+            let mut to_start = Vec::new();
+            for (id, old_cfg) in &existing_snapshot {
+                match desired_map.get(id) {
+                    None => to_stop.push(*id),
+                    Some(new_cfg) if !network_config_equiv(old_cfg, new_cfg) => {
+                        to_stop.push(*id);
+                        to_start.push(new_cfg.clone());
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (id, new_cfg) in &desired_map {
+                if !existing_snapshot.iter().any(|(old_id, _)| old_id == id) {
+                    to_start.push(new_cfg.clone());
+                }
+            }
+
+            *self.active_config.lock().await = new_config;
+
+            for id in to_stop {
+                self.stop_single_network(id).await;
+            }
+            for cfg in to_start {
+                self.start_single_network(cfg).await?;
+            }
+
+            self.reconcile_conflicts_once().await;
+            self.refresh_dialer_virtual_guard().await;
+            if rebind_control_now {
+                self.reconcile_control_listeners().await;
+            }
+            self.kernel_log.info("runtime configuration reloaded");
+            Ok(())
+        })
+    }
+
+    pub async fn list_networks(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        {
+            let guard = self.networks.lock().await;
+            for manager in guard.iter() {
+                let root_pub = manager
+                    .config
+                    .root_pub
+                    .map(|id| id.to_b64())
+                    .unwrap_or_default();
+                let net = manager.app_state.network.get();
+                let peers = manager.app_state.node_info_map.list();
+                let direct_count = peers
+                    .iter()
+                    .filter(|p| manager.app_state.route_table.p2p_num(&p.ip) > 0)
+                    .count();
+                out.push(json!({
+                    "name": manager.config.network_name,
+                    "root_pub": root_pub,
+                    "state": "up",
+                    "device_mode": format!("{:?}", manager.device_mode()).to_ascii_lowercase(),
+                    "virtual_ipv4": net.map(|n| n.ip.to_string()),
+                    "prefix_len": net.map(|n| n.prefix_len),
+                    "virtual_ipv6": net.and_then(|n| n.ipv6.map(|v| v.to_string())),
+                    "peers_total": peers.len(),
+                    "peers_direct": direct_count,
+                    "offer_capabilities": manager.config.offer_capabilities.names(),
+                    "accept_capabilities": manager.config.accept_capabilities.names(),
+                    "exported_subnets": manager.config.output.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        let disabled = self.active_config.lock().await.disabled_networks.clone();
+        for cfg in disabled {
+            out.push(json!({
+                "name": cfg.network_name,
+                "root_pub": cfg.root_pub.map(|id| id.to_b64()).unwrap_or_default(),
+                "state": "down",
+                "device_mode": format!("{:?}", cfg.device_mode).to_ascii_lowercase(),
+                "virtual_ipv4": cfg.ip.map(|v| v.ip().to_string()),
+                "prefix_len": cfg.ip.map(|v| v.prefix_len()),
+                "virtual_ipv6": cfg.ula_prefix.map(|v| v.to_string()),
+                "peers_total": 0,
+                "peers_direct": 0,
+                "offer_capabilities": cfg.offer_capabilities.names(),
+                "accept_capabilities": cfg.accept_capabilities.names(),
+                "exported_subnets": cfg.output.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            }));
+        }
+        out
+    }
+
+    pub async fn up_network(&self, name: &str) -> anyhow::Result<Value> {
+        let _op = self.op_lock.lock().await;
+        let normalized = normalize_network_name(name)?;
+        if self
+            .networks
+            .lock()
+            .await
+            .iter()
+            .any(|m| m.config.network_name.eq_ignore_ascii_case(&normalized))
+        {
+            return Ok(json!({ "name": normalized, "state": "up", "already_up": true }));
+        }
+        let mut cfg = {
+            let mut active = self.active_config.lock().await;
+            let pos = active
+                .disabled_networks
+                .iter()
+                .position(|c| c.network_name.eq_ignore_ascii_case(&normalized))
+                .ok_or_else(|| anyhow::anyhow!("未找到可拉起的离线网络 '{normalized}'"))?;
+            let cfg = active.disabled_networks.remove(pos);
+            active.networks.push(cfg.clone());
+            cfg
+        };
+        prepare_network_config(
+            &mut cfg,
+            &self.active_config.lock().await.global,
+            &self.id_path,
+            &self.gov_dir,
+            &self.node_keypair,
+        )?;
+        self.start_single_network(cfg).await?;
+        let l3_nets = self
+            .active_config
+            .lock()
+            .await
+            .networks
+            .iter()
+            .map(|n| n.network_name.clone())
+            .collect();
+        self.node_pool.set_l3_egress_networks(l3_nets);
+        self.reconcile_conflicts_once().await;
+        self.refresh_dialer_virtual_guard().await;
+        self.kernel_log
+            .info(format!("network '{normalized}' brought up"));
+        Ok(json!({ "name": normalized, "state": "up" }))
+    }
+
+    pub async fn down_network(&self, name: &str) -> anyhow::Result<Value> {
+        let _op = self.op_lock.lock().await;
+        let normalized = normalize_network_name(name)?;
+        let root_pub = {
+            let guard = self.networks.lock().await;
+            guard
+                .iter()
+                .find(|m| m.config.network_name.eq_ignore_ascii_case(&normalized))
+                .and_then(|m| m.config.root_pub)
+        };
+        let Some(root_pub) = root_pub else {
+            if self
+                .active_config
+                .lock()
+                .await
+                .disabled_networks
+                .iter()
+                .any(|c| c.network_name.eq_ignore_ascii_case(&normalized))
+            {
+                return Ok(json!({ "name": normalized, "state": "down", "already_down": true }));
+            }
+            bail!("未找到虚拟网络 '{normalized}'");
+        };
+
+        self.stop_single_network(root_pub).await;
+        {
+            let mut active = self.active_config.lock().await;
+            if let Some(pos) = active
+                .networks
+                .iter()
+                .position(|c| c.root_pub == Some(root_pub))
+            {
+                let moved = active.networks.remove(pos);
+                active.disabled_networks.push(moved);
+            }
+            let l3_nets = active
+                .networks
+                .iter()
+                .map(|n| n.network_name.clone())
+                .collect();
+            self.node_pool.set_l3_egress_networks(l3_nets);
+        }
+        self.reconcile_conflicts_once().await;
+        self.refresh_dialer_virtual_guard().await;
+        self.kernel_log
+            .info(format!("network '{normalized}' brought down"));
+        Ok(json!({ "name": normalized, "state": "down" }))
+    }
+
+    pub async fn peers_of(&self, name: &str) -> anyhow::Result<Vec<Value>> {
+        let normalized = normalize_network_name(name)?;
+        let guard = self.networks.lock().await;
+        let manager = guard
+            .iter()
+            .find(|m| m.config.network_name.eq_ignore_ascii_case(&normalized))
+            .ok_or_else(|| anyhow::anyhow!("未找到运行中的虚拟网络 '{normalized}'"))?;
+
+        let api = manager.vnt_api();
+        let peers = manager.app_state.node_info_map.list();
+        let mut out = Vec::with_capacity(peers.len());
+        for p in peers {
+            let direct = api.is_direct(&p.ip);
+            let rtt = api.get_rtt(&p.ip);
+            let loss = api.packet_loss_info(&p.ip).map(|l| l.loss_rate);
+            out.push(json!({
+                "name": p.name,
+                "node_pub": p.node_pub.to_b64(),
+                "virtual_ipv4": p.ip.to_string(),
+                "virtual_ipv6": p.ipv6.map(|v| v.to_string()),
+                "path": if direct { "p2p" } else { "relay" },
+                "rtt_ms": rtt,
+                "loss_rate": loss,
+                "offered_caps": p.offered_caps.names(),
+                "effective_caps": p.effective_caps.names(),
+                "advertised_subnets": p.advertised_subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn daemon_status(&self, rollback: &ControlRollbackManager) -> Value {
+        let cfg = self.active_config.lock().await.clone();
+        let rb: RollbackStatus = rollback.status();
+        let bound_ctrl = self.control_server.bound_addrs().await;
+        let nets = self.list_networks().await;
+        let up_count = nets
+            .iter()
+            .filter(|n| n.get("state").and_then(Value::as_str) == Some("up"))
+            .count();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "node_pub": self.node_keypair.public_id().to_b64(),
+            "device_name": cfg.global.device_name,
+            "uptime_sec": self.started_at.elapsed().as_secs(),
+            "active_profile": cfg.proxy.active_profile,
+            "proxy_enabled": cfg.proxy.proxy_enabled,
+            "networks_up": up_count,
+            "networks_total": nets.len(),
+            "p2p_listen_addrs": self.p2p_hub.listen_addrs().iter().map(|a| a.addr.to_string()).collect::<Vec<_>>(),
+            "control_listen_addrs": bound_ctrl.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "dns_listen": cfg.global.dns_listen.map(|a| a.to_string()),
+            "rollback": rb,
+        })
+    }
+
+    pub fn recent_connections(&self, limit: usize) -> Vec<ConnRecord> {
+        if let Ok(guard) = self.proxy_stack.try_lock()
+            && let Some(ps) = guard.as_ref()
+        {
+            return ps.recent_connections(limit);
+        }
+        Vec::new()
+    }
+
+    pub fn recent_logs(&self, limit: usize) -> Vec<Value> {
+        self.log_manager
+            .all_entries(limit)
+            .into_iter()
+            .map(|(source, entry)| {
+                json!({
+                    "source": source,
+                    "time": entry.time,
+                    "level": format!("{:?}", entry.level).to_ascii_lowercase(),
+                    "message": entry.message,
+                })
+            })
+            .collect()
+    }
+
+    pub fn list_nodes_json(&self) -> Vec<Value> {
+        self.node_pool
+            .list_nodes()
+            .into_iter()
+            .map(|(n, h)| {
+                json!({
+                    "name": n.name,
+                    "server": n.server,
+                    "port": n.port,
+                    "protocol": n.protocol.kind_str(),
+                    "transport": format!("{:?}", n.transport.kind).to_ascii_lowercase(),
+                    "tags": n.tags,
+                    "source": n.source_sub.map(|s| format!("sub:{s}")).unwrap_or_else(|| "config".into()),
+                    "latency_ms": h.ewma_latency_ms,
+                    "circuit_open": h.is_circuit_open(),
+                    "consecutive_failures": h.consecutive_failures,
+                    "last_error": h.last_error,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn test_nodes_json(
+        &self,
+        name: Option<&str>,
+        probe_url: &str,
+    ) -> anyhow::Result<Vec<Value>> {
+        let targets = self.node_pool.list_nodes();
+        let selected: Vec<_> = match name {
+            Some(n) => {
+                let found: Vec<_> = targets
+                    .into_iter()
+                    .filter(|(cfg, _)| cfg.name == n)
+                    .collect();
+                if found.is_empty() {
+                    bail!("未找到节点 '{n}'");
+                }
+                found
+            }
+            None => targets,
+        };
+        let mut out = Vec::with_capacity(selected.len());
+        for (node, _) in selected {
+            match self
+                .node_pool
+                .probe_l4_node(&node, probe_url, &self.dialer)
+                .await
+            {
+                Ok(ms) => out.push(json!({"name": node.name, "ok": true, "latency_ms": ms})),
+                Err(e) => {
+                    out.push(json!({"name": node.name, "ok": false, "error": format!("{e:#}")}))
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_groups_json(&self) -> Vec<Value> {
+        self.node_pool
+            .list_groups()
+            .into_iter()
+            .map(|(g, current, cands)| {
+                let members: Vec<String> = cands.into_iter().map(|c| c.id()).collect();
+                json!({
+                    "name": g.name,
+                    "strategy": format!("{:?}", g.strategy).to_ascii_lowercase(),
+                    "current": current,
+                    "members": members,
+                })
+            })
+            .collect()
+    }
+
+    pub fn select_group_member(&self, group: &str, member: &str) -> anyhow::Result<()> {
+        self.node_pool.pin_group_member(group, member)
+    }
+
+    pub async fn update_subscriptions_json(
+        &self,
+        name: Option<&str>,
+    ) -> anyhow::Result<Vec<Value>> {
+        let subs = self.active_config.lock().await.proxy.subscriptions.clone();
+        let targets: Vec<_> = match name {
+            Some(n) => {
+                let f: Vec<_> = subs.into_iter().filter(|s| s.name == n).collect();
+                if f.is_empty() {
+                    bail!("未找到订阅源 '{n}'");
+                }
+                f
+            }
+            None => subs,
+        };
+        let mut results = Vec::new();
+        for sub in targets {
+            let outcome = update_subscription(&sub, &self.cache_dir, &self.dialer).await?;
+            let valid: Vec<_> = outcome
+                .nodes
+                .into_iter()
+                .filter(|n| check_node_compiled_features(n).is_ok())
+                .collect();
+            let cnt = valid.len();
+            self.node_pool.remove_sub_nodes(&sub.name);
+            self.node_pool.upsert_nodes(valid);
+            results.push(json!({
+                "name": sub.name,
+                "format": outcome.format,
+                "nodes": cnt,
+                "skipped": outcome.skipped_count,
+            }));
+        }
+        Ok(results)
+    }
+
+    pub fn list_rules_json(&self) -> Value {
+        let (mode, default_act, items, providers) = self.rule_engine.snapshot();
+        let rule_list: Vec<Value> = items
+            .iter()
+            .map(|r| {
+                let (kind, value, action) = r.spec();
+                json!({ "type": kind, "value": value, "action": action })
+            })
+            .collect();
+        let prov_list: Vec<Value> = providers
+            .into_iter()
+            .map(|(name, (e, s, v4, v6))| {
+                json!({
+                    "name": name,
+                    "domains_exact": e,
+                    "domain_suffixes": s,
+                    "v4_cidrs": v4,
+                    "v6_cidrs": v6,
+                })
+            })
+            .collect();
+        json!({
+            "mode": format!("{mode:?}").to_ascii_lowercase(),
+            "default_action": default_act.as_str(),
+            "rules": rule_list,
+            "providers": prov_list,
+        })
+    }
+
+    pub fn evaluate_rule(&self, dest: &str, port: u16) -> Value {
+        let outcome = if let Ok(ip) = dest.parse::<IpAddr>() {
+            self.rule_engine.evaluate(None, Some(ip), port)
+        } else {
+            self.rule_engine.evaluate(Some(dest), None, port)
+        };
+        json!({
+            "target": dest,
+            "port": port,
+            "action": outcome.action.as_str(),
+            "matched_rule": outcome.matched_rule,
+            "layer0": outcome.is_layer0,
+        })
+    }
+
+    pub async fn update_rule_providers_json(
+        &self,
+        name: Option<&str>,
+    ) -> anyhow::Result<Vec<Value>> {
+        let providers = self.active_config.lock().await.proxy.rule_providers.clone();
+        let targets: Vec<_> = match name {
+            Some(n) => {
+                let f: Vec<_> = providers.into_iter().filter(|p| p.name == n).collect();
+                if f.is_empty() {
+                    bail!("未找到规则提供源 '{n}'");
+                }
+                f
+            }
+            None => providers,
+        };
+        let mut results = Vec::new();
+        for rp in targets {
+            let compiled = refresh_rule_provider(&rp, &self.cache_dir, &self.dialer).await?;
+            let (e, s, v4, v6) = compiled.stats();
+            self.rule_engine.set_provider(&rp.name, compiled);
+            results.push(json!({
+                "name": rp.name,
+                "domains_exact": e,
+                "domain_suffixes": s,
+                "v4_cidrs": v4,
+                "v6_cidrs": v6,
+            }));
+        }
+        Ok(results)
+    }
+
+    pub async fn dns_status_json(&self) -> Value {
+        let cfg = self.active_config.lock().await.clone();
+        let (v4_entries, v6_entries) = self.unified_dns.fakeip.stats();
+        let fake_cfg = self.unified_dns.fakeip.config();
+        let dir_cfg = self.unified_dns.direct.config();
+        json!({
+            "listen": cfg.global.dns_listen.map(|a| a.to_string()),
+            "hijack_tun_53": self.unified_dns.hijack_tun_53(),
+            "direct": {
+                "active_upstream": self.unified_dns.direct.active_upstream(),
+                "upstreams": dir_cfg.upstreams,
+                "cache_entries": self.unified_dns.direct.cache_len(),
+            },
+            "fakeip": {
+                "enabled": fake_cfg.enabled,
+                "ipv4_cidr": fake_cfg.ipv4_cidr.to_string(),
+                "ipv6_cidr": fake_cfg.ipv6_cidr.map(|v| v.to_string()),
+                "allocated_v4": v4_entries,
+                "allocated_v6": v6_entries,
+            },
+            "sniffing": {
+                "tls": cfg.proxy.sniff.tls,
+                "http": cfg.proxy.sniff.http,
+                "override_dest": cfg.proxy.sniff.override_dest,
+                "timeout_ms": cfg.proxy.sniff.timeout_ms,
+            }
+        })
+    }
+
+    pub async fn resolve_dns_json(&self, domain: &str, qtype: &str) -> anyhow::Result<Value> {
+        let qtype_code: u16 = match qtype.trim().to_ascii_uppercase().as_str() {
+            "A" | "1" => 1,
+            "AAAA" | "28" => 28,
+            "HTTPS" | "65" => 65,
+            "SVCB" | "64" => 64,
+            other => bail!("不支持的查询类型: {other}（支持 A / AAAA / HTTPS / SVCB）"),
+        };
+        let wire_q = build_simple_dns_query(domain, qtype_code);
+        let wire_resp = self
+            .dns_resolver
+            .resolve_wire_query(&wire_q)
+            .await
+            .context("DNS 引擎未产生响应")?;
+        let answers = crate::dns::summarize_wire_answers(&wire_resp).unwrap_or_default();
+        let rcode = wire_resp.get(3).map_or(0, |b| b & 0x0f);
+        Ok(json!({
+            "domain": domain,
+            "qtype": qtype.to_ascii_uppercase(),
+            "rcode": rcode,
+            "answers": answers,
+        }))
+    }
+
+    pub fn flush_dns(&self) {
+        self.unified_dns.flush();
+        self.kernel_log.info("DNS cache and FakeIP pool flushed");
+    }
+
+    pub async fn list_profiles_json(&self) -> Value {
+        let active = self.active_config.lock().await.proxy.active_profile.clone();
+        json!({ "active_profile": active })
     }
 
     fn spawn_background_coordinators(&self) {
@@ -425,7 +1102,8 @@ impl KernelHub {
             .collect()
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(&self) {
+        self.control_server.stop_all().await;
         let managers = {
             let mut guard = self.networks.lock().await;
             std::mem::take(&mut *guard)
@@ -441,6 +1119,192 @@ impl KernelHub {
         self.shared_tun.stop().await;
         self.task_group.stop_and_join().await;
     }
+}
+
+fn validate_kernel_config_static(
+    config: &mut KernelConfig,
+    id_path: &Path,
+    gov_dir: &Path,
+    node_keypair: &NodeKeypair,
+) -> anyhow::Result<()> {
+    for &addr in &config.global.control.listen {
+        validate_control_listen_addr(addr)?;
+    }
+    if !(5..=600).contains(&config.global.control.rollback_timeout_sec) {
+        bail!(
+            "[control].rollback_timeout_sec 必须在 5..=600 秒之间，当前为 {}",
+            config.global.control.rollback_timeout_sec
+        );
+    }
+
+    if let Some(mtu) = config.global.mtu
+        && !(MIN_MTU..=MAX_MTU).contains(&mtu)
+    {
+        bail!("global [tun].mtu must be between {MIN_MTU} and {MAX_MTU} (got {mtu})");
+    }
+
+    if config.networks.is_empty()
+        && config.disabled_networks.is_empty()
+        && !config.proxy.proxy_enabled
+    {
+        bail!("at least one [[networks]] or proxy node/subscription entry is required");
+    }
+
+    for node in &config.proxy.nodes {
+        check_node_compiled_features(node)?;
+    }
+
+    let mut seen_roots = HashSet::<NetworkId>::new();
+    for net in config
+        .networks
+        .iter_mut()
+        .chain(config.disabled_networks.iter_mut())
+    {
+        let root_pub = prepare_network_config(net, &config.global, id_path, gov_dir, node_keypair)?;
+        if !seen_roots.insert(root_pub) {
+            bail!("duplicate virtual network root_pub in kernel: {root_pub}");
+        }
+    }
+    Ok(())
+}
+
+fn prepare_network_config(
+    net: &mut Config,
+    global: &KernelGlobalConfig,
+    id_path: &Path,
+    gov_dir: &Path,
+    node_keypair: &NodeKeypair,
+) -> anyhow::Result<NetworkId> {
+    net.identity_file = Some(id_path.to_path_buf());
+    net.governance_dir = Some(gov_dir.to_path_buf());
+    if net.device_id.is_empty() {
+        net.device_id = if !global.device_id.is_empty() {
+            global.device_id.clone()
+        } else {
+            crate::utils::device_id::get_device_id()?
+        };
+    }
+    if net.device_name.is_empty() && !global.device_name.is_empty() {
+        net.device_name = global.device_name.clone();
+    }
+    net.outbound_interface = global.outbound_interface.clone();
+    net.event_script = global.event_script.clone();
+    net.tunnel_addr = global.tunnel_addr.clone();
+    net.udp_stun = global.udp_stun.clone();
+    net.tcp_stun = global.tcp_stun.clone();
+    if net.device_mode == DeviceMode::Tap {
+        if net.mtu.is_none() {
+            net.mtu = global.mtu;
+        }
+    } else {
+        net.mtu = global.mtu;
+        net.tun_name = None;
+    }
+    net.normalize()?;
+    let (root_pub, _, _) = net.resolve_identity(node_keypair)?;
+    net.check()?;
+    Ok(root_pub)
+}
+
+fn apply_proxy_materials(
+    config: &KernelConfig,
+    cache_dir: &Path,
+    rule_engine: &RuleEngine,
+    node_pool: &NodePool,
+) {
+    rule_engine.update_rules(
+        config.proxy.rules_mode,
+        config.proxy.default_rule_action.clone(),
+        config.proxy.rules.clone(),
+    );
+    rule_engine.load_cached_providers(&config.proxy.rule_providers, cache_dir);
+
+    let mut all_nodes = config.proxy.nodes.clone();
+    for sub in &config.proxy.subscriptions {
+        if let Some((cached_nodes, _meta)) = load_cached_subscription(cache_dir, &sub.name) {
+            for n in cached_nodes {
+                if check_node_compiled_features(&n).is_ok() {
+                    all_nodes.push(n);
+                }
+            }
+        }
+    }
+
+    let mut l0_hosts: Vec<String> = all_nodes.iter().map(|n| n.server.clone()).collect();
+    for up in &config.proxy.dns_direct.upstreams {
+        if let Some(rest) = up
+            .strip_prefix("https://")
+            .or_else(|| up.strip_prefix("tls://"))
+        {
+            let h = rest
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("");
+            if !h.is_empty() {
+                l0_hosts.push(h.to_string());
+            }
+        }
+    }
+    rule_engine.update_layer0_bypass(l0_hosts, [], []);
+
+    let l3_net_names: Vec<String> = config
+        .networks
+        .iter()
+        .map(|n| n.network_name.clone())
+        .collect();
+    node_pool.reload(all_nodes, config.proxy.groups.clone(), l3_net_names);
+}
+
+fn spawn_local_dns_task(
+    task_group: &TaskGroup,
+    dns_listen: Option<SocketAddr>,
+    resolver: LocalDnsResolver,
+) -> Option<(Option<SocketAddr>, SubTask)> {
+    let listen_addr = dns_listen?;
+    let task = task_group.spawn_restartable(async move {
+        if let Err(err) = run_local_dns_server(listen_addr, resolver).await {
+            log::error!("local DNS server stopped: {err:#}");
+        }
+    });
+    Some((Some(listen_addr), task))
+}
+
+fn network_config_equiv(a: &Config, b: &Config) -> bool {
+    a.network_name == b.network_name
+        && a.root_pub == b.root_pub
+        && a.network_psk == b.network_psk
+        && a.root_key_file == b.root_key_file
+        && a.invite == b.invite
+        && a.device_name == b.device_name
+        && a.tun_name == b.tun_name
+        && a.ip == b.ip
+        && a.ula_prefix == b.ula_prefix
+        && a.password == b.password
+        && a.mtu == b.mtu
+        && a.device_mode == b.device_mode
+        && a.peer_address == b.peer_address
+        && a.turn == b.turn
+        && a.punch_model == b.punch_model
+        && a.input == b.input
+        && a.output == b.output
+        && a.subnet_mapping == b.subnet_mapping
+        && a.port_mapping == b.port_mapping
+        && a.offer_capabilities == b.offer_capabilities
+        && a.accept_capabilities == b.accept_capabilities
+        && a.lan_hosts == b.lan_hosts
+        && a.private_dns_suffixes == b.private_dns_suffixes
+        && a.compress == b.compress
+        && a.rtx == b.rtx
+        && a.fec == b.fec
+        && a.no_punch == b.no_punch
+        && a.no_nat == b.no_nat
+        && a.no_broadcast == b.no_broadcast
+        && a.auto_sync_subnet == b.auto_sync_subnet
+        && a.allow_port_mapping == b.allow_port_mapping
+        && a.auto_conflict_nat == b.auto_conflict_nat
 }
 
 async fn reconcile_networks(

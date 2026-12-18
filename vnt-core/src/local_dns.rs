@@ -11,7 +11,7 @@ use anyhow::Context;
 use dns_parser::{Packet, QueryType, RData};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -169,6 +169,57 @@ impl LocalDnsResolver {
     pub fn remove_network(&self, id: &NetworkId) {
         self.networks.write().remove(id);
         self.bridges.write().remove(id);
+    }
+
+    /// 供 `-t / --target <NODE>` 跨网寻址使用：支持 `<device>`、`<device>.vnt` 或 `<device>.<net>.vnt`，
+    /// 多网络同名节点返回歧义错误并提示全限定名。
+    pub fn resolve_node_control_ip(&self, target: &str) -> anyhow::Result<IpAddr> {
+        let trimmed = target.trim().trim_end_matches('.');
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Ok(ip);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let prefix = lower.strip_suffix(".vnt").unwrap_or(&lower);
+        let labels: Vec<&str> = prefix.split('.').filter(|s| !s.is_empty()).collect();
+        let networks = self.networks.read();
+        let mut matches: Vec<(String, IpAddr)> = Vec::new();
+        match labels.as_slice() {
+            [device_label] => {
+                for entry in networks.values() {
+                    if let Some((v4, v6)) = lookup_host_in_network(entry, device_label)
+                        && let Some(ip) = v4.map(IpAddr::V4).or_else(|| v6.map(IpAddr::V6))
+                    {
+                        matches.push((entry.network_alias.clone(), ip));
+                    }
+                }
+                if matches.len() > 1 {
+                    let choices: Vec<String> = matches
+                        .iter()
+                        .map(|(net, _)| format!("{device_label}.{}.vnt", sanitize_dns_label(net)))
+                        .collect();
+                    anyhow::bail!(
+                        "目标 '{target}' 在多个虚拟网络中重名，请改用全限定名: {}",
+                        choices.join(" / ")
+                    );
+                }
+            }
+            [device_label, net_label] => {
+                for entry in networks.values() {
+                    if sanitize_dns_label(&entry.network_alias) == *net_label
+                        && let Some((v4, v6)) = lookup_host_in_network(entry, device_label)
+                        && let Some(ip) = v4.map(IpAddr::V4).or_else(|| v6.map(IpAddr::V6))
+                    {
+                        matches.push((entry.network_alias.clone(), ip));
+                    }
+                }
+            }
+            _ => {}
+        }
+        matches
+            .into_iter()
+            .map(|(_, ip)| ip)
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("未在本地活跃虚拟网络中找到节点 '{target}'"))
     }
 
     pub async fn resolve_wire_query(&self, raw: &[u8]) -> Option<Vec<u8>> {

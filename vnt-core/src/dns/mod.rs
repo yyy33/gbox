@@ -3,9 +3,10 @@ pub mod fakeip;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use self::direct::DirectDnsResolver;
-use self::fakeip::FakeIpPool;
+use self::direct::{DirectDnsConfig, DirectDnsResolver};
+use self::fakeip::{FakeIpConfig, FakeIpPool};
 use crate::rules::{RuleAction, RuleEngine};
 
 const FAKEIP_TTL_SECS: u32 = 2;
@@ -16,7 +17,7 @@ pub struct UnifiedDnsEngine {
     pub rules: RuleEngine,
     pub direct: DirectDnsResolver,
     pub fakeip: FakeIpPool,
-    pub hijack_tun_53: bool,
+    hijack_tun_53: Arc<AtomicBool>,
 }
 
 impl UnifiedDnsEngine {
@@ -30,8 +31,28 @@ impl UnifiedDnsEngine {
             rules,
             direct,
             fakeip,
-            hijack_tun_53,
+            hijack_tun_53: Arc::new(AtomicBool::new(hijack_tun_53)),
         }
+    }
+
+    pub fn hijack_tun_53(&self) -> bool {
+        self.hijack_tun_53.load(Ordering::Relaxed)
+    }
+
+    pub fn flush(&self) {
+        self.direct.flush_cache();
+        self.fakeip.flush();
+    }
+
+    pub fn reload_config(
+        &self,
+        direct_cfg: DirectDnsConfig,
+        fakeip_cfg: FakeIpConfig,
+        hijack_tun_53: bool,
+    ) {
+        self.direct.reload_config(direct_cfg);
+        self.fakeip.reload_config(fakeip_cfg);
+        self.hijack_tun_53.store(hijack_tun_53, Ordering::Relaxed);
     }
 
     /// 供 Layer 2/3 解析非 `.vnt` 且非 `private_dns_suffixes` 域名的统一入口。

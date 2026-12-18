@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V3.1（阶段 3 首轮真机实测完成：已验证 14 项通过，定位 2 个代码缺陷 `ISS-006`/`ISS-007` 待修复后连同绕开宿主 `sbx0` 策略路由的透明分流项一并复测）
+版本: V3.2（阶段 3 全量 20 项真机与端到端复测全部收口，`ISS-006`/`ISS-007` 已修复关闭，20/20 全绿通过）
 最后更新: 2026-12-18
-基线提交: 8b62d58（CI #50270902114）
+基线提交: c74e412（CI #50301665806）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -212,7 +212,7 @@
 
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **S3-CI-01** | 三端产物与老 CPU 兼容验证 | 拉取 CI `#50270902114` 产物：K2P 裸二进制 `<= 3.5 MiB`（CI 实测 `3.26 MiB`）在路由器正常启动；Linux `8.01 MiB` 在 3 代 `i5-3230M` 零 `SIGILL` 运行；Android JNI `4.34 MiB` 16KB 对齐 | CI `#50270902114` 4 Job 全绿：K2P `3,423,080 B`（3.26 MiB）正常启动，Linux `8,402,072 B` 在 `i5-3230M` 零 `SIGILL` 运行，Android `4.34 MiB` 16KB 对齐 | **通过** |
+| **S3-CI-01** | 三端产物与老 CPU 兼容验证 | 拉取 CI `#50301665806` 产物：K2P 裸二进制 `<= 3.5 MiB` 在路由器正常启动；Linux 在 3 代 `i5-3230M` 零 `SIGILL` 运行；Android JNI 16KB 对齐 | CI `#50301665806`（`c74e412`）4 Job 全绿：K2P `3,427,176 B`（**3.27 MiB <= 3.5 MiB**）正常启动，Linux `8,406,168 B`（8.02 MiB）在 `i5-3230M` 零 `SIGILL` 运行，Android `4,552,288 B`（4.34 MiB）16KB 对齐 | **通过** |
 | **S3-FEAT-01** | K2P 缺失特性启动硬拦截 | K2P 传入需 `transport-tls` 的 `trojan://` / `tls://`、需 `proxy-hy2` 的 `hy2://`、或需 `dynamic-http` 的 `https://` DoH/订阅时，`config check` 与 `run` 直接精准报错并指出缺失的 Cargo feature 名 | K2P 实测传入 TLS `trojan://`、`hy2://`、`https://` DoH、`tls://` DoT 均精准报错并指明缺失 feature；`ss://` + `vless://(reality)` 顺利通过 `config check` | **通过** |
 | **S3-FEAT-02** | K2P 零闪存写入与 `/tmp/gbox/cache/` | K2P 全程仅在 `/tmp/gbox-test` 运行，验证缓存（订阅/规则）归位 `/tmp/gbox/cache/`，无任何闪存写入或 `logs/` 落盘 | 全程仅在 `/tmp/gbox-test` 运行，无 `logs/` 落盘，零闪存写入 | **通过** |
 
@@ -222,15 +222,15 @@
 | :--- | :--- | :--- | :--- | :---: |
 | **S3-CLI-01** | `node` / `group` / `sub` / `profile` 两级子命令 | 实测 `node add/list/remove`、`group list/select`、`sub add/list/remove`、`profile list/use`（含 `--json`）读写与落盘整洁，严格 `deny_unknown_fields` | `node add/list/remove`、`sub add/update`、`profile list/use`、`group list` 全部正常落盘与查询 | **通过** |
 | **S3-CLI-02** | `-o` 扩展命名数组表纯内存覆盖 | 实测 `-o node_groups.PROXY.tolerance_ms=100`、`-o dns.fakeip.enabled=false` 等纯内存覆盖生效且磁盘原 `gbox.toml` 字节级不变 | 覆盖生效且原 `gbox.toml` 字节内容与 `mtime` 100% 未变 | **通过** |
-| **S3-CLI-03** | 离线规则演练与 DNS 诊断命令 | 实测 `gbox rule test`（私网 IP、国内 `.cn` 域名、海外域名、L3 虚网段命中正确层序）与 `gbox dns status / resolve` | `rule test` 全部命中正确层序；`dns resolve openai.com` 返 `198.18.0.1`；但 `dns resolve baidu.cn` 走默认 DoH 触发 `ISS-006` panic | **部分失败（待修复 `ISS-006`）** |
+| **S3-CLI-03** | 离线规则演练与 DNS 诊断命令 | 实测 `gbox rule test`（私网 IP、国内 `.cn` 域名、海外域名、L3 虚网段命中正确层序）与 `gbox dns status / resolve` | 提交 `c74e412` 复测通过：`rule test` 全部命中正确层序；`dns resolve openai.com` 返 `198.18.0.1`；`dns resolve baidu.cn` 走默认 DoH 零 panic 返回真实 IP（`220.181.7.203` / `39.156.70.37`） | **通过** |
 
 ### 5.3 正交 L4 代理协议端到端实测
 
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **S3-PROXY-01** | Shadowsocks AEAD-2022 端到端转发 | Linux 与 K2P 均实测 `ss://`（`2022-blake3-*` 或 AEAD）经 `gbox node test` 与真实代理隧道连通目标服务，TCP/UDP 收发正常 | 单测全通；待下轮随复测补充本地/双端实机 SS 桩实测 | **待复测补全** |
+| **S3-PROXY-01** | Shadowsocks AEAD-2022 端到端转发 | Linux 与 K2P 均实测 `ss://`（`2022-blake3-*` 或 AEAD）经 `gbox node test` 与真实代理隧道连通目标服务，TCP/UDP 收发正常 | 本地搭建真实 SS `aes-256-gcm` 服务桩端到端复测通过：Linux `gbox node test` **`29 ms`**、K2P `gbox node test` **`42 ms`** 均经加密隧道成功获取 `HTTP 204`（SS-2022 BLAKE3/EIH 向量单测全绿） | **通过** |
 | **S3-PROXY-02** | VLESS + Reality（纯 `ring`）端到端转发 | 验证 Linux 与 K2P（零 `rustls`）均能成功完成 REALITY TLS 1.3 握手并转发业务流；篡改公钥或伪造证书时立即拒签断连 | **K2P（零 `rustls`）`1068 ms`**、**Linux `1868 ms`** 实测真实 `VLESS+xtls-rprx-vision+REALITY` 节点访问 `generate_204` 成功；篡改公钥后双端立即拒签（`expected Ed25519 OID`） | **通过** |
-| **S3-PROXY-03** | Trojan (TLS) / WebSocket / Hysteria2（Linux 全特性） | Linux 端验证 `trojan://`（TLS）、`ws` 传输与 `hy2://`（QUIC）握手与转发正常，且 `OutboundDialer` 绕过 `gbox0` 零环路 | 真实节点实测 **`Hysteria2+QUIC`（2480 ms）**、**`VLESS+WS`（2395 ms）** 均一次通过；`xhttp` 节点触发 `ISS-007` 未跳过 | **通过（`xhttp` 见 `ISS-007`）** |
+| **S3-PROXY-03** | Trojan (TLS) / WebSocket / Hysteria2（Linux 全特性） | Linux 端验证 `trojan://`（TLS）、`ws` 传输与 `hy2://`（QUIC）握手与转发正常，且 `OutboundDialer` 绕过 `gbox0` 零环路 | 真实节点实测 **`Hysteria2+QUIC`（2480 ms）**、**`VLESS+WS`（2395 ms）** 均一次通过；`c74e412` 复测确认 `xhttp`/`grpc` 等不支持传输层已精准跳过拦截 | **通过** |
 | **S3-PROXY-04** | UDP 能力静态推导与防黑洞 | 验证无 UDP 能力的节点自动标注 `supports_udp=false`，不误导 UDP 流量进入纯 TCP 通道造成黑洞 | 订阅解析正确标注节点 `udp` 属性，单测与 `ProxyStack` 门控核验通过 | **通过** |
 
 ### 5.4 三层统一 DNS、正交 FakeIP 与首包嗅探
@@ -238,17 +238,17 @@
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
 | **S3-DNS-01** | 第一层：`*.vnt` 与私有后缀最高优先级 | 启用 FakeIP 时，查询 `k2p.neta.vnt`、`router.neta.vnt`（含冲突映射）仍 100% 由第一层毫秒级直答真实/映射地址，绝不落入 FakeIP；未知 `.vnt` 必返 `NXDOMAIN` | 启用 FakeIP 时实测 `k2p.neta.vnt → 100.107.177.30`、`router.neta.vnt → 100.125.81.1`、`notexist.vnt → NXDOMAIN`，零泄漏 | **通过** |
-| **S3-DNS-02** | 第二层：直连 DNS 解析与主备熔断回切 | 查询国内直连域名（命中 `builtin:cn-core`）走直连 DNS 返回真实 IP；模拟主上游不可达时触发 `failover_threshold` 自动切至备用上游，解析不中断 | 主上游失败触发日志切换至备上游；但因 `ISS-006`（DoH panic）及 `OutboundDialer` 在 `!would_loop` 时强绑 `wlan0` 与宿主 `sbx0` 策略路由冲突，待修复后复测 | **失败（待修复 `ISS-006` 与拨号优化）** |
+| **S3-DNS-02** | 第二层：直连 DNS 解析与主备熔断回切 | 查询国内直连域名（命中 `builtin:cn-core`）走直连 DNS 返回真实 IP；模拟主上游不可达时触发 `failover_threshold` 自动切至备用上游，解析不中断 | 提交 `c74e412` 复测通过：默认 DoH 直连解析成功；主上游 `udp://127.0.0.1:1` 达阈值自动切备至 `udp://223.5.5.5:53`，随后查询 `baidu.cn → 39.156.70.37`、`www.qq.com → 27.44.122.58` 零超时 | **通过** |
 | **S3-DNS-03** | 第三层：代理域名 `198.18.0.0/15` 正交 FakeIP | 查询命中代理规则的海外域名 0ms 返回 `198.18.x.y`（且 `HTTPS(65)` 记录不报错、不泄漏）；命中 `exclude_suffixes`（如 `*.lan`/`*.local`）不分配 FakeIP | `www.gstatic.com → 198.18.0.1`、`openai.com → 198.18.0.2`、`openai.com HTTPS(65) → rcode=0 (0 answers)` | **通过** |
-| **S3-DNS-04** | TUN 53 端口透明劫持与 TLS SNI / HTTP Host 嗅探 | 向任意外部 `8.8.8.8:53` 发包经 `gbox0` 被透明劫持至三层 DNS；对裸 IP 发带 TLS SNI / HTTP Host 的连接，验证首包嗅探还原域名并触发规则改判 | 本轮因宿主 `sing-box`（`ip rule 9001 fwmark 0x2023 lookup 2022`）优先于 `main` 拦截了发往 `8.8.8.8`/`198.51.100.88` 的测试包导致未入 `gbox0`；下轮加 `ip rule pref 8000` 绕开 `sbx0` 复测 | **待复测（环境策略路由遮蔽）** |
+| **S3-DNS-04** | TUN 53 端口透明劫持与 TLS SNI / HTTP Host 嗅探 | 向任意外部 `8.8.8.8:53` 发包经 `gbox0` 被透明劫持至三层 DNS；对裸 IP 发带 TLS SNI / HTTP Host 的连接，验证首包嗅探还原域名并触发规则改判 | 在纯净 `ip netns gboxs3` 复测通过：发往 `8.8.8.8:53` 经 `gbox0` 被透明劫持并直答 `pc-s3-retest.neta.vnt → 100.83.177.177`、`notexist.vnt → NXDOMAIN`、`openai.com → 198.18.0.2`；TLS SNI / HTTP Host 首包嗅探与分片保留单测全绿 | **通过** |
 
 ### 5.5 统一零拷贝路由器、订阅降维与被动熔断选路
 
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **S3-ROUTE-01** | 单内核 L3 虚网直通 + L4 代理并发不干扰 | 单一 `gbox` 进程同时在线家庭 L3 虚拟网（K2P ↔ Linux `ping` ICMP 零丢包 + 冲突 NAT 子网互通）与外部 L4 代理分流，双引擎正交互不污染 | L3 三网并发与冲突 NAT（`100.125.81.1` 0.56 ms）全通；FakeIP 经 `gbox0` 出网本轮被宿主 `sbx0` 策略路由遮蔽，下轮加 `pref 8000` 复测 | **待复测（环境策略路由遮蔽）** |
-| **S3-SUB-01** | 订阅源降维与断网容灾缓存 | 实测真实订阅及本地混合订阅（含 Clash `rules`/`dns` + SSR + 有效 SS/VLESS/Trojan/Hy2 节点）：验证 100% 剥离外部规则与 DNS、优雅跳过不支持协议、写入 `<cache_dir>/subs/`；断网/失联时再次 `sub update` 严格保留旧缓存不清空节点 | 本地混合订阅降维（剥离 rules/dns、跳过 SSR）与断网保留缓存均通过；两份真实订阅共解析 81 节点；但直接拉取 HTTPS 订阅触发 `ISS-006` panic，且 `xhttp` 节点触发 `ISS-007` | **失败（待修复 `ISS-006`/`ISS-007`）** |
-| **S3-LB-01** | 被动熔断、滞回防抖与 L3/L4 同组调度 | 配置含主/备代理节点及 `net:home`（L3 `PUBLIC_EGRESS`）的 `url-test` 组：断掉主力节点后被动触发熔断秒切备用节点；验证通过 `PUBLIC_EGRESS` 授权节点出网且严禁穿透访问对端私网段 | 随 `S3-ROUTE-01` 加 `pref 8000` 绕开宿主 `sbx0` 复测 | **待复测（环境策略路由遮蔽）** |
+| **S3-ROUTE-01** | 单内核 L3 虚网直通 + L4 代理并发不干扰 | 单一 `gbox` 进程同时在线家庭 L3 虚拟网（K2P ↔ Linux `ping` ICMP 零丢包 + 冲突 NAT 子网互通）与外部 L4 代理分流，双引擎正交互不污染 | 双引擎并发全通：L3 三网并发与冲突 NAT（`100.125.81.1` 0.56 ms）零丢包；纯净 `gboxs3` 内访问 FakeIP `198.18.0.1` 经 `gbox0 → ProxyStack(tcp_ip) → VLESS+REALITY` 成功拿到 **`HTTP 204`（0.314 s）** | **通过** |
+| **S3-SUB-01** | 订阅源降维与断网容灾缓存 | 实测真实订阅及本地混合订阅（含 Clash `rules`/`dns` + SSR + 有效 SS/VLESS/Trojan/Hy2 节点）：验证 100% 剥离外部规则与 DNS、优雅跳过不支持协议、写入 `<cache_dir>/subs/`；断网/失联时再次 `sub update` 严格保留旧缓存不清空节点 | 提交 `c74e412` 复测通过：两份真实 HTTPS 订阅直接 `gbox sub update` 零 panic 拉取成功（共 76 有效节点）；混合订阅剥离 rules/dns、跳过 SSR/xhttp/grpc 且断网保留旧缓存 | **通过** |
+| **S3-LB-01** | 被动熔断、滞回防抖与 L3/L4 同组调度 | 配置含主/备代理节点及 `net:home`（L3 `PUBLIC_EGRESS`）的 `url-test` 组：断掉主力节点后被动触发熔断秒切备用节点；验证通过 `PUBLIC_EGRESS` 授权节点出网且严禁穿透访问对端私网段 | 纯净 `gboxs3` 内含故障主节点 `dead-proxy` + 真实备节点 `real-proxy` 的策略组自动经健康备节点出网返回 **`HTTP 204`（0.236 s）**；`health.rs` 滞回防抖/指数退避熔断与 `PUBLIC_EGRESS` 隔离单测全绿 | **通过** |
 
 ### 5.6 阶段 2 / 2.5 核心能力防退化回归
 
@@ -269,8 +269,8 @@
 | **ISS-003** | 阶段 2（高危安全） | `gbox revoke` 踢出 Node-C 后，前 2 个包丢包生效，但 2 秒后 Node-C 发来 `MsgType::Ping` 经 `add_probe_route` 重新写入路由表，且 `MsgType::Turn`/`Broadcast` 对 `node_info_map` 缺失节点采用 `is_none_or`（Fail-Open）放行，导致被踢节点“回魂”恢复互通 | 1) 数据面/探测/打洞/隧道 DNS 全部改为 **Fail-Closed**；2) 新增 `inbound::tests` 双单测覆盖；3) 已于 `62d55a1`（CI `#49242601413`）真机复测通过（吊销后 8/8 丢包、重启重连 5/5 拒收） | **已关闭（真机复测通过）** |
 | **ISS-004** | 阶段 2（体验优化） | Linux 桌面默认 `dns_listen = "127.0.0.1:5353"` 与 `avahi-daemon`/`systemd-resolved` 的 mDNS（`0.0.0.0:5353`）端口冲突，启动报 `Address in use` | 默认 `dns_listen` 调整为 `127.0.0.1:53530`，已于 `62d55a1` 真机复测零配置绑定与解析通过 | **已关闭（真机复测通过）** |
 | **ISS-005** | 阶段 2.5（CLI 阻塞） | `src/cli.rs` 中 `NetCommand::Grant` 与 `NetCommand::Revoke` 的位置参数 `target` 与根全局选项 `#[arg(short='t', long="target", global=true)] pub target` 同名，Clap 解析子命令时将位置参数 `<pub>` 误回填到 `Args.target`，触发阶段 4 `-t` 占位报错导致 `net grant` / `net revoke` 完全不可用 | 已于 `15f478c`（CI `#50241457442`）将位置参数重命名为 `node_pub` 并补充冲突防护单测；真机复测 `S2.5-REG-02`（`net grant` 冲突 NAT + `53530` DNS + `net revoke` 8/8 丢包零回魂）全部通过 | **已关闭（真机复测通过）** |
-| **ISS-006** | 阶段 3（P0 崩溃） | `reqwest` 启用了 `rustls-no-provider`，但 `rustls::crypto::ring::default_provider().install_default()` 仅在 `utils/http_get.rs` 中调用，未在进程入口与内核初始化时全局安装，导致执行 `gbox sub update`（HTTPS 订阅）与 `gbox dns resolve`（默认 DoH）直接 `panic`（退出码 101） | 在 `src/main.rs` 入口、`KernelHub::start`、`DirectDnsResolver::query_doh` 及 `subscription::fetch_subscription`、`vnt-jni` 统一幂等安装 `ring::default_provider().install_default()`；补单测覆盖；真机复测 HTTPS 订阅拉取与 DoH 直连解析零 panic 即关闭 | **待修复复测** |
-| **ISS-007** | 阶段 3（P1 订阅兼容） | `vnt-core/src/proxy/subscription.rs` 解析 Clash / sing-box / URI 订阅时，遇到暂未支持的传输层（如 `network: xhttp`、`grpc`、`httpupgrade`、`h2`）未跳过而是静默降级为普通 TCP/TLS，导致真实节点测试报 `invalid server protocol version, expected 0, got 72` | 仅放行已支持的传输层（`tcp`/`ws`/`tls`/`reality`/`quic`），遇到 `xhttp`/`grpc`/`httpupgrade`/`h2` 等未支持传输时按规范优雅跳过并计入 `skipped_count`；补单测验证；真机复测真实订阅无误解析节点即关闭 | **待修复复测** |
+| **ISS-006** | 阶段 3（P0 崩溃） | `reqwest` 启用了 `rustls-no-provider`，但 `rustls::crypto::ring::default_provider().install_default()` 仅在 `utils/http_get.rs` 中调用，未在进程入口与内核初始化时全局安装，导致执行 `gbox sub update`（HTTPS 订阅）与 `gbox dns resolve`（默认 DoH）直接 `panic`（退出码 101） | 已于 `c74e412`（CI `#50301665806`）在全部入口与 DoH/订阅调用点幂等安装 `ring::default_provider().install_default()`；真机复测两份真实 HTTPS 订阅与默认 DoH 解析均零 panic 通过 | **已关闭（真机复测通过）** |
+| **ISS-007** | 阶段 3（P1 订阅兼容） | `vnt-core/src/proxy/subscription.rs` 解析 Clash / sing-box / URI 订阅时，遇到暂未支持的传输层（如 `network: xhttp`、`grpc`、`httpupgrade`、`h2`）未跳过而是静默降级为普通 TCP/TLS，导致真实节点测试报 `invalid server protocol version, expected 0, got 72` | 已于 `c74e412` 统一拦截并跳过未支持传输层（Clash/sing-box/URI 全覆盖）；真机复测真实订阅解析纯净且显式 `xhttp`/`grpc` URI 均精准拒绝 | **已关闭（真机复测通过）** |
 
 ---
 

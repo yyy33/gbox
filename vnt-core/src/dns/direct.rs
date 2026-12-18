@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dns_parser::Packet;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::proxy::dialer::OutboundDialer;
@@ -52,7 +52,7 @@ struct FailoverState {
 /// Layer 2 直连加密 DNS 解析器：DoH / DoT / UDP 容灾 + 失败计数切备 + 空闲零功耗恢复探测。
 #[derive(Clone)]
 pub struct DirectDnsResolver {
-    cfg: DirectDnsConfig,
+    cfg: Arc<RwLock<DirectDnsConfig>>,
     dialer: OutboundDialer,
     state: Arc<Mutex<FailoverState>>,
     cache: Arc<Mutex<HashMap<(String, u16), DnsCacheEntry>>>,
@@ -61,7 +61,7 @@ pub struct DirectDnsResolver {
 impl DirectDnsResolver {
     pub fn new(cfg: DirectDnsConfig, dialer: OutboundDialer) -> Self {
         Self {
-            cfg,
+            cfg: Arc::new(RwLock::new(cfg)),
             dialer,
             state: Arc::new(Mutex::new(FailoverState {
                 active_idx: 0,
@@ -74,12 +74,34 @@ impl DirectDnsResolver {
 
     pub fn active_upstream(&self) -> Option<String> {
         let idx = self.state.lock().active_idx;
-        self.cfg.upstreams.get(idx).cloned()
+        self.cfg.read().upstreams.get(idx).cloned()
+    }
+
+    pub fn config(&self) -> DirectDnsConfig {
+        self.cfg.read().clone()
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().len()
+    }
+
+    pub fn flush_cache(&self) {
+        self.cache.lock().clear();
+    }
+
+    pub fn reload_config(&self, cfg: DirectDnsConfig) {
+        *self.cfg.write() = cfg;
+        self.cache.lock().clear();
+        let mut st = self.state.lock();
+        st.active_idx = 0;
+        st.consecutive_failures = 0;
+        st.last_switch_or_probe = Instant::now();
     }
 
     /// 执行直连 DNS 解析：先查 TTL 缓存，再向当前活跃上游（故障自动切备，超时周期尝试恢复主用）发起查询。
     pub async fn resolve(&self, wire_query: &[u8]) -> io::Result<Vec<u8>> {
-        if self.cfg.upstreams.is_empty() {
+        let cfg = self.cfg.read().clone();
+        if cfg.upstreams.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no direct DNS upstreams configured",
@@ -104,9 +126,8 @@ impl DirectDnsResolver {
         let (start_idx, should_probe_primary) = {
             let mut st = self.state.lock();
             let probe = if st.active_idx > 0
-                && self.cfg.recovery_probe_sec > 0
-                && st.last_switch_or_probe.elapsed()
-                    >= Duration::from_secs(self.cfg.recovery_probe_sec)
+                && cfg.recovery_probe_sec > 0
+                && st.last_switch_or_probe.elapsed() >= Duration::from_secs(cfg.recovery_probe_sec)
             {
                 st.last_switch_or_probe = Instant::now();
                 true
@@ -118,7 +139,7 @@ impl DirectDnsResolver {
 
         // 到达恢复周期时尝试探测主上游（active_idx == 0）
         if should_probe_primary
-            && let Some(primary) = self.cfg.upstreams.first()
+            && let Some(primary) = cfg.upstreams.first()
             && let Ok(resp) = self.query_one(primary, wire_query).await
         {
             let mut st = self.state.lock();
@@ -128,11 +149,11 @@ impl DirectDnsResolver {
             return Ok(resp);
         }
 
-        let len = self.cfg.upstreams.len();
+        let len = cfg.upstreams.len();
         let mut last_err = None;
         for step in 0..len {
             let idx = (start_idx + step) % len;
-            let url = &self.cfg.upstreams[idx];
+            let url = &cfg.upstreams[idx];
             match self.query_one(url, wire_query).await {
                 Ok(resp) => {
                     if step == 0 {
@@ -146,15 +167,14 @@ impl DirectDnsResolver {
                     if step == 0 {
                         let mut st = self.state.lock();
                         st.consecutive_failures += 1;
-                        if st.consecutive_failures >= self.cfg.failover_threshold.max(1) && len > 1
-                        {
+                        if st.consecutive_failures >= cfg.failover_threshold.max(1) && len > 1 {
                             st.active_idx = (st.active_idx + 1) % len;
                             st.consecutive_failures = 0;
                             st.last_switch_or_probe = Instant::now();
                             log::warn!(
                                 "Direct DNS primary '{}' reached failure threshold; switched active upstream to '{}'",
                                 url,
-                                self.cfg.upstreams[st.active_idx]
+                                cfg.upstreams[st.active_idx]
                             );
                         }
                     }
@@ -186,7 +206,7 @@ impl DirectDnsResolver {
     }
 
     async fn query_one(&self, upstream: &str, wire_query: &[u8]) -> io::Result<Vec<u8>> {
-        let timeout = Duration::from_millis(self.cfg.timeout_ms.max(200));
+        let timeout = Duration::from_millis(self.cfg.read().timeout_ms.max(200));
         tokio::time::timeout(timeout, self.query_one_inner(upstream, wire_query))
             .await
             .map_err(|_| {
@@ -283,8 +303,9 @@ impl DirectDnsResolver {
             let host_port = without.split('/').next().unwrap_or("");
             let (host, port) = split_host_port_default(host_port, 443);
             let resolved = self.dialer.resolve_host(host, port).await?;
+            let timeout_ms = self.cfg.read().timeout_ms.max(200);
             let builder = reqwest::Client::builder()
-                .timeout(Duration::from_millis(self.cfg.timeout_ms.max(200)))
+                .timeout(Duration::from_millis(timeout_ms))
                 .resolve(host, resolved[0]);
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let builder = if let Some(iface) = self.dialer.explicit_interface_name() {

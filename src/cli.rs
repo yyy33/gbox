@@ -19,7 +19,7 @@ pub struct Args {
     #[arg(short = 'o', long = "override", global = true, value_name = "PATH=VAL")]
     pub overrides: Vec<String>,
 
-    /// 跨虚拟内网远程操控目标（占位，将在阶段 4 开放）
+    /// 跨虚拟内网远程操控目标（省略操控本机；支持节点名 / *.vnt / 虚拟 IP[:PORT]）
     #[arg(
         short = 't',
         long = "target",
@@ -40,7 +40,7 @@ pub struct Args {
 pub enum Command {
     /// 前台启动单内核多虚拟网络守护进程（不传子命令默认执行）
     Run,
-    /// 配置文件生命周期管理（init / check / show）
+    /// 配置文件生命周期管理（init / check / show / push / confirm / rollback）
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -50,7 +50,7 @@ pub enum Command {
         #[command(subcommand)]
         action: KeyCommand,
     },
-    /// 无服务器虚拟网络创建、邀请、入网与去中心化治理（create / invite / join / grant / revoke）
+    /// 无服务器虚拟网络创建、邀请、入网、治理与运行时启停（create / invite / join / grant / revoke / list / up / down / peers）
     Net {
         #[command(subcommand)]
         action: NetCommand,
@@ -70,12 +70,12 @@ pub enum Command {
         #[command(subcommand)]
         action: SubCommand,
     },
-    /// 两级规则匹配诊断与 .grs 外置规则集更新（test / update）
+    /// 规则列表、命中测试与 .grs 外置规则集更新（list / test / update）
     Rule {
         #[command(subcommand)]
         action: RuleCommand,
     },
-    /// 三层统一 DNS / FakeIP 状态查看与解析诊断（status / resolve）
+    /// 三层统一 DNS / FakeIP 状态查看、解析诊断与缓存清理（status / resolve / flush）
     Dns {
         #[command(subcommand)]
         action: DnsCommand,
@@ -84,6 +84,11 @@ pub enum Command {
     Profile {
         #[command(subcommand)]
         action: ProfileCommand,
+    },
+    /// 运行时守护进程可观测性与诊断（status / conn / log）
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
     },
 }
 
@@ -125,6 +130,8 @@ pub enum SubCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum RuleCommand {
+    /// 查看当前生效规则模式、规则明细与已加载 .grs 规则库统计
+    List,
     /// 对域名或 IP 执行四级层序规则判定演练
     Test {
         #[arg(value_name = "HOST_OR_IP")]
@@ -146,6 +153,8 @@ pub enum DnsCommand {
         #[arg(default_value = "A")]
         qtype: String,
     },
+    /// 清空直连 DNS 缓存与 FakeIP 分配表
+    Flush,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -157,6 +166,22 @@ pub enum ProfileCommand {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum DaemonCommand {
+    /// 查看守护进程运行时概览、监听端口与防变砖倒计时状态
+    Status,
+    /// 查看代理层近期连接分流流表
+    Conn {
+        #[arg(default_value_t = 32)]
+        limit: usize,
+    },
+    /// 查看守护进程内存环形日志与实例日志
+    Log {
+        #[arg(default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum ConfigCommand {
     /// 在目标配置路径生成初始 gbox.toml 模板（若文件已存在则拒绝覆盖）
     Init,
@@ -164,6 +189,12 @@ pub enum ConfigCommand {
     Check,
     /// 打印合并默认值与 -o 覆盖后的最终生效配置（绝不修改磁盘原文件）
     Show,
+    /// 推送新 gbox.toml 至本机或 -t 远端守护进程，热重载生效并启动 30s 自动回滚保护
+    Push { file: std::path::PathBuf },
+    /// 在倒计时内确认推送配置生效并永久原子落盘，取消自动回滚
+    Confirm,
+    /// 立即回滚待确认的配置变更并恢复上一份正常配置
+    Rollback,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -213,6 +244,14 @@ pub enum NetCommand {
         /// 可选吊销原因
         reason: Option<String>,
     },
+    /// 列出运行时全部分配的虚拟网络状态（本机或 -t 远端）
+    List,
+    /// 在运行中守护进程动态拉起指定虚拟网络
+    Up { name: String },
+    /// 在运行中守护进程下线指定虚拟网络并释放其虚网监听
+    Down { name: String },
+    /// 查看指定虚拟网络的在线节点、P2P/Relay 路径、暴露子网与有效能力
+    Peers { name: String },
 }
 
 #[cfg(test)]
@@ -452,6 +491,62 @@ mod tests {
         for (argv, verify) in cases {
             let parsed = Args::try_parse_from(argv).expect("stage 3 subcommand should parse");
             verify(&parsed);
+        }
+    }
+
+    #[test]
+    fn parses_stage4_control_and_daemon_commands_with_remote_target() {
+        let push = Args::try_parse_from([
+            "gbox",
+            "-t",
+            "k2p-home.home.vnt",
+            "config",
+            "push",
+            "/tmp/new.toml",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(push.target.as_deref(), Some("k2p-home.home.vnt"));
+        assert!(push.json);
+        assert!(matches!(
+            push.command,
+            Some(Command::Config {
+                action: ConfigCommand::Push { .. }
+            })
+        ));
+
+        let confirm =
+            Args::try_parse_from(["gbox", "-t", "100.64.10.2", "config", "confirm"]).unwrap();
+        assert_eq!(confirm.target.as_deref(), Some("100.64.10.2"));
+        assert!(matches!(
+            confirm.command,
+            Some(Command::Config {
+                action: ConfigCommand::Confirm
+            })
+        ));
+
+        let rb = Args::try_parse_from(["gbox", "config", "rollback"]).unwrap();
+        assert!(rb.target.is_none());
+        assert!(matches!(
+            rb.command,
+            Some(Command::Config {
+                action: ConfigCommand::Rollback
+            })
+        ));
+
+        for (argv, check) in [
+            (&["gbox", "net", "list"][..], true),
+            (&["gbox", "-t", "router", "net", "up", "home"][..], false),
+            (&["gbox", "-t", "router", "net", "down", "home"][..], false),
+            (&["gbox", "-t", "router", "net", "peers", "home"][..], false),
+            (&["gbox", "daemon", "status"][..], true),
+            (&["gbox", "daemon", "conn", "20"][..], true),
+            (&["gbox", "-t", "router", "daemon", "log", "100"][..], false),
+            (&["gbox", "rule", "list"][..], true),
+            (&["gbox", "dns", "flush"][..], true),
+        ] {
+            let parsed = Args::try_parse_from(argv).expect("stage 4 subcommand should parse");
+            assert_eq!(parsed.target.is_none(), check);
         }
     }
 }

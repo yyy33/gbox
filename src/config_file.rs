@@ -7,14 +7,15 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use vnt_core::capabilities::CapabilitySet;
 use vnt_core::context::config::{
-    Config, DEFAULT_DNS_LISTEN, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig,
+    Config, ControlConfig, DEFAULT_CONTROL_LISTEN, DEFAULT_CONTROL_ROLLBACK_TIMEOUT_SEC,
+    DEFAULT_DNS_LISTEN, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig,
     KernelGlobalConfig, KernelProxyConfig, LogLevel, MAX_MTU, MIN_MTU, PeerAddress, PunchRule,
-    TurnRule, VirtualIp,
+    TurnRule, VirtualIp, validate_control_listen_addr,
 };
 use vnt_core::dns::direct::DirectDnsConfig;
 use vnt_core::dns::fakeip::FakeIpConfig;
 use vnt_core::identity::{
-    InvitePayload, NetworkId, NetworkRootFile, decode_psk, normalize_network_name,
+    InvitePayload, NetworkId, NetworkRootFile, NodePublicId, decode_psk, normalize_network_name,
 };
 use vnt_core::nat::{NetInput, SubnetMapping};
 use vnt_core::port_mapping::PortMapping;
@@ -37,6 +38,8 @@ pub struct GboxFileConfig {
     pub active_profile: Option<String>,
     #[serde(default)]
     pub device: DeviceSection,
+    #[serde(default, skip_serializing_if = "ControlSection::is_empty")]
+    pub control: ControlSection,
     #[serde(default)]
     pub tun: TunSection,
     #[serde(default)]
@@ -69,6 +72,24 @@ pub struct DeviceSection {
     pub outbound_interface: Option<String>,
     pub event_script: Option<String>,
     pub log_level: Option<LogLevel>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlSection {
+    pub enabled: Option<bool>,
+    pub listen: Option<Vec<SocketAddr>>,
+    pub admin_peers: Option<Vec<String>>,
+    pub rollback_timeout_sec: Option<u64>,
+}
+
+impl ControlSection {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.listen.is_none()
+            && self.admin_peers.is_none()
+            && self.rollback_timeout_sec.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -426,6 +447,7 @@ pub fn resolve_and_validate(
 ) -> anyhow::Result<ResolvedConfig> {
     let global = build_global_config(
         &file.device,
+        &file.control,
         &file.tun,
         &file.p2p,
         &file.dns,
@@ -437,6 +459,7 @@ pub fn resolve_and_validate(
     let mut seen_roots = HashSet::new();
     let mut all_networks = Vec::with_capacity(file.networks.len());
     let mut active_configs = Vec::new();
+    let mut disabled_configs = Vec::new();
 
     for section in &file.networks {
         let normalized_name = normalize_network_name(&section.name)?;
@@ -456,6 +479,8 @@ pub fn resolve_and_validate(
         }
         if mat.enabled.unwrap_or(true) {
             active_configs.push(cfg);
+        } else {
+            disabled_configs.push(cfg);
         }
         all_networks.push(mat);
     }
@@ -469,6 +494,7 @@ pub fn resolve_and_validate(
         kernel_config: KernelConfig {
             global,
             networks: active_configs,
+            disabled_networks: disabled_configs,
             proxy,
         },
         all_networks,
@@ -780,6 +806,7 @@ fn build_kernel_proxy_config(
 
 fn build_global_config(
     device: &DeviceSection,
+    control: &ControlSection,
     tun: &TunSection,
     p2p: &P2pSection,
     dns: &DnsSection,
@@ -840,6 +867,36 @@ fn build_global_config(
         Some(raw) => parse_dns_listen(raw)?,
     };
 
+    let ctrl_enabled = control.enabled.unwrap_or(true);
+    let ctrl_listen = control.listen.clone().unwrap_or_else(|| {
+        vec![
+            DEFAULT_CONTROL_LISTEN
+                .parse()
+                .expect("valid default control listen"),
+        ]
+    });
+    if ctrl_enabled && ctrl_listen.is_empty() {
+        bail!("[control].listen 在 enabled=true 时不能为空");
+    }
+    for &addr in &ctrl_listen {
+        validate_control_listen_addr(addr)?;
+    }
+    let mut admin_peers = Vec::new();
+    for raw_pub in control.admin_peers.as_deref().unwrap_or(&[]) {
+        admin_peers.push(
+            NodePublicId::from_hex_or_b64(raw_pub)
+                .with_context(|| format!("无效的 [control].admin_peers 公钥: '{raw_pub}'"))?,
+        );
+    }
+    let rollback_timeout_sec = control
+        .rollback_timeout_sec
+        .unwrap_or(DEFAULT_CONTROL_ROLLBACK_TIMEOUT_SEC);
+    if !(5..=600).contains(&rollback_timeout_sec) {
+        bail!(
+            "[control].rollback_timeout_sec 必须在 5..=600 秒之间，当前为 {rollback_timeout_sec}"
+        );
+    }
+
     Ok(KernelGlobalConfig {
         device_name,
         device_id,
@@ -854,6 +911,12 @@ fn build_global_config(
         udp_stun: normalize_stun_servers(p2p.udp_stun.clone().unwrap_or_default()),
         tcp_stun: normalize_stun_servers(p2p.tcp_stun.clone().unwrap_or_default()),
         dns_listen,
+        control: ControlConfig {
+            enabled: ctrl_enabled,
+            listen: ctrl_listen,
+            admin_peers,
+            rollback_timeout_sec,
+        },
     })
 }
 
@@ -966,6 +1029,19 @@ fn materialize_file_config(
             outbound_interface: global.outbound_interface.clone(),
             event_script: global.event_script.clone(),
             log_level: Some(global.log_level),
+        },
+        control: ControlSection {
+            enabled: Some(global.control.enabled),
+            listen: Some(global.control.listen.clone()),
+            admin_peers: Some(
+                global
+                    .control
+                    .admin_peers
+                    .iter()
+                    .map(|id| id.to_b64())
+                    .collect(),
+            ),
+            rollback_timeout_sec: Some(global.control.rollback_timeout_sec),
         },
         tun: TunSection {
             name: global.tun_name.clone(),
@@ -1247,6 +1323,12 @@ pub fn default_template_toml() -> String {
 # event_script = "./on_up.sh"     # 可选网卡就绪回调脚本
 log_level = "info"                # trace | debug | info | warn | error
 
+[control]
+enabled = true
+listen = ["127.0.0.1:53531"]      # 默认仅回环与已激活虚网 IP，严禁 0.0.0.0 / :: / 公网 IP
+# admin_peers = ["base64url-of-remote-admin-node-pub"]
+rollback_timeout_sec = 30
+
 [tun]
 name = "{tun_name}"
 mtu = {mtu}
@@ -1329,6 +1411,112 @@ pub fn load_editable_file_config(conf_path: &Path) -> anyhow::Result<GboxFileCon
         .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))?;
     val.try_into::<GboxFileConfig>()
         .with_context(|| format!("校验现有配置文件 {} 失败", conf_path.display()))
+}
+
+/// 共享 TOML 文本解析与校验入口（复用单一 `toml::Value` 反序列化路径）。
+pub fn validate_toml_str(
+    raw: &str,
+    conf_path: &Path,
+    conf_dir: &Path,
+    resolve_device_id: bool,
+) -> anyhow::Result<ResolvedConfig> {
+    let doc: toml::Value = toml::from_str(raw)
+        .with_context(|| format!("解析 TOML 配置失败（{}）", conf_path.display()))?;
+    let file_cfg: GboxFileConfig = doc
+        .try_into()
+        .with_context(|| format!("校验配置文件失败（{}）", conf_path.display()))?;
+    resolve_and_validate(&file_cfg, conf_path, conf_dir, resolve_device_id)
+}
+
+/// 原子覆盖写入配置文件（写同目录临时文件后 rename，避免半写损坏）。
+pub fn write_toml_atomic(conf_path: &Path, raw_toml: &str) -> anyhow::Result<()> {
+    let conf_dir = paths::config_base_dir(conf_path)?;
+    if !conf_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&conf_dir)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        conf_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gbox.toml"),
+        std::process::id()
+    );
+    let tmp_path = conf_dir.join(tmp_name);
+    std::fs::write(&tmp_path, raw_toml)
+        .with_context(|| format!("写入临时配置文件 {} 失败", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, conf_path)
+        .with_context(|| format!("原子替换配置文件 {} 失败", conf_path.display()))?;
+    Ok(())
+}
+
+/// 在 TOML 原文中更新 `active_profile`（保留其余字段原样并验证目标 profile 存在）。
+pub fn render_toml_with_active_profile(raw_toml: &str, profile: &str) -> anyhow::Result<String> {
+    let mut doc: toml::Value = toml::from_str(raw_toml)?;
+    let tbl = doc
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("配置文件根必须是 TOML Table"))?;
+    let exists = tbl
+        .get("profiles")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.get("name").and_then(toml::Value::as_str) == Some(profile))
+        });
+    if !exists {
+        bail!("[[profiles]] 中不存在名为 '{profile}' 的配置档");
+    }
+    tbl.insert(
+        "active_profile".to_string(),
+        toml::Value::String(profile.to_string()),
+    );
+    Ok(toml::to_string_pretty(&doc)?)
+}
+
+/// 解析本地控制接口监听地址、配置中 `dns_listen` 与本地 `node.key` 路径（冷启动或无 `gbox.toml` 时自动退化为默认端口）。
+pub fn resolve_local_control_endpoint(
+    cli_conf: Option<&Path>,
+    overrides: &[String],
+) -> anyhow::Result<(SocketAddr, Option<SocketAddr>, PathBuf)> {
+    let conf_path = resolve_config_path(cli_conf)?;
+    let conf_dir = paths::config_base_dir(&conf_path)?;
+    let default_ctrl: SocketAddr = DEFAULT_CONTROL_LISTEN.parse().expect("valid control addr");
+    let default_dns: SocketAddr = DEFAULT_DNS_LISTEN.parse().expect("valid dns addr");
+    if !conf_path.exists() {
+        let mut doc = toml::Value::Table(toml::Table::new());
+        apply_overrides(&mut doc, overrides)?;
+        let file_cfg: GboxFileConfig = doc.try_into()?;
+        let id_path = file_cfg
+            .device
+            .identity_file
+            .map(|p| paths::resolve_relative_to(&conf_dir, &p))
+            .unwrap_or_else(|| conf_dir.join("node.key"));
+        let ctrl_addr = file_cfg
+            .control
+            .listen
+            .as_ref()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(default_ctrl);
+        return Ok((ctrl_addr, Some(default_dns), id_path));
+    }
+
+    let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
+    let id_path = file_cfg
+        .device
+        .identity_file
+        .map(|p| paths::resolve_relative_to(&conf_dir, &p))
+        .unwrap_or_else(|| conf_dir.join("node.key"));
+    let ctrl_addr = file_cfg
+        .control
+        .listen
+        .as_ref()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(default_ctrl);
+    let dns_addr = match file_cfg.dns.listen.as_deref() {
+        None => Some(default_dns),
+        Some(raw) => parse_dns_listen(raw)?,
+    };
+    Ok((ctrl_addr, dns_addr, id_path))
 }
 
 pub fn save_editable_file_config(conf_path: &Path, doc: &GboxFileConfig) -> anyhow::Result<()> {
@@ -1725,6 +1913,94 @@ default_group = "PROXY"
             assert!(
                 msg.contains("transport-tls"),
                 "expected missing feature error mentioning transport-tls, got: {msg}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn stage4_control_section_validation_overrides_and_disabled_networks() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-stage4-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+        let admin1 = vnt_core::identity::NodeKeypair::generate().unwrap();
+        let admin2 = vnt_core::identity::NodeKeypair::generate().unwrap();
+        let net_root = vnt_core::identity::NetworkRootFile::generate("lab", None).unwrap();
+        let invite_uri = net_root.to_invite(vec![]).unwrap().to_uri().unwrap();
+
+        let body = format!(
+            r#"
+[device]
+name = "s4-node"
+
+[control]
+enabled = true
+listen = ["127.0.0.1:53531"]
+admin_peers = ["{}"]
+rollback_timeout_sec = 30
+
+[[networks]]
+name = "lab"
+enabled = false
+invite = "{invite_uri}"
+"#,
+            admin1.public_id().to_b64()
+        );
+        std::fs::write(&conf_path, &body).unwrap();
+
+        let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, &[]).unwrap();
+        let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false).unwrap();
+        assert_eq!(resolved.kernel_config.networks.len(), 0);
+        assert_eq!(resolved.kernel_config.disabled_networks.len(), 1);
+        assert_eq!(resolved.kernel_config.global.control.admin_peers.len(), 1);
+        assert_eq!(
+            resolved.kernel_config.global.control.rollback_timeout_sec,
+            30
+        );
+
+        // -o 内存覆盖 rollback_timeout_sec 与 admin_peers+=
+        let ovr = vec![
+            "control.rollback_timeout_sec=45".to_string(),
+            format!("control.admin_peers+={}", admin2.public_id().to_b64()),
+        ];
+        let (file_cfg2, _) = load_file_with_overrides(&conf_path, &ovr).unwrap();
+        let resolved2 = resolve_and_validate(&file_cfg2, &conf_path, &conf_dir, false).unwrap();
+        assert_eq!(
+            resolved2.kernel_config.global.control.rollback_timeout_sec,
+            45
+        );
+        assert_eq!(resolved2.kernel_config.global.control.admin_peers.len(), 2);
+        assert_eq!(std::fs::read_to_string(&conf_path).unwrap(), body);
+
+        // 未知字段拒绝
+        let bad_unknown = format!("{body}\n[control]\nbogus_key = true\n");
+        assert!(validate_toml_str(&bad_unknown, &conf_path, &conf_dir, false).is_err());
+
+        // 公网 / 通配监听拒绝 & 越界回滚超时拒绝
+        for bad_listen in [
+            "[\"0.0.0.0:53531\"]",
+            "[\"[::]:53531\"]",
+            "[\"8.8.8.8:53531\"]",
+            "[\"192.168.1.1:53531\"]",
+        ] {
+            let bad = format!("[control]\nlisten = {bad_listen}\n");
+            assert!(
+                validate_toml_str(&bad, &conf_path, &conf_dir, false).is_err(),
+                "must reject {bad_listen}"
+            );
+        }
+        for bad_to in [0, 4, 601] {
+            let bad = format!("[control]\nrollback_timeout_sec = {bad_to}\n");
+            assert!(
+                validate_toml_str(&bad, &conf_path, &conf_dir, false).is_err(),
+                "must reject timeout {bad_to}"
             );
         }
 

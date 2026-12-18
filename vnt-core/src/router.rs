@@ -51,6 +51,11 @@ impl UnifiedRouter {
         self.hijack_dns_53 = hijack_dns_53;
     }
 
+    pub fn disable_proxy(&mut self) {
+        self.proxy_enabled = false;
+        self.hijack_dns_53 = false;
+    }
+
     pub fn register_network_alias(&self, alias: String, id: NetworkId) {
         self.network_aliases.write().insert(alias, id);
     }

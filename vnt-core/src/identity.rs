@@ -140,6 +140,10 @@ impl NodePublicId {
     pub fn to_b64(self) -> String {
         URL_SAFE_NO_PAD.encode(self.0)
     }
+
+    pub fn verify(self, message: &[u8], signature: &[u8]) -> anyhow::Result<()> {
+        verify_ed25519(&self.0, message, signature)
+    }
 }
 
 impl std::fmt::Debug for NodePublicId {

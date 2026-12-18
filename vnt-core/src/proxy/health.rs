@@ -144,6 +144,10 @@ impl NodePool {
         self.inner.write().active_group_override = group;
     }
 
+    pub fn set_l3_egress_networks(&self, nets: Vec<String>) {
+        self.inner.write().l3_egress_networks = nets;
+    }
+
     pub fn pin_group_member(&self, group_name: &str, member_id: &str) -> anyhow::Result<()> {
         let mut st = self.inner.write();
         if !st.groups.contains_key(group_name) {

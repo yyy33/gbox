@@ -1,173 +1,193 @@
 ---
 项目名称: gbox
-版本: V0.3.0（阶段 3：统一零拷贝流量路由器、三层 DNS/FakeIP 与正交 L4 代理出口引擎）
-状态: 已实现（0 向下兼容，全配置严格 deny_unknown_fields）
-对应包名: gbox (`0.1.0`) / `vnt-core` / `vnt-jni`
+版本: V0.4.0（阶段 4：统一控制接口、单一 CLI 跨网远程管理与 30 秒防变砖自动回滚）
+状态: 现行
 ---
 
-# Gbox 当前版本暴露面清单（阶段 3）
+# Gbox 当前版本暴露面清单（阶段 4）
 
-本文档精确记录 `gbox` 在阶段 3 完成后的**对外暴露面**：细粒度可裁剪 Cargo features 与构建预设、固定配置/缓存路径、两级 `<名词> <动词>` CLI、`-o` 纯内存覆盖引擎、`gbox.toml` 完整配置契约、三层 DNS/FakeIP、统一零拷贝流量路由与运行期进程暴露面，以及 Android JNI 契约。
-
-> **零兼容策略**：阶段 1 扁平配置、阶段 2 过渡 `[global]`、根命令 40+ 个平铺单网 Flag、`net join` 散装参数、`networks[].dns`（Windows `netsh` 残余）以及 `[[networks]]` 中重复的 8 个全局字段（`identity_file` / `governance_dir` / `device_id` / `outbound_interface` / `tunnel_addr` / `udp_stun` / `tcp_stun` / `event_script`）已被全部删除并由 `#[serde(deny_unknown_fields)]` 与 Clap 严格拒绝。所有相对路径统一以 `gbox.toml` 所在目录为基准，彻底废除旧版“可执行文件同级目录”写入逻辑。
+> 本文档完整记录 `gbox` 在阶段 4 交付后的真实外部暴露面：固定配置与缓存路径、按需编译特性与预设、两级 CLI 子命令与 `-t/--target` 跨网寻址、TOML 配置契约（`gbox.toml`），以及进程级控制/数据/DNS 监听与本地缓存暴露面。
 
 ---
 
 ## 1. 固定配置路径、配置/缓存目录分离与特性裁剪规范
 
 ### 1.1 路径规范
-| 类别 | 查找 / 解析规则 |
-| :--- | :--- |
-| **配置文件查找顺序** | `-c / --conf <PATH>` > 环境变量 `GBOX_CONF` > 固定默认路径（`root` 为 `/etc/gbox/gbox.toml`；普通用户为 `$XDG_CONFIG_HOME/gbox/gbox.toml` 或 `~/.config/gbox/gbox.toml`）。默认路径缺失时清晰报错提示先初始化，绝不静默写入文件 |
-| **相对路径基准** | `gbox.toml` 内所有相对路径（如 `identity_file`、`governance_dir`、`event_script`、`root_key_file`、`rule_providers[].path`）统一以 `gbox.toml` 所在目录为基准 |
-| **统一缓存目录（日志 / 订阅 / `.grs` 规则）** | OpenWrt 固定 `/tmp/gbox/cache/`（防反复擦写闪存）；Linux `root` 为 `/var/lib/gbox/`；普通用户为 `$XDG_CACHE_HOME/gbox/` 或 `~/.cache/gbox/` |
+* **配置文件查找顺序**：`-c / --conf <PATH>` > 环境变量 `GBOX_CONF` > 固定默认路径：
+  * Linux `root`（`uid == 0`）或 OpenWrt 路由器：`/etc/gbox/gbox.toml`
+  * 普通用户：`$XDG_CONFIG_HOME/gbox/gbox.toml`（回退 `~/.config/gbox/gbox.toml`）
+  * 注：除 `gbox config init`、`gbox key init`、`gbox net create`、`gbox net join` 外，若目标 `gbox.toml` 不存在直接报错提示初始化，绝不静默在当前工作目录或可执行文件同级目录落盘。
+* **相对路径解析基准**：`gbox.toml` 内所有相对路径统一以 **`gbox.toml` 所在目录** 为基准。
+* **配置目录 vs 缓存目录分离**：
+  * 配置/身份目录（与 `gbox.toml` 同目录）：存放 `node.key`（Ed25519 私钥，强制 `0600`）、`<net>.root.json`（网络根密钥，强制 `0600`）、`governance/<root_pub>.gov.json`。
+  * 缓存目录（订阅缓存 `subs/` 与外置 `.grs` 规则集缓存 `rules/`）：Linux `root` `/var/lib/gbox/`、普通用户 `~/.cache/gbox/`、OpenWrt 固定 `/tmp/gbox/cache/`（避免擦写路由器闪存）。
 
 ### 1.2 细粒度按需编译 Cargo Features 与预设
-| 名称 | 类型 | 包含特性与说明 |
-| :--- | :--- | :--- |
-| `default` (`full`) | 组合预设 | 面向桌面/手机全特性：`quic`、`dynamic-http`、`route-manager`、`fec`、`rolling-logs` + 全部 `proxy-*`（`ss`/`vless`/`trojan`/`hy2`）与 `transport-*`（`tls`/`ws`/`reality`/`quic`） |
-| `router-lite`（别名 `k2p`） | 组合预设 | 面向小闪存路由器（`<= 3.5 MiB`）：启用 `route-manager`、`fec`、`proxy-ss`、`proxy-vless`、`proxy-trojan`、`transport-ws`、`transport-reality`（纯 `ring` TLS 1.3，零 `rustls` 证书表开销）；默认排除 `transport-tls`、`quic`、`transport-quic`、`proxy-hy2`、`dynamic-http`、`rolling-logs` |
-| `router-tls` | 组合预设 | 在 `router-lite` 基础上额外开启 `transport-tls`（供大闪存路由器直连 `tls://` / TLS `trojan://`） |
-| 缺失特性拦截 | 运行前校验 | 若 `gbox.toml` 配置了当前二进制未编译进来的协议或传输（如在 `k2p` 下配置 TLS `trojan://`、`hy2://`、`https://` 或 `tls://`），`gbox config check` / `gbox run` / `gbox node add` 会直接报错并明确指出缺失的 Cargo feature 名 |
-| `[profile.tiny]` | 编译 Profile | 封装 `opt-level = "z"`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`，配合 `.cargo/config.toml` 的 `build-k2p` / `check-k2p` / `test-k2p` 别名一键使用 |
+* **组合预设**：
+  * `default = ["full"]`：Linux / Android 全特性（含 QUIC / `dynamic-http` / `rolling-logs` / 全部 L4 代理协议与传输层）。
+  * `router-lite`（别名 **`k2p`**）：`route-manager` + `fec` + `proxy-ss` + `proxy-vless` + `proxy-trojan` + `transport-ws` + `transport-reality`（默认关闭 `transport-tls`、`transport-quic`、`proxy-hy2`、`quic`、`dynamic-http`、`rolling-logs`，兼顾 OpenWrt 小闪存体积红线与真实机场节点常用协议）。
+  * `router-tls = ["router-lite", "transport-tls"]`：大闪存路由器可选预设（启用完整 `rustls` TLS 支持 `trojan://` 与 `tls://`）。
+* **启动与配置检查门禁**：若 `gbox.toml` 配置了当前二进制未编译进来的协议（如无 `proxy-hy2` 时配置 `hy2://`）、传输（如无 `transport-tls` 时配置默认需 TLS 的 `trojan://` 或 `tls://`）或 HTTPS 订阅/DoH（无 `dynamic-http` 时配置 `https://`），在 `config check`、`config push` 与 `run` 前置校验阶段即直接报错并精确提示缺失的 Cargo feature 名称。
 
 ---
 
 ## 2. CLI 根选项与两级 `<名词> <动词>` 子命令体系
 
 ### 2.1 根选项（仅 4 个，全局前置/后置均可）
-| 选项 | 语义 |
-| :--- | :--- |
-| `-c, --conf <PATH>` | 显式指定 `gbox.toml` 路径（优先于 `GBOX_CONF` 与默认路径） |
-| `-o, --override <PATH=VAL>` | 可重复的**纯内存运行时覆盖**（与 `gbox.toml` 点分路径 1:1 对齐，数组表按 `name` 索引如 `networks.home.p2p.fec=true`、`node_groups.PROXY.tolerance_ms=100`；数组支持 `=` / `+=` / `-=`，对 `capabilities` 执行 `-=` 若含 `all` 会先展开 5 项全集再减除）；优先级严格为 **`-o > 配置文件 > 默认值`**，绝不修改磁盘原文件 |
-| `-t, --target <NODE_OR_ADDR>` | 跨虚拟内网远程操控目标（本阶段为占位参数，传入时明确报错“远程控制面将在阶段 4 开放”） |
-| `--json` | 以结构化 JSON 输出管理命令结果 |
-
-> 直接运行 `gbox`（无子命令）等价于 `gbox run`。
+* `-c, --conf <PATH>`：指定配置文件路径（环境变量 `GBOX_CONF`）。
+* `-o, --override <PATH=VAL>`：纯内存运行时覆盖（可重复；支持标量 `PATH=VAL`、列表 `PATH=a,b` / `PATH+=a` / `PATH-=a`；数组表按 `name` 索引如 `networks.home.p2p.fec=true`、`node_groups.PROXY.tolerance_ms=100`；`capabilities` 执行 `-=` 时自动展开 `"all"`）。绝不修改磁盘原配置文件。
+* `-t, --target <NODE_OR_ADDR>`：跨虚拟内网远程操控目标（省略操控本机回环控制端 `127.0.0.1:53531`）：
+  * 支持 `<IP>:<PORT>`、`<IP>`（自动拼接配置默认控制端口）、或虚网节点别名 / `*.vnt` / `*.<net>.vnt` 域名；
+  * 域名/别名优先经本机守护进程控制面 `control.resolve_target` 解析活跃虚网 IP，本机控制端口不可达时自动回退查询本地 `dns.listen`；多网同名冲突时报错提示使用 `<device>.<net>.vnt` 全限定名消歧；
+  * 纯离线配置/密钥/根密钥治理命令（`run`、`key *`、`config init|check|show`、`net create|invite|join|grant|revoke`、`node add|remove`、`sub list|add|remove`）明确禁止传入 `-t`。
+* `--json`：以结构化 JSON 输出命令结果。
+* 无子命令直接执行 `gbox` 等价于 `gbox run`。
 
 ### 2.2 两级子命令清单（`gbox <名词> <动词>`）
-| 命令 | 参数 | 行为与说明 |
-| :--- | :--- | :--- |
-| `gbox run` | 无额外位置参数 | 加载配置（含 `-o`），校验特性与身份，要求至少存在 1 个启用中的 `[[networks]]` 或已启用的代理出口配置，前台启动单内核 `KernelHub` |
-| `gbox config init \| check \| show` | 无 | `init` 创建模板（防覆盖）；`check` 执行配置、特性与字段严格校验；`show` 输出合并 `-o` 后生效配置 |
-| `gbox key init \| show` | 无 | 管理本机 Ed25519 `node.key`（0600 权限，支持未初始化 `gbox.toml` 时的冷启动路径解析） |
-| `gbox net create <NAME> [IP_PREFIX]` | `<NAME>`、可选 `[IP_PREFIX]` | 创建 `<name>.root.json`、注册至 `gbox.toml` 并输出 `gbox://join` 邀请链接 |
-| `gbox net invite \| join \| grant \| revoke` | 见参数 | 签发邀请、无参数极简入网（`net join <URI>`）与创建者离线签发 `.gov.json` 授权/吊销记录 |
-| `gbox node list \| add <NAME> <URI> \| remove <NAME> \| test [NAME]` | `[--url <URL>]` | 列出显式及缓存订阅节点；添加 `ss://` / `vless://` / `trojan://` / `hy2://` 节点；移除节点；按配置传输栈对节点发起真机单 URL 测速 |
-| `gbox group list \| select <GROUP> <MEMBER>` | `<GROUP>`、`<MEMBER>` | 展示节点组（含 L4 节点、`tag:*`、`sub:*`、`net:<name>` L3 出口）与活跃候选；手动将策略组切换为 `select` 并锁定目标成员 |
-| `gbox sub list \| add <NAME> <URL> \| remove <NAME> \| update [NAME]` | `<NAME>`、`<URL>` | 管理纯 L4 订阅源；防环路拨号拉取 Clash YAML / sing-box JSON / Base64 URI（自动剥离外部规则与 DNS，写入 `<cache_dir>/subs/sub_<name>.json`；失败保留旧缓存） |
-| `gbox rule test <HOST_OR_IP> [PORT] \| update [NAME]` | `<HOST_OR_IP>`、`[PORT]` | 演练四级层序规则命中情况（第 0 层防环路 > 自定义规则/`provider:*` > `builtin:private` / `builtin:cn-core` > 兜底策略）；下载并编译紧凑 `.grs` 二进制缓存 |
-| `gbox dns status \| resolve <DOMAIN> [QTYPE]` | `<DOMAIN>`、`[QTYPE]` | 查看三层 DNS / FakeIP / 嗅探状态；执行 `A` / `AAAA` / `HTTPS` 等查询演练（展示 Layer 2 加密解析或 Layer 3 FakeIP 分配结果） |
-| `gbox profile list \| use <NAME>` | `<NAME>` | 列出 `[[profiles]]` 及当前 `active_profile`；切换并落盘激活预设 |
+
+| 领域 | 子命令 | 作用与行为 | 是否支持 `-t` / 线上控制面 |
+| :--- | :--- | :--- | :---: |
+| **`run`** | `gbox [run]` | 前台启动单内核多虚拟网络、三层 DNS 与 L4 代理守护进程（拉起统一控制面服务端） | 否（仅本机宿主） |
+| **`config`** | `init` / `check` / `show` | 初始化标准模板 / 校验语法与特性约束 / 输出合并默认值与 `-o` 后的最终配置 | 否（本机文件操作） |
+| **`config`** | `push <FILE>` | 推送新 `gbox.toml` 至本机或远端控制面（前置校验 → 内存快照 → 热重载 → 启动 `rollback_timeout_sec` 默认 30s 倒计时，窗口期零磁盘写入） | **是（全控制面）** |
+| **`config`** | `confirm` | 在倒计时窗口内确认新配置正常，取消自动回滚并原子（临时文件 + `rename`）落盘 | **是（全控制面）** |
+| **`config`** | `rollback` | 立即显式回滚待确认配置至上一份正常配置并取消倒计时 | **是（全控制面）** |
+| **`key`** | `init` / `show` | 生成或查看本机 Ed25519 节点身份密钥与公钥（支持冷启动及 `-o device.identity_file`） | 否（本机密钥文件） |
+| **`net`** | `create <NAME> [IP_PREFIX]` | 生成网络根密钥（`0600`）与邀请 URI 并写入 `gbox.toml` | 否 |
+| **`net`** | `invite <NAME>` | 使用本地 `<net>.root.json` 签发最新 `gbox://join?...` 邀请链接 | 否 |
+| **`net`** | `join <URI>` | 零附加 Flag 校验签名后整洁落盘新 `[[networks]]` | 否 |
+| **`net`** | `grant <NAME> <NODE_PUB> <CAPS>` | 签发能力授权记录并写入治理目录；若本机守护进程在线自动通知其热重加载经 Gossip 全网广播 | 否（本地根密钥签发） |
+| **`net`** | `revoke <NAME> <NODE_PUB> [REASON]` | 签发节点永久吊销记录（Fail-Closed）；若本机守护进程在线自动通知其热重加载同步 | 否（本地根密钥签发） |
+| **`net`** | `list` / `up <NAME>` / `down <NAME>` / `peers <NAME>` | 查询全部网络运行/离线状态与统计、运行时按网动态拉起/下线（释放对应虚网控制监听）、查看在线对端/路径/RTT/有效能力 | **是（全控制面）** |
+| **`node`** | `list` / `add <NAME> <URI>` / `remove <NAME>` / `test [NAME] [PROBE_URL]` | `list`/`test` 优先走控制面读取运行时延迟/熔断状态并探测（离线时降级读取配置）；`add`/`remove` 编辑本机配置 | `list`/`test` **是** |
+| **`group`** | `list` / `select <GROUP> <MEMBER>` | 查看节点组状态与活跃选路；守护进程在线或指定 `-t` 时 `select` 实时切流，离线时修改 `gbox.toml` | **是（优先控制面）** |
+| **`sub`** | `list` / `add <NAME> <URL>` / `remove <NAME>` / `update [NAME]` | 查看/增删订阅源；`update` 在守护进程在线或 `-t` 时触发控制面即时更新并热重载节点池（离线时更新本地缓存） | `update` **是** |
+| **`rule`** | `list` / `test <HOST_OR_IP> [PORT]` / `update [NAME]` | 查看当前规则明细与 `.grs` 统计、四级层序判定演练、更新外置 `.grs` 缓存（在线或 `-t` 时直连控制面热生效） | **是（优先控制面）** |
+| **`dns`** | `status` / `resolve <DOMAIN> [QTYPE]` / `flush` | 查看三层 DNS 状态、发起诊断解析、`flush` 清空直连 DNS 缓存与 FakeIP 分配表 | **是（`flush` 仅控制面）** |
+| **`profile`** | `list` / `use <NAME>` | 查看/切换 `active_profile`（在线或 `-t` 时热切换生效并原子落盘 `gbox.toml`，离线时写入配置文件） | **是（优先控制面）** |
+| **`daemon`** | `status` / `conn [LIMIT]` / `log [LIMIT]` | 查看守护进程运行时长/公钥/监听端/防变砖倒计时、近期代理连接流表（最多 128 条）、内存缓冲日志 | **是（全控制面）** |
 
 ---
 
 ## 3. TOML 配置文件契约（`gbox.toml`，严格 `deny_unknown_fields`）
 
 ```toml
-active_profile = "cn-first"             # 可选激活 [[profiles]].name
+active_profile = "rule"                 # 可选，匹配 [[profiles]].name
 
 [device]
-name = "k2p-home"                       # 默认取系统 hostname
+name = "my-node"                        # 默认取系统 hostname
 # id = ""                               # 可选设备去重 ID
-identity_file = "./node.key"            # 默认为配置目录 node.key（0600）
-governance_dir = "./governance"         # 默认为配置目录 governance/
-# outbound_interface = "eth0"           # 绑定对外物理出口网卡（缺省时 Dialer 也会自动探测物理出口防进 gbox0）
+# identity_file = "node.key"            # 相对 gbox.toml 所在目录
+# governance_dir = "governance"         # 治理记录存储目录
+# outbound_interface = "eth0"           # 绑定对外物理出口网卡（缺省时 Dialer 也会自动探测物理出口防回环）
 # event_script = "./on_up.sh"           # 虚拟网卡就绪回调脚本
-log_level = "info"                      # trace | debug | info | warn | error（K2P 仅输出 stderr）
+# log_level = "info"                    # trace | debug | info | warn | error
+
+[control]
+enabled = true                          # 开启统一控制面服务端
+listen = ["127.0.0.1:53531"]            # 公网零暴露校验：仅允许回环与虚拟网段（100.64.0.0/10 / ULA），严禁 0.0.0.0 / :: / 公网 IP
+admin_peers = [                         # 除本机自身 node_pub 外，额外允许跨网远程管理的管理员 node_pub 白名单
+  # "base64url-of-admin-node-pub",
+]
+rollback_timeout_sec = 30               # 两阶段 config push 未 confirm 自动回滚倒计时（允许范围 5..=600）
 
 [tun]
-name = "gbox0"                          # 所有 TUN 网络共享的唯一三层网卡名
-mtu = 1380                              # 范围 1280..=1500
+name = "gbox0"                          # 全局共享 TUN 网卡名
+mtu = 1420                              # 1280..=1500
 
 [p2p]
-tunnel_addr = ["0.0.0.0:29873", "[::]:29873"]
+tunnel_addr = ["0.0.0.0:29873"]         # 多网共享 P2P 传输监听端点
 # udp_stun = ["stun.miwifi.com:3478"]
 # tcp_stun = ["stun.nextcloud.com:443"]
 
 [dns]
-listen = "127.0.0.1:53530"              # 本地统一三层 DNS；设 "off" / "none" 关闭
-hijack_tun_53 = true                    # TUN UDP/TCP 53 端口透明劫持防泄漏
+listen = "127.0.0.1:53530"              # 避开 mDNS 5353 冲突；"off" 关闭
+hijack_tun_53 = true                    # 透明劫持进入共享 TUN 的 53 端口请求
 
 [dns.direct]
 upstreams = ["https://dns.alidns.com/dns-query", "udp://223.5.5.5:53"]
-bootstrap_dns = ["223.5.5.5", "119.29.29.29"]
-failover_threshold = 2
-recovery_probe_sec = 300
-timeout_ms = 2500
+bootstrap_dns = ["223.5.5.5:53"]
+failover_threshold = 3
+recovery_probe_sec = 60
+timeout_ms = 3000
 
 [dns.fakeip]
 enabled = true
 ipv4_cidr = "198.18.0.0/15"
 ipv6_cidr = "fc00::/18"
-pool_size = 65536
-exclude_suffixes = ["*.local", "*.lan", "*.internal", "*.vnt"]
+pool_size = 4096
+exclude_suffixes = ["*.lan", "*.local", "*.home.arpa"]
 
 [dns.sniffing]
 tls = true
 http = true
 override_dest = true
-timeout_ms = 80
+timeout_ms = 150
 
 [[subscriptions]]
-name = "my-sub"
+name = "airport"
 url = "https://example.com/sub"
 interval_sec = 43200
 auto_tags = true
-tags = ["main"]
+tags = ["airport"]
 
 [[nodes]]
-name = "hk-reality"
-uri = "vless://uuid@1.2.3.4:443?type=tcp&security=reality&pbk=...&sid=01ab&sni=www.apple.com"
-udp = true
-tags = ["hk"]
+name = "hk1"
+uri = "vless://uuid@example.com:443?security=reality&sni=www.apple.com&pbk=...&sid=...#hk1"
+# 或结构化字段：type ("ss"|"vless"|"trojan"|"hy2") / server / port / password / uuid / cipher / udp / transport / tls / sni / reality_public_key / reality_short_id / ws_path / ws_host / tags / interface
 
 [[node_groups]]
 name = "PROXY"
-strategy = "url-test"                   # "select" | "url-test" | "fallback"
-members = ["hk-reality", "tag:jp", "sub:my-sub", "net:home"]
+strategy = "url_test"                   # "url_test" | "select" | "fallback"
+members = ["hk1", "tag:airport", "sub:airport", "net:home"]
 probe_url = "http://www.gstatic.com/generate_204"
 interval_sec = 300
-tolerance_ms = 80
+tolerance_ms = 50
 
 [[rule_providers]]
-name = "gfw"
-url = "https://..."
-format = "grs"
+name = "cn-cidr"
+url = "https://example.com/cn.grs"
+# path = "rules/cn.grs"
+format = "mrs-compat"
+interval_sec = 86400
 
 [[rules]]
-type = "domain-suffix"                  # domain / domain-suffix / domain-keyword / ip-cidr / rule-set / geoip / geosite / port / final
-value = "internal.corp"
-action = "DIRECT"                       # "DIRECT" | "REJECT" | "<组/节点名>" | "net:<虚网别名>"
+type = "domain-suffix"                  # domain | domain-suffix | domain-keyword | ip-cidr | ruleset | match
+value = "cn"
+action = "DIRECT"                       # DIRECT | REJECT | net:<net_name> | node:<node_name> | <group_name>
 
 [[profiles]]
-name = "cn-first"
-rules_mode = "builtin"                  # "builtin" (25KB内置CN与私网) | "provider" (按[[rules]]匹配)
+name = "rule"
+rules_mode = "builtin"                  # builtin | direct_only | global
 default_group = "PROXY"
+# rules = [...]
 
 [[networks]]
 name = "home"
-enabled = true
-invite = "gbox://join?v=2&p=..."
-device_mode = "tun"
+enabled = true                          # 设为 false 时可由 gbox net up home 运行时拉起
+invite = "gbox://join?..."
 # 含 [networks.p2p] / [networks.capabilities] / [networks.subnet] / [networks.port_mapping] / [networks.dns]
+# 以及 TAP 模式专属 tap_name / tap_mtu
 ```
 
 ---
 
-## 4. 进程监听、数据面与本地缓存暴露面
+## 4. 进程监听、控制面安全协议与本地暴露面
 
-| 类别 | 标识 / 路径 | 语义与权限约束 |
-| :--- | :--- | :--- |
-| **P2P 复用端口** | `p2p.tunnel_addr`（UDP + TCP 同端口） | 数据面 AEAD 包头（24B）绑定 8B `network_tag`；Fail-Closed 拦截未知/已吊销节点 `Ping`/`Turn`/`Broadcast`/`DnsQuery`；接收端强制校验 `PUBLIC_EGRESS` 双向能力并隔离物理内网私网段 |
-| **三层统一 DNS** | `dns.listen`（默认 `127.0.0.1:53530`）与 TUN UDP/TCP `:53` 劫持 | 第 1 层 `*.vnt` 权威直答 + `private_suffixes` 转 `REMOTE_DNS`；第 2 层直连加密 DNS（DoH/DoT/UDP）故障自动切备与空闲零功耗探测回切；第 3 层正交 `198.18.0.0/15` / `fc00::/18` FakeIP 池 + `HTTPS`/`SVCB` 返回空 Answer+SOA 防泄漏 |
-| **零拷贝统一路由与防队头阻塞** | `SharedTunHost` + `UnifiedRouter` + `ProxyStack` (`tcp_ip`) | 虚网/暴露子网/冲突映射 (`100.124/14`) 与 L3 `net:<name>` 出口流量经各网络独立有界队列（512 包容量，`try_send` 满队尾丢弃）零解包直通，彻底消除跨网队头阻塞；代理规则与 FakeIP 流量进入用户态 `tcp_ip` 协议栈，叠加 TLS SNI / HTTP Host 首包嗅探并正交连接 SS (AEAD/2022) / VLESS / Trojan / Hysteria2 + TCP/TLS/WS/REALITY (纯 `ring`)/QUIC 出口 |
-| **防环路出口拨号** | `OutboundDialer` | 第 0 层阻断 `100.64/10`、`198.18/15`、`fc00::/18` 及活跃虚网路由；未显式配置 `outbound_interface` 时自动探测非 `gbox*` 物理出口，防止代理连接/DoH/DoT/订阅回环进入 `gbox0` |
-| **单实例守护锁** | 基于 `SHA-256(device_id + "\0" + "gbox-daemon")` 派生的 `vnt-<16hex>` | 全局进程级互斥 |
-| **缓存目录产物** | `<cache_dir>/logs/`、`<cache_dir>/subs/sub_<name>.json`、`<cache_dir>/rules/<name>.grs` | 日志、纯 L4 订阅缓存与紧凑二进制 `.grs` 规则库统一落盘缓存目录；远端拉取失败保留旧缓存并平滑降级 |
+* **统一控制面端口（TCP）**：默认绑定 `[control].listen`（缺省 `127.0.0.1:53531`），并在每个激活虚拟网络的虚拟 IP（IPv4 `100.64.0.0/10` 及 IPv6 ULA）就绪后自动绑定 `<local_virtual_ip>:<port>`；`net down` 或热重载移除网络时立即停止并释放该虚网控制监听。
+* **控制面帧与 Ed25519 防重放鉴权**：
+  * 帧格式：4 字节大端长度前缀（前置硬上限 `2 MiB` 且 10s 单连接读写超时，超限未分配即拒绝防 OOM）+ JSON 信封 `SignedControlRequest` / `ControlResponse`；
+  * 鉴权：严格校验 `caller == self_pub || admin_peers.contains(&caller)`（普通同网成员一律 `403` 拒绝）；对 `"GBOX-CTRL-V1\0" || timestamp_ms_be || nonce_16B || method || "\0" || SHA256(params_raw)` 验证 Ed25519 签名（先验签后反序列化 `params_raw`），并校验 `±120s` 时间窗与 `NonceReplayCache` 去重防重放。
+* **两阶段防变砖机制**：`config.push` 在 `PendingConfirm` 窗口期仅在内存完成备份与热重载（零闪存写入，也不落盘 `.rollback` 备份文件）；若热重载中途失败立即自愈还原不进倒计时；仅收到 `config.confirm` 后才原子替换 `gbox.toml`；超时或 `config.rollback` 时自动还原上一份正常配置。
+* **P2P 隧道端口**：全局 `P2pTransportHub`（默认 `0.0.0.0:29873` UDP + TCP）。
+* **本地三层 DNS 端口**：默认绑定 `127.0.0.1:53530`（UDP），同时 TUN 侧截获 `dst_port == 53` 数据包统一送入三层解析引擎。
+* **虚拟网卡与路由**：
+  * TUN 模式共享单一三层虚拟网卡（默认 `gbox0`），对各网络远端子网及 `100.124.0.0/14` 冲突映射网段下发路由时显式绑定 `pref_src`；
+  * TAP 模式按网络各自独占独立二层网卡；
+  * FakeIP 默认拦截 `198.18.0.0/15`（及可选 `fc00::/18`）并在 `SharedTunHost` 注入 `tcp_ip` + `ProxyStack` 零拷贝分流。
+* **缓存目录**：订阅与规则 `.grs` 缓存统一托管于 `default_cache_dir()`（Linux `root` `/var/lib/gbox/`、普通用户 `~/.cache/gbox/`、OpenWrt `/tmp/gbox/cache/`）。
 
 ---
 
 ## 5. Android JNI (`vnt-jni`) 暴露面保持不变
-
-* 继续与 `vnt-core` 保持 1:1 对齐，零破坏编译通过（`ConfigJson` / `RuntimeChange` 接口无破坏性变更）。
+* 阶段 4 保持 `vnt-core::Config` 与 `vnt-jni` 全部导出符号与契约兼容，Android JNI 仍以 `vnt-core` 单核为基础编译。

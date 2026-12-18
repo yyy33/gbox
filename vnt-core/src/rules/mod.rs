@@ -148,6 +148,34 @@ impl RuleItem {
             action: act,
         })
     }
+
+    pub fn spec(&self) -> (&'static str, Option<String>, String) {
+        let (kind, val) = match &self.matcher {
+            RuleMatcher::Domain(v) => ("domain", Some(v.clone())),
+            RuleMatcher::DomainSuffix(v) => ("domain-suffix", Some(v.clone())),
+            RuleMatcher::DomainKeyword(v) => ("domain-keyword", Some(v.clone())),
+            RuleMatcher::IpCidr(v) => ("ip-cidr", Some(v.to_string())),
+            RuleMatcher::RuleSet(v) => ("rule-set", Some(v.clone())),
+            RuleMatcher::GeoIp(v) => ("geoip", Some(v.clone())),
+            RuleMatcher::GeoSite(v) => ("geosite", Some(v.clone())),
+            RuleMatcher::Port(ranges) => {
+                let s = ranges
+                    .iter()
+                    .map(|r| {
+                        if r.start == r.end {
+                            r.start.to_string()
+                        } else {
+                            format!("{}-{}", r.start, r.end)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                ("port", Some(s))
+            }
+            RuleMatcher::Final => ("final", None),
+        };
+        (kind, val, self.action.as_str().to_string())
+    }
 }
 
 /// 紧凑二进制 `.grs` 规则库（排序数组 + 二分查找，O(log N) 低内存查询）。
@@ -451,6 +479,14 @@ impl Default for RuleEngine {
     }
 }
 
+pub type ProviderStatsEntry = (String, (usize, usize, usize, usize));
+pub type RuleSnapshot = (
+    RulesMode,
+    RuleAction,
+    Vec<RuleItem>,
+    Vec<ProviderStatsEntry>,
+);
+
 impl RuleEngine {
     pub fn new(mode: RulesMode, default_action: RuleAction, rules: Vec<RuleItem>) -> Self {
         Self {
@@ -468,6 +504,17 @@ impl RuleEngine {
         g.mode = mode;
         g.default_action = default_action;
         g.rules = rules;
+    }
+
+    pub fn snapshot(&self) -> RuleSnapshot {
+        let g = self.state.read();
+        let mut provs: Vec<_> = g
+            .providers
+            .iter()
+            .map(|(k, p)| (k.clone(), p.stats()))
+            .collect();
+        provs.sort_by(|a, b| a.0.cmp(&b.0));
+        (g.mode, g.default_action.clone(), g.rules.clone(), provs)
     }
 
     pub fn set_provider(&self, name: impl Into<String>, provider: CompiledGrsProvider) {

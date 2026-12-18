@@ -55,6 +55,105 @@ pub enum Command {
         #[command(subcommand)]
         action: NetCommand,
     },
+    /// L4 代理节点管理与测速（list / add / remove / test）
+    Node {
+        #[command(subcommand)]
+        action: NodeCommand,
+    },
+    /// 策略节点组查看与手动选路（list / select）
+    Group {
+        #[command(subcommand)]
+        action: GroupCommand,
+    },
+    /// 纯 L4 机场/节点订阅管理与缓存更新（list / add / remove / update）
+    Sub {
+        #[command(subcommand)]
+        action: SubCommand,
+    },
+    /// 两级规则匹配诊断与 .grs 外置规则集更新（test / update）
+    Rule {
+        #[command(subcommand)]
+        action: RuleCommand,
+    },
+    /// 三层统一 DNS / FakeIP 状态查看与解析诊断（status / resolve）
+    Dns {
+        #[command(subcommand)]
+        action: DnsCommand,
+    },
+    /// 场景分流预设管理与切换（list / use）
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum NodeCommand {
+    /// 列出已配置的显式节点及已缓存订阅节点
+    List,
+    /// 通过 ss:// / vless:// / trojan:// / hy2:// URI 添加节点至 gbox.toml
+    Add { name: String, uri: String },
+    /// 从 gbox.toml 移除指定节点
+    Remove { name: String },
+    /// 使用当前二进制内置传输栈对节点发起单 URL 延迟测试
+    Test {
+        name: Option<String>,
+        #[arg(long = "url", default_value = "http://www.gstatic.com/generate_204")]
+        probe_url: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum GroupCommand {
+    /// 列出所有节点组及其候选成员
+    List,
+    /// 将指定策略组设为手动选定目标成员（node / tag / net:<name>）
+    Select { group: String, member: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SubCommand {
+    /// 列出已配置订阅源与本地缓存摘要
+    List,
+    /// 添加纯 L4 节点订阅源至 gbox.toml
+    Add { name: String, url: String },
+    /// 从 gbox.toml 移除订阅源
+    Remove { name: String },
+    /// 拉取并解析全部或指定订阅源至本地缓存
+    Update { name: Option<String> },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum RuleCommand {
+    /// 对域名或 IP 执行四级层序规则判定演练
+    Test {
+        #[arg(value_name = "HOST_OR_IP")]
+        host_or_ip: String,
+        #[arg(default_value_t = 443)]
+        port: u16,
+    },
+    /// 下载并编译全部或指定 [[rule_providers]] 为紧凑 .grs 缓存
+    Update { name: Option<String> },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum DnsCommand {
+    /// 查看三层 DNS（*.vnt / 直连加密 / FakeIP）配置与状态
+    Status,
+    /// 使用三层 DNS 引擎执行一次域名查询演练（A / AAAA / HTTPS）
+    Resolve {
+        domain: String,
+        #[arg(default_value = "A")]
+        qtype: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ProfileCommand {
+    /// 列出所有配置预设及当前 active_profile
+    List,
+    /// 切换 active_profile（写入 gbox.toml）
+    Use { name: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -269,6 +368,90 @@ mod tests {
                 Args::try_parse_from(&bad).is_err(),
                 "must reject legacy CLI syntax: {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_stage3_two_level_subcommands_without_target_collision() {
+        type CliCase<'a> = (&'a [&'a str], fn(&Args));
+        let cases: Vec<CliCase<'_>> = vec![
+            (&["gbox", "node", "list"], |a| {
+                assert!(matches!(
+                    a.command,
+                    Some(Command::Node {
+                        action: NodeCommand::List
+                    })
+                ));
+            }),
+            (
+                &[
+                    "gbox",
+                    "node",
+                    "add",
+                    "hk1",
+                    "ss://2022-blake3-aes-128-gcm:abc@1.2.3.4:443#hk1",
+                ],
+                |a| {
+                    assert!(matches!(
+                        a.command,
+                        Some(Command::Node {
+                            action: NodeCommand::Add { .. }
+                        })
+                    ));
+                },
+            ),
+            (&["gbox", "group", "select", "PROXY", "hk1"], |a| {
+                assert!(matches!(
+                    a.command,
+                    Some(Command::Group {
+                        action: GroupCommand::Select { .. }
+                    })
+                ));
+            }),
+            (
+                &["gbox", "sub", "add", "airport", "https://example.com/sub"],
+                |a| {
+                    assert!(matches!(
+                        a.command,
+                        Some(Command::Sub {
+                            action: SubCommand::Add { .. }
+                        })
+                    ));
+                },
+            ),
+            (&["gbox", "rule", "test", "example.com", "443"], |a| {
+                assert!(a.target.is_none());
+                match &a.command {
+                    Some(Command::Rule {
+                        action: RuleCommand::Test { host_or_ip, port },
+                    }) => {
+                        assert_eq!(host_or_ip, "example.com");
+                        assert_eq!(*port, 443);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }),
+            (&["gbox", "dns", "resolve", "example.com", "HTTPS"], |a| {
+                assert!(matches!(
+                    a.command,
+                    Some(Command::Dns {
+                        action: DnsCommand::Resolve { .. }
+                    })
+                ));
+            }),
+            (&["gbox", "profile", "use", "global"], |a| {
+                assert!(matches!(
+                    a.command,
+                    Some(Command::Profile {
+                        action: ProfileCommand::Use { .. }
+                    })
+                ));
+            }),
+        ];
+
+        for (argv, verify) in cases {
+            let parsed = Args::try_parse_from(argv).expect("stage 3 subcommand should parse");
+            verify(&parsed);
         }
     }
 }

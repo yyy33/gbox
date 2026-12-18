@@ -785,6 +785,19 @@ impl HybridOutbound {
         Ok(())
     }
 
+    /// 将命中 L3 `net:<name>` 公网出口规则的数据包直通指定具备 `PUBLIC_EGRESS` 能力的对端节点。
+    pub async fn ipv4_outbound_egress(
+        &self,
+        net: NetworkAddr,
+        data: TransmissionBytes,
+        exit_peer: Ipv4Addr,
+    ) -> anyhow::Result<()> {
+        let len = data.len() as u64;
+        self.ipv4_outbound_to(net, data, exit_peer).await?;
+        self.traffic_stats.record_tx(exit_peer, len);
+        Ok(())
+    }
+
     /// Raw IPv6 uses the same overlay envelope, crypto and route selection as IPv4.
     pub async fn ipv6_outbound(
         &self,

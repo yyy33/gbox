@@ -5,11 +5,47 @@ edition = "2024"
 license = "Apache-2.0"
 
 [features]
-default = ["quic", "dynamic-http", "route-manager", "fec"]
+default = ["full"]
+full = [
+    "quic",
+    "dynamic-http",
+    "route-manager",
+    "fec",
+    "proxy-ss",
+    "proxy-vless",
+    "proxy-trojan",
+    "proxy-hy2",
+    "transport-tls",
+    "transport-ws",
+    "transport-reality",
+    "transport-quic",
+]
+router-lite = [
+    "route-manager",
+    "fec",
+    "proxy-ss",
+    "proxy-vless",
+    "proxy-trojan",
+    "transport-ws",
+    "transport-reality",
+]
+k2p = ["router-lite"]
+router-tls = ["router-lite", "transport-tls"]
+
 quic = ["dep:quinn", "dep:rcgen", "dep:rustls"]
-dynamic-http = ["dep:reqwest", "dep:webpki-roots", "dep:rustls"]
+dynamic-http = ["dep:reqwest", "dep:webpki-roots", "dep:rustls", "dep:serde_yaml"]
 route-manager = ["dep:route_manager"]
 fec = ["dep:reed-solomon-erasure"]
+
+proxy-ss = ["dep:blake3", "dep:aes"]
+proxy-vless = []
+proxy-trojan = []
+proxy-hy2 = ["transport-quic", "dep:h3", "dep:h3-quinn", "dep:http"]
+
+transport-tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+transport-ws = []
+transport-reality = []
+transport-quic = ["dep:quinn", "transport-tls"]
 internal-bench = []
 
 [dependencies]
@@ -29,7 +65,15 @@ arc-swap.workspace = true
 quinn = { version = "0.11", optional = true, default-features = false, features = ["rustls", "runtime-tokio"] }
 
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "logging", "tls12"] }
+webpki-roots = { version = "1", optional = true }
 reqwest = { version = "0.13.4", optional = true, default-features = false, features = ["rustls-no-provider", "stream"] }
+blake3 = { version = "1", optional = true, default-features = false, features = ["std"] }
+aes = { version = "0.8", optional = true }
+http = { version = "1", optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+serde_yaml = { version = "0.9", optional = true }
 hex = "0.4"
 sha2 = "0.11"
 log.workspace = true
@@ -74,7 +118,6 @@ machine-uid = "0.6"
 # reqwest's platform verifier needs an Android Context and companion JVM classes.
 # vnt-core is also embedded by vnt-jni, so use bundled WebPKI roots for its
 # dynamic peer-list HTTPS requests instead of relying on host initialization.
-webpki-roots = { version = "1", optional = true }
 
 [build-dependencies]
 prost-build = "0.14"

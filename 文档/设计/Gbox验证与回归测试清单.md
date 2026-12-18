@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V2.5（阶段 2.5 全量 18 项真机实测完成：17 项通过，1 项定位 CLI 阻塞 Bug `ISS-005` 待修复复测）
+版本: V2.6（阶段 2.5 全量 18 项真机实测与 `ISS-005` 复测全部通过，18/18 全绿收口）
 最后更新: 2026-12-18
-基线提交: f6f8621（CI #50100037004）
+基线提交: 15f478c（CI #50241457442）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -199,7 +199,7 @@
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
 | **S2.5-REG-01** | 新契约双端多网 TUN + TAP 混合互通 | 用新版 `gbox.toml`（5 子表 + TAP 专属 `tap_name`/`tap_mtu` + `-o` 临时覆盖端口/参数）在 K2P 与 Linux 上并发跑通双 TUN（共享 `gbox0` + `pref_src` 路由 + 跨网 100% 隔离）及独立 TAP（ARP 隔离），0% 丢包 | `gbox0` MTU=1360（`-o` 生效）、`gboxtapA` MTU=1360（`tap_mtu` 生效）；K2P ping Linux `neta`/`netb`/`tapa` 均 **3/3 零丢包**（15.8/15.9/19.0 ms）；跨网 `Net-A -> Net-B` **3/3 100% 丢包拦截**；TAP 双端 ARP 独立学习正常 | **通过** |
-| **S2.5-REG-02** | 冲突 NAT、`53530` 本地 DNS 与 `net grant / revoke` | 通过新两级命令 `gbox net grant` / `gbox net revoke` 在线热生效：物理子网 `10.10.10.0/24` 撞车自动映射 `100.124.x.0/24`、`127.0.0.1:53530` 解析 `*.vnt` 正常、踢人后保持 Fail-Closed 100% 丢包零回魂 | **复现 CLI 阻塞 Bug (`ISS-005`)**：执行 `gbox net grant <name> <pub> <caps>` 与 `gbox net revoke <name> <pub>` 时，因 `NetCommand::Grant/Revoke` 位置参数名 `target` 与根全局选项 `-t/--target` 同名，Clap 将 `<pub>` 误回填至 `Args.target`，导致直接被阶段 4 占位检查拦死无法执行 | **失败（待修复复测 `ISS-005`）** |
+| **S2.5-REG-02** | 冲突 NAT、`53530` 本地 DNS 与 `net grant / revoke` | 通过新两级命令 `gbox net grant` / `gbox net revoke` 在线热生效：物理子网 `10.10.10.0/24` 撞车自动映射 `100.124.x.0/24`、`127.0.0.1:53530` 解析 `*.vnt` 正常、踢人后保持 Fail-Closed 100% 丢包零回魂 | 提交 `15f478c`（CI `#50241457442`）复测通过：`gbox net grant` 热生效下发 `100.124.72.0/24 ... src 100.75.89.236`（ping `100.124.72.1` **3/3 零丢包 avg 0.67 ms**）；`53530` 解析 `k2p.neta.vnt → 100.75.89.179`、`router.neta.vnt → 100.124.72.1`、`notexist.vnt → NXDOMAIN`；`gbox net revoke` 踢出 Node-C 后连续 8s ping **8/8 100% 丢包零回魂**，同时 K2P ↔ Linux 主链路 **3/3 零丢包（12.2 ms）** | **通过** |
 | **S2.5-REG-03** | 全局锁、`SIGTERM` 退服与生产共存清理 | 同机双启被全局守护锁拦截；全程生产 `vnt2_cli`（`3.3.3.1`）零丢包；`SIGTERM` 后 2 秒内销毁全部虚拟网卡与端口，清空双端 `/tmp` 后 K2P 闪存零残留 | 双启拦截 `another client instance holds vnt-c477d223d404611e`；双端 `SIGTERM` 2s 内销毁 `gbox0`/`gboxtapA` 与 `53530` 端口；双端 `/tmp` 已清空；生产 `vnt2_cli`（`3.3.3.1`）**2/2 零丢包** | **通过** |
 
 ---
@@ -212,7 +212,7 @@
 | **ISS-002** | 阶段 1 / 阶段 2 | K2P 正常分配虚拟 IPv6，但 Linux 测试机虚拟网卡未出现 IPv6 地址 | 已确认根因为宿主 Arch Linux `sysctl net.ipv6.conf.*.disable_ipv6=1` 禁用了 IPv6（非代码缺陷）；同时阶段 2 已将地址族全面升级为每网络独立 RFC 4193 ULA `/64` | **已定位关闭（非代码问题）** |
 | **ISS-003** | 阶段 2（高危安全） | `gbox revoke` 踢出 Node-C 后，前 2 个包丢包生效，但 2 秒后 Node-C 发来 `MsgType::Ping` 经 `add_probe_route` 重新写入路由表，且 `MsgType::Turn`/`Broadcast` 对 `node_info_map` 缺失节点采用 `is_none_or`（Fail-Open）放行，导致被踢节点“回魂”恢复互通 | 1) 数据面/探测/打洞/隧道 DNS 全部改为 **Fail-Closed**；2) 新增 `inbound::tests` 双单测覆盖；3) 已于 `62d55a1`（CI `#49242601413`）真机复测通过（吊销后 8/8 丢包、重启重连 5/5 拒收） | **已关闭（真机复测通过）** |
 | **ISS-004** | 阶段 2（体验优化） | Linux 桌面默认 `dns_listen = "127.0.0.1:5353"` 与 `avahi-daemon`/`systemd-resolved` 的 mDNS（`0.0.0.0:5353`）端口冲突，启动报 `Address in use` | 默认 `dns_listen` 调整为 `127.0.0.1:53530`，已于 `62d55a1` 真机复测零配置绑定与解析通过 | **已关闭（真机复测通过）** |
-| **ISS-005** | 阶段 2.5（CLI 阻塞） | `src/cli.rs` 中 `NetCommand::Grant` 与 `NetCommand::Revoke` 的位置参数 `target` 与根全局选项 `#[arg(short='t', long="target", global=true)] pub target` 同名，Clap 解析子命令时将位置参数 `<pub>` 误回填到 `Args.target`，触发阶段 4 `-t` 占位报错导致 `net grant` / `net revoke` 完全不可用 | 将 `Grant`/`Revoke` 位置参数重命名为 `node_pub`（`value_name = "NODE_PUB"`），补全单测断言解析 `net grant`/`net revoke` 后 `args.target.is_none()`；拉取新 CI 产物真机复测 `S2.5-REG-02` 全通过即关闭 | **待修复复测** |
+| **ISS-005** | 阶段 2.5（CLI 阻塞） | `src/cli.rs` 中 `NetCommand::Grant` 与 `NetCommand::Revoke` 的位置参数 `target` 与根全局选项 `#[arg(short='t', long="target", global=true)] pub target` 同名，Clap 解析子命令时将位置参数 `<pub>` 误回填到 `Args.target`，触发阶段 4 `-t` 占位报错导致 `net grant` / `net revoke` 完全不可用 | 已于 `15f478c`（CI `#50241457442`）将位置参数重命名为 `node_pub` 并补充冲突防护单测；真机复测 `S2.5-REG-02`（`net grant` 冲突 NAT + `53530` DNS + `net revoke` 8/8 丢包零回魂）全部通过 | **已关闭（真机复测通过）** |
 
 ---
 

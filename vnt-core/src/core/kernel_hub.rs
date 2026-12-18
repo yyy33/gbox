@@ -2,10 +2,19 @@ use crate::context::config::{
     DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig, MAX_MTU, MIN_MTU,
 };
 use crate::core::{HubSessionContext, NetworkManager};
+use crate::dns::UnifiedDnsEngine;
+use crate::dns::direct::DirectDnsResolver;
+use crate::dns::fakeip::FakeIpPool;
 use crate::identity::{NetworkId, NodeKeypair};
 use crate::local_dns::{LocalDnsResolver, run_local_dns_server};
 use crate::log_manager::LogManager;
 use crate::nat::conflict_governor::{collect_physical_ipv4_subnets, compute_conflict_plans};
+use crate::proxy::check_node_compiled_features;
+use crate::proxy::dialer::OutboundDialer;
+use crate::proxy::health::NodePool;
+use crate::proxy::stack::start_proxy_stack;
+use crate::proxy::subscription::load_cached_subscription;
+use crate::rules::RuleEngine;
 use crate::tun::shared_tun::{NetworkTunBinding, SharedTunHost};
 use crate::tunnel_core::p2p::transport::p2p_mux::P2pTransportHub;
 use crate::utils::instance_lock::InstanceLock;
@@ -13,7 +22,7 @@ use crate::utils::paths;
 use crate::utils::task_control::TaskGroup;
 use anyhow::bail;
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -61,8 +70,13 @@ impl KernelHub {
             bail!("global [tun].mtu must be between {MIN_MTU} and {MAX_MTU} (got {mtu})");
         }
 
-        if config.networks.is_empty() {
-            bail!("at least one [[networks]] entry is required");
+        if config.networks.is_empty() && !config.proxy.proxy_enabled {
+            bail!("at least one [[networks]] or proxy node/subscription entry is required");
+        }
+
+        // 启动时校验显式节点所需 Cargo features 是否已编译进当前二进制
+        for node in &config.proxy.nodes {
+            check_node_compiled_features(node)?;
         }
 
         // 先展开所有网络身份并查重 root_pub（同内核严禁重复挂载同一网络）
@@ -124,7 +138,8 @@ impl KernelHub {
         let has_tun_network = config
             .networks
             .iter()
-            .any(|n| n.device_mode == DeviceMode::Tun);
+            .any(|n| n.device_mode == DeviceMode::Tun)
+            || config.proxy.proxy_enabled;
         if has_tun_network {
             let tun_name = config
                 .global
@@ -141,7 +156,112 @@ impl KernelHub {
                 .await?;
         }
 
+        // 初始化阶段 3 规则引擎、防环路拨号器、节点健康池与三层 DNS
+        let bootstrap_addrs: Vec<SocketAddr> = config
+            .proxy
+            .dns_direct
+            .bootstrap_dns
+            .iter()
+            .filter_map(|s| {
+                s.parse::<SocketAddr>()
+                    .ok()
+                    .or_else(|| s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 53)))
+            })
+            .collect();
+        let dialer =
+            OutboundDialer::new(config.global.outbound_interface.clone(), bootstrap_addrs)?;
+
+        let cache_dir = match config.proxy.cache_dir.clone() {
+            Some(d) => d,
+            None => paths::default_cache_dir()?,
+        };
+        let rule_engine = RuleEngine::new(
+            config.proxy.rules_mode,
+            config.proxy.default_rule_action.clone(),
+            config.proxy.rules.clone(),
+        );
+        rule_engine.load_cached_providers(&config.proxy.rule_providers, &cache_dir);
+
+        let mut all_nodes = config.proxy.nodes.clone();
+        for sub in &config.proxy.subscriptions {
+            if let Some((cached_nodes, meta)) = load_cached_subscription(&cache_dir, &sub.name) {
+                log::info!(
+                    "loaded {} cached nodes from subscription '{}' (format={}, skipped={})",
+                    cached_nodes.len(),
+                    sub.name,
+                    meta.format,
+                    meta.skipped_count
+                );
+                for n in cached_nodes {
+                    if check_node_compiled_features(&n).is_ok() {
+                        all_nodes.push(n);
+                    }
+                }
+            }
+        }
+
+        let mut l0_hosts: Vec<String> = all_nodes.iter().map(|n| n.server.clone()).collect();
+        for up in &config.proxy.dns_direct.upstreams {
+            if let Some(rest) = up
+                .strip_prefix("https://")
+                .or_else(|| up.strip_prefix("tls://"))
+            {
+                let h = rest
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("");
+                if !h.is_empty() {
+                    l0_hosts.push(h.to_string());
+                }
+            }
+        }
+        rule_engine.update_layer0_bypass(l0_hosts, [], []);
+
+        let l3_net_names: Vec<String> = config
+            .networks
+            .iter()
+            .map(|n| n.network_name.clone())
+            .collect();
+        let node_pool = NodePool::default();
+        node_pool.reload(all_nodes, config.proxy.groups.clone(), l3_net_names);
+
+        let fakeip_pool = FakeIpPool::new(config.proxy.dns_fakeip.clone());
+        let direct_dns = DirectDnsResolver::new(config.proxy.dns_direct.clone(), dialer.clone());
+        let unified_dns = Arc::new(UnifiedDnsEngine::new(
+            rule_engine.clone(),
+            direct_dns,
+            fakeip_pool.clone(),
+            config.proxy.dns_hijack_tun_53,
+        ));
+
         let dns_resolver = LocalDnsResolver::default();
+        dns_resolver.set_unified_dns(Some(unified_dns));
+
+        if config.proxy.proxy_enabled {
+            let mtu = config.global.mtu.unwrap_or(DEFAULT_MTU);
+            let proxy_handle = start_proxy_stack(
+                &task_group,
+                mtu,
+                shared_tun.tun_write_sender(),
+                rule_engine.clone(),
+                node_pool.clone(),
+                dns_resolver.clone(),
+                fakeip_pool.clone(),
+                dialer.clone(),
+                config.proxy.sniff.clone(),
+                config.proxy.dns_hijack_tun_53,
+            )
+            .await?;
+            shared_tun.attach_proxy_stack(proxy_handle);
+            let hijack = config.proxy.dns_hijack_tun_53;
+            shared_tun.configure_router(move |r| {
+                r.enable_proxy(rule_engine, fakeip_pool, hijack);
+            });
+        }
+
         if let Some(listen_addr) = config.global.dns_listen {
             let resolver = dns_resolver.clone();
             task_group.spawn(async move {
@@ -155,8 +275,12 @@ impl KernelHub {
         let gov_reload_notify = Arc::new(Notify::new());
         let mut managers = Vec::with_capacity(config.networks.len());
 
+        let mut tun_local_ips = Vec::new();
+        let mut tun_cidrs = Vec::new();
         for mut net_cfg in config.networks {
+            let net_alias = net_cfg.network_name.clone();
             let root_pub = net_cfg.root_pub.expect("validated root_pub");
+            shared_tun.register_network_alias(net_alias, root_pub);
             if net_cfg.device_mode == DeviceMode::Tap && net_cfg.tun_name.is_none() {
                 // 每个 TAP 网络默认生成独立接口名，保广播域与 MAC 表物理隔离
                 net_cfg.tun_name = Some(format!("gboxtap-{}", root_pub.short_hex()));
@@ -202,9 +326,22 @@ impl KernelHub {
                     })
                     .await?;
                 manager.notify_device_applied().await;
+                tun_local_ips.push(IpAddr::V4(net.ip));
+                tun_cidrs.push(ipnet::IpNet::V4(net.network()));
+                if let Some(v6) = net.ipv6_network() {
+                    tun_cidrs.push(ipnet::IpNet::V6(v6));
+                }
             }
             managers.push(manager);
         }
+
+        let tun_names = config
+            .global
+            .tun_name
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>();
+        dialer.update_virtual_guard(tun_names, tun_cidrs, tun_local_ips);
 
         let networks = Arc::new(Mutex::new(managers));
         let hub = Self {

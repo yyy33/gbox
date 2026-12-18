@@ -82,6 +82,7 @@ impl EnhancedInboundInner {
         msg_type: MsgType,
         src: Ipv4Addr,
         packet: NetPacket<TransmissionBytes>,
+        allow_public_egress: bool,
     ) -> anyhow::Result<()> {
         let ethernet = packet.is_ethernet();
         let mut buf = packet.into_buffer();
@@ -164,7 +165,8 @@ impl EnhancedInboundInner {
                         return Ok(());
                     };
                     if frame.ethertype != EtherTypes::Ipv4 {
-                        self.inbound_turn(buf, network_addr, src, true).await?;
+                        self.inbound_turn(buf, network_addr, src, true, false)
+                            .await?;
                         return Ok(());
                     }
                     frame.payload_offset
@@ -215,7 +217,8 @@ impl EnhancedInboundInner {
                     exporter_buffers
                 };
                 for buf in buffers {
-                    self.inbound_turn(buf, network_addr, src, ethernet).await?;
+                    self.inbound_turn(buf, network_addr, src, ethernet, allow_public_egress)
+                        .await?;
                 }
             }
             MsgType::Broadcast => {
@@ -242,6 +245,7 @@ impl EnhancedInboundInner {
         network_addr: &NetworkAddr,
         src: Ipv4Addr,
         ethernet: bool,
+        allow_public_egress: bool,
     ) -> anyhow::Result<()> {
         if !self.hybrid_outbound.no_nat()
             && let Some(internal_nat_inbound) = self.internal_nat_inbound.as_ref()
@@ -265,7 +269,9 @@ impl EnhancedInboundInner {
             };
             let dest = ipv4.get_destination();
             if dest != network_addr.ip && !network_addr.network().contains(&dest) {
-                internal_nat_inbound.send(ip_data, network_addr).await?;
+                internal_nat_inbound
+                    .send_with_egress(ip_data, network_addr, allow_public_egress)
+                    .await?;
                 return Ok(());
             }
         }
@@ -284,9 +290,21 @@ impl EnhancedInbound {
         src: Ipv4Addr,
         packet: NetPacket<TransmissionBytes>,
     ) -> anyhow::Result<()> {
-        // Do not clone the data-plane Arc for every packet.  The ArcSwap
-        // guard pins one complete revision for this asynchronous delivery.
+        self.inbound_with_egress(network_addr, msg_type, src, packet, false)
+            .await
+    }
+
+    pub async fn inbound_with_egress(
+        &self,
+        network_addr: &NetworkAddr,
+        msg_type: MsgType,
+        src: Ipv4Addr,
+        packet: NetPacket<TransmissionBytes>,
+        allow_public_egress: bool,
+    ) -> anyhow::Result<()> {
         let inner = self.inner.load();
-        inner.inbound(network_addr, msg_type, src, packet).await
+        inner
+            .inbound(network_addr, msg_type, src, packet, allow_public_egress)
+            .await
     }
 }

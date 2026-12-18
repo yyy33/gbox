@@ -4,6 +4,8 @@ use crate::enhanced_tunnel::outbound::EnhancedOutbound;
 use crate::identity::NetworkId;
 use crate::nat::{AllowSubnetExternalRoute, NetInput};
 use crate::protocol::transmission::TransmissionBytes;
+use crate::proxy::stack::ProxyStackHandle;
+use crate::router::{PacketRouteTarget, UnifiedRouter};
 use crate::tun::general::{BytesCodec, DeviceConfig, create_device};
 use crate::utils::task_control::{SubTask, TaskGroup};
 use anyhow::Context;
@@ -14,9 +16,24 @@ use pnet_packet::ipv4::Ipv4Packet;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tun_rs::AsyncDevice;
 use tun_rs::async_framed::{DeviceFramedRead, DeviceFramedWrite};
+
+const PER_NETWORK_OUTBOUND_QUEUE_CAP: usize = 512;
+
+pub(crate) enum QueuedTunAction {
+    Virtual(TransmissionBytes),
+    Egress(TransmissionBytes),
+}
+
+struct NetworkOutboundQueue {
+    tx: Sender<QueuedTunAction>,
+    latest_outbound: Arc<RwLock<Option<EnhancedOutbound>>>,
+    drops: Arc<AtomicU64>,
+    _worker: SubTask,
+}
 
 /// 单网络挂载在共享 TUN 设备上的描述符与隔离规则。
 #[derive(Clone)]
@@ -45,6 +62,10 @@ impl TunDispatchTable {
 
     pub fn remove(&self, network_id: &NetworkId) {
         self.inner.write().remove(network_id);
+    }
+
+    pub fn get(&self, network_id: &NetworkId) -> Option<NetworkTunBinding> {
+        self.inner.read().get(network_id).cloned()
     }
 
     pub fn snapshot(&self) -> Vec<NetworkTunBinding> {
@@ -165,11 +186,14 @@ impl TunDispatchTable {
     }
 }
 
-/// 全局唯一共享 TUN 网卡宿主（多虚拟网络共用单一三层 TUN 接口）。
+/// 全局唯一共享 TUN 网卡宿主（多虚拟网络共用单一三层 TUN 接口 + 按网络独立有界非阻塞队列）。
 #[derive(Clone)]
 pub(crate) struct SharedTunHost {
     task_group: TaskGroup,
     dispatch: TunDispatchTable,
+    router: Arc<RwLock<UnifiedRouter>>,
+    queues: Arc<RwLock<HashMap<NetworkId, NetworkOutboundQueue>>>,
+    proxy_handle: Arc<RwLock<Option<ProxyStackHandle>>>,
     device: Arc<tokio::sync::Mutex<Option<Arc<AsyncDevice>>>>,
     sender: Sender<TransmissionBytes>,
     receiver: Arc<tokio::sync::Mutex<Option<Receiver<TransmissionBytes>>>>,
@@ -186,9 +210,14 @@ pub(crate) struct SharedTunHost {
 impl SharedTunHost {
     pub fn new(task_group: TaskGroup) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::channel(2048);
+        let dispatch = TunDispatchTable::default();
+        let router = UnifiedRouter::new(dispatch.clone());
         Self {
             task_group,
-            dispatch: TunDispatchTable::default(),
+            dispatch,
+            router: Arc::new(RwLock::new(router)),
+            queues: Arc::new(RwLock::new(HashMap::new())),
+            proxy_handle: Arc::new(RwLock::new(None)),
             device: Arc::new(tokio::sync::Mutex::new(None)),
             sender,
             receiver: Arc::new(tokio::sync::Mutex::new(Some(receiver))),
@@ -200,6 +229,89 @@ impl SharedTunHost {
             system_routes: Arc::new(tokio::sync::Mutex::new(None)),
             io_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn tun_write_sender(&self) -> Sender<TransmissionBytes> {
+        self.sender.clone()
+    }
+
+    pub fn attach_proxy_stack(&self, handle: ProxyStackHandle) {
+        *self.proxy_handle.write() = Some(handle);
+    }
+
+    pub fn configure_router(&self, configure: impl FnOnce(&mut UnifiedRouter)) {
+        let mut r = self.router.write();
+        configure(&mut r);
+    }
+
+    pub fn register_network_alias(&self, alias: String, id: NetworkId) {
+        self.router.read().register_network_alias(alias, id);
+    }
+
+    fn ensure_network_queue(&self, binding: &NetworkTunBinding) {
+        let mut guard = self.queues.write();
+        if let Some(existing) = guard.get(&binding.network_id) {
+            *existing.latest_outbound.write() = binding.outbound.clone();
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(PER_NETWORK_OUTBOUND_QUEUE_CAP);
+        let latest_outbound = Arc::new(RwLock::new(binding.outbound.clone()));
+        let worker_outbound = latest_outbound.clone();
+        let worker = self.task_group.spawn_restartable(async move {
+            while let Some(action) = rx.recv().await {
+                let outbound_opt = worker_outbound.read().clone();
+                let Some(outbound) = outbound_opt else {
+                    continue;
+                };
+                match action {
+                    QueuedTunAction::Virtual(pkt) => outbound.ip_outbound(pkt).await,
+                    QueuedTunAction::Egress(pkt) => outbound.egress_ipv4_outbound(pkt).await,
+                }
+            }
+        });
+        guard.insert(
+            binding.network_id,
+            NetworkOutboundQueue {
+                tx,
+                latest_outbound,
+                drops: Arc::new(AtomicU64::new(0)),
+                _worker: worker,
+            },
+        );
+    }
+
+    fn route_packet_nonblocking(&self, pkt: TransmissionBytes) {
+        let decision = self.router.read().classify_packet(pkt.as_ref());
+        match decision {
+            Some(PacketRouteTarget::VirtualNet(binding)) => {
+                if let Some(q) = self.queues.read().get(&binding.network_id)
+                    && q.tx.try_send(QueuedTunAction::Virtual(pkt)).is_err()
+                {
+                    q.drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(PacketRouteTarget::VirtualEgress(binding)) => {
+                if let Some(q) = self.queues.read().get(&binding.network_id)
+                    && q.tx.try_send(QueuedTunAction::Egress(pkt)).is_err()
+                {
+                    q.drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(PacketRouteTarget::ProxyStack) => {
+                if let Some(proxy) = self.proxy_handle.read().as_ref() {
+                    let _ = proxy.try_send(pkt);
+                }
+            }
+            Some(PacketRouteTarget::Drop) | None => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub fn dropped_packets(&self, network_id: &NetworkId) -> u64 {
+        self.queues
+            .read()
+            .get(network_id)
+            .map_or(0, |q| q.drops.load(Ordering::Relaxed))
     }
 
     /// 创建一个绑定到固定 `NetworkId` 的发送通道，所有注入都会经过防串网隔离校验。
@@ -271,7 +383,7 @@ impl SharedTunHost {
             .context("shared TUN receiver already consumed")?;
 
         let read_dev = device.clone();
-        let dispatch = self.dispatch.clone();
+        let host_reader = self.clone();
         let out_task = self.task_group.spawn_restartable(async move {
             let mut framed = DeviceFramedRead::new(read_dev, BytesCodec::new());
             framed.set_read_buffer_size(2048);
@@ -279,20 +391,8 @@ impl SharedTunHost {
                 let Ok(pkt) = res else {
                     break;
                 };
-                let target = if pkt.first().is_some_and(|v| v >> 4 == 6) {
-                    crate::virtual_ipv6::packet(pkt.as_ref()).and_then(|ip| {
-                        dispatch.select_outbound_ipv6(ip.get_source(), ip.get_destination())
-                    })
-                } else if let Some(ipv4) = Ipv4Packet::new(pkt.as_ref()) {
-                    dispatch.select_outbound_ipv4(ipv4.get_source(), ipv4.get_destination())
-                } else {
-                    None
-                };
-                if let Some(binding) = target
-                    && let Some(outbound) = binding.outbound
-                {
-                    outbound.ip_outbound(pkt).await;
-                }
+                // 全链路无阻塞非阻塞分流（try_send 满队即丢，彻底消除共享 TUN 跨网队头阻塞）
+                host_reader.route_packet_nonblocking(pkt);
             }
         });
 
@@ -314,16 +414,19 @@ impl SharedTunHost {
     }
 
     pub fn dispatch_upsert_only(&self, binding: NetworkTunBinding) {
+        self.ensure_network_queue(&binding);
         self.dispatch.upsert(binding);
     }
 
     pub async fn upsert_network(&self, binding: NetworkTunBinding) -> anyhow::Result<()> {
+        self.ensure_network_queue(&binding);
         self.dispatch.upsert(binding);
         self.reconcile_os_state().await
     }
 
     pub async fn remove_network(&self, network_id: &NetworkId) -> anyhow::Result<()> {
         self.dispatch.remove(network_id);
+        self.queues.write().remove(network_id);
         self.reconcile_os_state().await
     }
 
@@ -582,5 +685,84 @@ mod tests {
         // 正常 Net A 入站放行
         spoofed[12..16].copy_from_slice(&Ipv4Addr::new(100, 64, 10, 9).octets());
         assert!(table.validate_inbound_packet(net_a, &addr_a, &spoofed));
+    }
+
+    #[tokio::test]
+    async fn head_of_line_elimination_drops_congested_network_without_blocking_other_network() {
+        let tg = TaskGroup::new();
+        let host = SharedTunHost::new(tg.clone());
+
+        let net_a = NetworkId([0xaa; 32]);
+        let net_b = NetworkId([0xbb; 32]);
+        let mut b_a = binding(
+            0xaa,
+            "100.64.10.2",
+            vec![],
+            "fd11:1111:1111:1::/64",
+            "fd11:1111:1111:1::2",
+        );
+        let b_b = binding(
+            0xbb,
+            "100.64.20.5",
+            vec![],
+            "fd22:2222:2222:1::/64",
+            "fd22:2222:2222:1::5",
+        );
+        b_a.network_id = net_a;
+
+        host.dispatch.upsert(b_a);
+        host.dispatch.upsert(b_b);
+
+        // 为 Net A 注册一个容量为 1 且无消费者（模拟拥塞卡死）的队列；为 Net B 注册畅通接收队列
+        let (tx_a, _stalled_rx_a) = tokio::sync::mpsc::channel(1);
+        let drops_a = Arc::new(AtomicU64::new(0));
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(16);
+        let dummy_worker = tg.spawn_restartable(async {});
+        let dummy_worker_b = tg.spawn_restartable(async {});
+
+        host.queues.write().insert(
+            net_a,
+            NetworkOutboundQueue {
+                tx: tx_a,
+                latest_outbound: Arc::new(RwLock::new(None)),
+                drops: drops_a.clone(),
+                _worker: dummy_worker,
+            },
+        );
+        host.queues.write().insert(
+            net_b,
+            NetworkOutboundQueue {
+                tx: tx_b,
+                latest_outbound: Arc::new(RwLock::new(None)),
+                drops: Arc::new(AtomicU64::new(0)),
+                _worker: dummy_worker_b,
+            },
+        );
+
+        let make_v4 = |src: Ipv4Addr, dst: Ipv4Addr| {
+            let mut pkt = TransmissionBytes::zeroed_size(20, 0);
+            pkt[0] = 0x45;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt
+        };
+
+        // 连续向已塞满的 Net A 发送 5 个包：第 1 个入队，其余 4 个非阻塞尾丢弃（drops == 4）
+        for _ in 0..5 {
+            host.route_packet_nonblocking(make_v4(
+                Ipv4Addr::new(100, 64, 10, 2),
+                Ipv4Addr::new(100, 64, 10, 3),
+            ));
+        }
+        assert_eq!(drops_a.load(Ordering::Relaxed), 4);
+        assert_eq!(host.dropped_packets(&net_a), 4);
+        assert_eq!(host.dropped_packets(&net_b), 0);
+
+        // Net B 不受 Net A 队列拥塞影响，立即无阻塞收到包
+        host.route_packet_nonblocking(make_v4(
+            Ipv4Addr::new(100, 64, 20, 5),
+            Ipv4Addr::new(100, 64, 20, 9),
+        ));
+        assert!(rx_b.try_recv().is_ok());
     }
 }

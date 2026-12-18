@@ -27,6 +27,7 @@ pub mod cli;
 pub mod config_file;
 pub mod log;
 pub mod override_engine;
+pub mod stage3_cmd;
 
 fn main() -> anyhow::Result<()> {
     run_with_args(Args::parse())
@@ -48,6 +49,24 @@ fn run_with_args(args: Args) -> anyhow::Result<()> {
         }
         Command::Net { action } => {
             handle_net(action, args.conf.as_deref(), &args.overrides, args.json)
+        }
+        Command::Node { action } => {
+            stage3_cmd::handle_node(action, args.conf.as_deref(), &args.overrides, args.json)
+        }
+        Command::Group { action } => {
+            stage3_cmd::handle_group(action, args.conf.as_deref(), &args.overrides, args.json)
+        }
+        Command::Sub { action } => {
+            stage3_cmd::handle_sub(action, args.conf.as_deref(), &args.overrides, args.json)
+        }
+        Command::Rule { action } => {
+            stage3_cmd::handle_rule(action, args.conf.as_deref(), &args.overrides, args.json)
+        }
+        Command::Dns { action } => {
+            stage3_cmd::handle_dns(action, args.conf.as_deref(), &args.overrides, args.json)
+        }
+        Command::Profile { action } => {
+            stage3_cmd::handle_profile(action, args.conf.as_deref(), &args.overrides, args.json)
         }
     }
 }

@@ -1,3 +1,8 @@
+[alias]
+check-k2p = "clippy --locked --bin gbox --no-default-features --features k2p -- -D warnings"
+test-k2p = "test --locked -p vnt-core --no-default-features --features k2p"
+build-k2p = "build --locked --profile tiny --target mipsel-unknown-linux-musl --bin gbox --no-default-features --features k2p -Z build-std=std,panic_abort -Z panic-immediate-abort -Z build-std-features=optimize_for_size"
+
 [target.x86_64-unknown-linux-musl]
 rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static"]
 

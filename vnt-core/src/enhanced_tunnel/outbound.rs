@@ -98,6 +98,23 @@ impl EnhancedOutbound {
         inner.ipv4_outbound(data).await;
     }
 
+    pub async fn egress_ipv4_outbound(&self, data: TransmissionBytes) {
+        let inner = self.inner.load();
+        let Some(net) = inner.network.get() else {
+            return;
+        };
+        let Some(exit_peer) = inner.node_info_map.public_egress_peers().into_iter().next() else {
+            return;
+        };
+        if let Err(e) = inner
+            .hybrid_outbound
+            .ipv4_outbound_egress(net, data, exit_peer)
+            .await
+        {
+            log::debug!("L3 public_egress outbound error: {e:?}");
+        }
+    }
+
     pub async fn ethernet_outbound(&self, data: TransmissionBytes) -> Option<TransmissionBytes> {
         let inner = self.inner.load();
         inner.ethernet_outbound(data).await

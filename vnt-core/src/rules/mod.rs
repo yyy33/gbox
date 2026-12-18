@@ -1,0 +1,889 @@
+pub mod builtin_cn;
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use ipnet::IpNet;
+use parking_lot::RwLock;
+
+use self::builtin_cn::{
+    matches_cn_domain, matches_cn_ipv4, matches_private_domain, matches_private_ip,
+};
+use crate::proxy::dialer::{OutboundDialer, is_reserved_virtual_or_fake_ip};
+
+const GRS_MAGIC: &[u8; 8] = b"GBOXGRS1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleAction {
+    Direct,
+    Reject,
+    Target(String),
+}
+
+impl RuleAction {
+    pub fn parse(raw: &str) -> Self {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("DIRECT") {
+            Self::Direct
+        } else if s.eq_ignore_ascii_case("REJECT") || s.eq_ignore_ascii_case("BLOCK") {
+            Self::Reject
+        } else {
+            Self::Target(s.to_string())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Reject => "REJECT",
+            Self::Target(t) => t.as_str(),
+        }
+    }
+
+    pub fn is_net_egress(&self) -> Option<&str> {
+        match self {
+            Self::Target(s) => s.strip_prefix("net:"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RulesMode {
+    #[default]
+    Builtin,
+    Provider,
+}
+
+impl RulesMode {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "builtin" | "" => Ok(Self::Builtin),
+            "provider" | "custom" => Ok(Self::Provider),
+            other => anyhow::bail!("未知 rules_mode: {other}（支持 builtin / provider）"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl PortRange {
+    pub fn contains(&self, p: u16) -> bool {
+        p >= self.start && p <= self.end
+    }
+
+    pub fn parse_list(spec: &str) -> anyhow::Result<Vec<Self>> {
+        let mut out = Vec::new();
+        for part in spec.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((a, b)) = p.split_once('-') {
+                let start: u16 = a.trim().parse()?;
+                let end: u16 = b.trim().parse()?;
+                anyhow::ensure!(start <= end, "无效端口区间: {p}");
+                out.push(Self { start, end });
+            } else {
+                let v: u16 = p.parse()?;
+                out.push(Self { start: v, end: v });
+            }
+        }
+        anyhow::ensure!(!out.is_empty(), "端口匹配条件不能为空");
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleProviderDef {
+    pub name: String,
+    pub url: Option<String>,
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RuleMatcher {
+    Domain(String),
+    DomainSuffix(String),
+    DomainKeyword(String),
+    IpCidr(IpNet),
+    RuleSet(String),
+    GeoIp(String),
+    GeoSite(String),
+    Port(Vec<PortRange>),
+    Final,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleItem {
+    pub matcher: RuleMatcher,
+    pub action: RuleAction,
+}
+
+impl RuleItem {
+    pub fn from_config(rule_type: &str, value: Option<&str>, action: &str) -> anyhow::Result<Self> {
+        let act = RuleAction::parse(action);
+        let t = rule_type.trim().to_ascii_lowercase().replace('_', "-");
+        let val = value.unwrap_or("").trim();
+        let matcher = match t.as_str() {
+            "domain" => RuleMatcher::Domain(normalize_host(val)),
+            "domain-suffix" => RuleMatcher::DomainSuffix(normalize_host(val)),
+            "domain-keyword" => RuleMatcher::DomainKeyword(val.to_ascii_lowercase()),
+            "ip-cidr" | "ip-cidr6" => RuleMatcher::IpCidr(val.parse()?),
+            "rule-set" | "domain-set" | "ip-set" => RuleMatcher::RuleSet(val.to_string()),
+            "geoip" => RuleMatcher::GeoIp(val.to_ascii_lowercase()),
+            "geosite" => RuleMatcher::GeoSite(val.to_ascii_lowercase()),
+            "port" | "dst-port" => RuleMatcher::Port(PortRange::parse_list(val)?),
+            "final" | "match" => RuleMatcher::Final,
+            other => anyhow::bail!("未知规则类型: {other}"),
+        };
+        Ok(Self {
+            matcher,
+            action: act,
+        })
+    }
+}
+
+/// 紧凑二进制 `.grs` 规则库（排序数组 + 二分查找，O(log N) 低内存查询）。
+#[derive(Debug, Clone, Default)]
+pub struct CompiledGrsProvider {
+    pub domains_exact: Vec<String>,
+    pub domain_suffixes: Vec<String>,
+    pub v4_cidrs: Vec<(u32, u8)>,
+    pub v6_cidrs: Vec<(u128, u8)>,
+}
+
+impl CompiledGrsProvider {
+    /// 从纯文本规则列表 (`DOMAIN-SUFFIX,xxx` / `IP-CIDR,x.x.x.x/y` / `+.domain` / 裸网段) 编译为 `.grs`。
+    pub fn compile_from_text(text: &str) -> Self {
+        let mut p = Self::default();
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((kind, rest)) = line.split_once(',') {
+                let kind = kind.trim().to_ascii_uppercase();
+                let val = rest.split(',').next().unwrap_or("").trim();
+                match kind.as_str() {
+                    "DOMAIN" => p.domains_exact.push(normalize_host(val)),
+                    "DOMAIN-SUFFIX" => p.domain_suffixes.push(normalize_host(val)),
+                    "IP-CIDR" | "IP-CIDR6" => p.insert_cidr_str(val),
+                    _ => {}
+                }
+            } else if let Ok(net) = line.parse::<IpNet>() {
+                p.insert_ipnet(net);
+            } else if let Some(suf) = line.strip_prefix("+.").or_else(|| line.strip_prefix('.')) {
+                p.domain_suffixes.push(normalize_host(suf));
+            } else if line.contains('.') {
+                p.domain_suffixes.push(normalize_host(line));
+            }
+        }
+        p.finalize();
+        p
+    }
+
+    fn insert_cidr_str(&mut self, s: &str) {
+        if let Ok(net) = s.parse::<IpNet>() {
+            self.insert_ipnet(net);
+        }
+    }
+
+    fn insert_ipnet(&mut self, net: IpNet) {
+        match net {
+            IpNet::V4(v4) => {
+                self.v4_cidrs
+                    .push((u32::from(v4.network()), v4.prefix_len()));
+            }
+            IpNet::V6(v6) => {
+                self.v6_cidrs
+                    .push((u128::from(v6.network()), v6.prefix_len()));
+            }
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        self.domains_exact.sort();
+        self.domains_exact.dedup();
+        self.domain_suffixes.sort();
+        self.domain_suffixes.dedup();
+        self.v4_cidrs.sort();
+        self.v4_cidrs.dedup();
+        self.v6_cidrs.sort();
+        self.v6_cidrs.dedup();
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1024);
+        out.extend_from_slice(GRS_MAGIC);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(self.domains_exact.len() as u32).to_le_bytes());
+        for d in &self.domains_exact {
+            let b = d.as_bytes();
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(&(self.domain_suffixes.len() as u32).to_le_bytes());
+        for d in &self.domain_suffixes {
+            let b = d.as_bytes();
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(&(self.v4_cidrs.len() as u32).to_le_bytes());
+        for &(net, prefix) in &self.v4_cidrs {
+            out.extend_from_slice(&net.to_le_bytes());
+            out.push(prefix);
+        }
+        out.extend_from_slice(&(self.v6_cidrs.len() as u32).to_le_bytes());
+        for &(net, prefix) in &self.v6_cidrs {
+            out.extend_from_slice(&net.to_le_bytes());
+            out.push(prefix);
+        }
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+        if data.len() < 10 || &data[..8] != GRS_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .grs header magic",
+            ));
+        }
+        let ver = u16::from_le_bytes([data[8], data[9]]);
+        if ver != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .grs version {ver}"),
+            ));
+        }
+        let mut pos = 10usize;
+        let read_u32 = |pos: &mut usize| -> io::Result<u32> {
+            let slice = data.get(*pos..*pos + 4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated .grs u32")
+            })?;
+            *pos += 4;
+            Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+        };
+        let read_u16 = |pos: &mut usize| -> io::Result<u16> {
+            let slice = data.get(*pos..*pos + 2).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated .grs u16")
+            })?;
+            *pos += 2;
+            Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+        };
+
+        let exact_cnt = read_u32(&mut pos)? as usize;
+        let mut domains_exact = Vec::with_capacity(exact_cnt.min(100_000));
+        for _ in 0..exact_cnt {
+            let len = read_u16(&mut pos)? as usize;
+            let s = data.get(pos..pos + len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated .grs exact domain")
+            })?;
+            pos += len;
+            domains_exact.push(
+                std::str::from_utf8(s)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 domain"))?
+                    .to_string(),
+            );
+        }
+
+        let suf_cnt = read_u32(&mut pos)? as usize;
+        let mut domain_suffixes = Vec::with_capacity(suf_cnt.min(200_000));
+        for _ in 0..suf_cnt {
+            let len = read_u16(&mut pos)? as usize;
+            let s = data.get(pos..pos + len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated .grs suffix domain")
+            })?;
+            pos += len;
+            domain_suffixes.push(
+                std::str::from_utf8(s)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 suffix"))?
+                    .to_string(),
+            );
+        }
+
+        let v4_cnt = read_u32(&mut pos)? as usize;
+        let mut v4_cidrs = Vec::with_capacity(v4_cnt.min(200_000));
+        for _ in 0..v4_cnt {
+            let slice = data.get(pos..pos + 5).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated .grs v4 cidr")
+            })?;
+            pos += 5;
+            let net = u32::from_le_bytes(slice[..4].try_into().unwrap());
+            let prefix = slice[4];
+            v4_cidrs.push((net, prefix));
+        }
+
+        let v6_cnt = read_u32(&mut pos)? as usize;
+        let mut v6_cidrs = Vec::with_capacity(v6_cnt.min(200_000));
+        for _ in 0..v6_cnt {
+            let slice = data.get(pos..pos + 17).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated .grs v6 cidr")
+            })?;
+            pos += 17;
+            let net = u128::from_le_bytes(slice[..16].try_into().unwrap());
+            let prefix = slice[16];
+            v6_cidrs.push((net, prefix));
+        }
+
+        Ok(Self {
+            domains_exact,
+            domain_suffixes,
+            v4_cidrs,
+            v6_cidrs,
+        })
+    }
+
+    pub fn matches_domain(&self, normalized: &str) -> bool {
+        if self
+            .domains_exact
+            .binary_search_by(|d| d.as_str().cmp(normalized))
+            .is_ok()
+        {
+            return true;
+        }
+        let mut cur = normalized;
+        loop {
+            if self
+                .domain_suffixes
+                .binary_search_by(|s| s.as_str().cmp(cur))
+                .is_ok()
+            {
+                return true;
+            }
+            let Some((_, rest)) = cur.split_once('.') else {
+                break;
+            };
+            cur = rest;
+        }
+        false
+    }
+
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let raw = u32::from(v4);
+                self.v4_cidrs.iter().any(|&(net, prefix)| {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix.min(32))
+                    };
+                    (raw & mask) == (net & mask)
+                })
+            }
+            IpAddr::V6(v6) => {
+                let raw = u128::from(v6);
+                self.v6_cidrs.iter().any(|&(net, prefix)| {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u128 << (128 - prefix.min(128))
+                    };
+                    (raw & mask) == (net & mask)
+                })
+            }
+        }
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.domains_exact.len(),
+            self.domain_suffixes.len(),
+            self.v4_cidrs.len(),
+            self.v6_cidrs.len(),
+        )
+    }
+}
+
+pub fn load_provider_from_file(path: &Path) -> io::Result<CompiledGrsProvider> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(GRS_MAGIC) {
+        CompiledGrsProvider::from_bytes(&bytes)
+    } else {
+        let text = String::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 rule text file"))?;
+        Ok(CompiledGrsProvider::compile_from_text(&text))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchOutcome {
+    pub action: RuleAction,
+    pub matched_rule: String,
+    pub is_layer0: bool,
+}
+
+#[derive(Debug, Default)]
+struct RuleEngineState {
+    mode: RulesMode,
+    default_action: RuleAction,
+    rules: Vec<RuleItem>,
+    providers: HashMap<String, CompiledGrsProvider>,
+    layer0_bypass_hosts: HashSet<String>,
+    layer0_bypass_ips: HashSet<IpAddr>,
+    layer0_bypass_nets: Vec<IpNet>,
+}
+
+impl Default for RuleAction {
+    fn default() -> Self {
+        Self::Target("PROXY".to_string())
+    }
+}
+
+/// 统一四级层序规则引擎（第 0 层防环路铁律 > 用户/Profile 自定义规则 > 内置 25KB 规则集 > 默认兜底策略）。
+#[derive(Clone, Debug)]
+pub struct RuleEngine {
+    state: std::sync::Arc<RwLock<RuleEngineState>>,
+}
+
+impl Default for RuleEngine {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Arc::new(RwLock::new(RuleEngineState::default())),
+        }
+    }
+}
+
+impl RuleEngine {
+    pub fn new(mode: RulesMode, default_action: RuleAction, rules: Vec<RuleItem>) -> Self {
+        Self {
+            state: std::sync::Arc::new(RwLock::new(RuleEngineState {
+                mode,
+                default_action,
+                rules,
+                ..Default::default()
+            })),
+        }
+    }
+
+    pub fn update_rules(&self, mode: RulesMode, default_action: RuleAction, rules: Vec<RuleItem>) {
+        let mut g = self.state.write();
+        g.mode = mode;
+        g.default_action = default_action;
+        g.rules = rules;
+    }
+
+    pub fn set_provider(&self, name: impl Into<String>, provider: CompiledGrsProvider) {
+        self.state.write().providers.insert(name.into(), provider);
+    }
+
+    pub fn update_layer0_bypass(
+        &self,
+        hosts: impl IntoIterator<Item = String>,
+        ips: impl IntoIterator<Item = IpAddr>,
+        nets: impl IntoIterator<Item = IpNet>,
+    ) {
+        let mut g = self.state.write();
+        g.layer0_bypass_hosts = hosts.into_iter().map(|h| normalize_host(&h)).collect();
+        g.layer0_bypass_ips = ips.into_iter().collect();
+        g.layer0_bypass_nets = nets.into_iter().collect();
+    }
+
+    pub fn load_cached_providers(&self, providers: &[RuleProviderDef], cache_dir: &Path) {
+        for def in providers {
+            let path = def
+                .path
+                .clone()
+                .unwrap_or_else(|| cache_dir.join("rules").join(format!("{}.grs", def.name)));
+            match load_provider_from_file(&path) {
+                Ok(compiled) => {
+                    let (e, s, v4, v6) = compiled.stats();
+                    log::info!(
+                        "loaded rule provider '{}' from {} (exact={}, suffix={}, v4={}, v6={})",
+                        def.name,
+                        path.display(),
+                        e,
+                        s,
+                        v4,
+                        v6
+                    );
+                    self.set_provider(&def.name, compiled);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "rule provider '{}' cache unavailable at {} ({err}); degrading cleanly",
+                        def.name,
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// 核心分流判定入口：先查第 0 层铁律，再按当前生效 `RulesMode` 执行匹配。
+    pub fn evaluate(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> MatchOutcome {
+        let g = self.state.read();
+        let norm_domain = domain.map(normalize_host).filter(|s| !s.is_empty());
+
+        // --- 第 0 层：防环路与内网铁律（最高优先级，任何用户规则不得覆盖）---
+        if let Some(d) = norm_domain.as_deref()
+            && (matches_private_domain(d) || g.layer0_bypass_hosts.contains(d))
+        {
+            return MatchOutcome {
+                action: RuleAction::Direct,
+                matched_rule: "layer0:private_or_infra_domain".to_string(),
+                is_layer0: true,
+            };
+        }
+        if let Some(addr) = ip
+            && (matches_private_ip(addr)
+                || is_reserved_virtual_or_fake_ip(addr)
+                || g.layer0_bypass_ips.contains(&addr)
+                || g.layer0_bypass_nets.iter().any(|n| n.contains(&addr)))
+        {
+            return MatchOutcome {
+                action: RuleAction::Direct,
+                matched_rule: "layer0:private_or_infra_ip".to_string(),
+                is_layer0: true,
+            };
+        }
+
+        // --- 内置模式 (builtin:private + builtin:cn-core) ---
+        if matches!(g.mode, RulesMode::Builtin) && g.rules.is_empty() {
+            if let Some(d) = norm_domain.as_deref()
+                && matches_cn_domain(d)
+            {
+                return MatchOutcome {
+                    action: RuleAction::Direct,
+                    matched_rule: "builtin:cn-core(domain)".to_string(),
+                    is_layer0: false,
+                };
+            }
+            if let Some(IpAddr::V4(v4)) = ip
+                && matches_cn_ipv4(v4)
+            {
+                return MatchOutcome {
+                    action: RuleAction::Direct,
+                    matched_rule: "builtin:cn-core(ip)".to_string(),
+                    is_layer0: false,
+                };
+            }
+            return MatchOutcome {
+                action: g.default_action.clone(),
+                matched_rule: "default_action".to_string(),
+                is_layer0: false,
+            };
+        }
+
+        // --- 规则列表 / Provider 模式 ---
+        for item in &g.rules {
+            if matches_item(&g, &item.matcher, norm_domain.as_deref(), ip, port) {
+                return MatchOutcome {
+                    action: item.action.clone(),
+                    matched_rule: describe_matcher(&item.matcher),
+                    is_layer0: false,
+                };
+            }
+        }
+
+        // Provider 模式下依然保留内置 CN-core 作为可选兜底？若规则有 FINAL 会被上面截获，
+        // 否则若处于 Builtin 模式且额外加了几条规则，也走 builtin:cn-core 后落 default_action。
+        if matches!(g.mode, RulesMode::Builtin)
+            && (norm_domain.as_deref().is_some_and(matches_cn_domain)
+                || matches!(ip, Some(IpAddr::V4(v4)) if matches_cn_ipv4(v4)))
+        {
+            return MatchOutcome {
+                action: RuleAction::Direct,
+                matched_rule: "builtin:cn-core".to_string(),
+                is_layer0: false,
+            };
+        }
+
+        MatchOutcome {
+            action: g.default_action.clone(),
+            matched_rule: "default_action".to_string(),
+            is_layer0: false,
+        }
+    }
+
+    pub fn provider_stats(&self) -> Vec<(String, (usize, usize, usize, usize))> {
+        self.state
+            .read()
+            .providers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.stats()))
+            .collect()
+    }
+}
+
+fn matches_item(
+    g: &RuleEngineState,
+    matcher: &RuleMatcher,
+    domain: Option<&str>,
+    ip: Option<IpAddr>,
+    port: u16,
+) -> bool {
+    match matcher {
+        RuleMatcher::Domain(exact) => domain.is_some_and(|d| d == exact),
+        RuleMatcher::DomainSuffix(suf) => domain.is_some_and(|d| domain_suffix_match(d, suf)),
+        RuleMatcher::DomainKeyword(kw) => domain.is_some_and(|d| d.contains(kw.as_str())),
+        RuleMatcher::IpCidr(net) => ip.is_some_and(|addr| net.contains(&addr)),
+        RuleMatcher::Port(ranges) => ranges.iter().any(|r| r.contains(port)),
+        RuleMatcher::GeoIp(tag) => match tag.as_str() {
+            "private" | "lan" => ip.is_some_and(matches_private_ip),
+            "cn" => matches!(ip, Some(IpAddr::V4(v4)) if matches_cn_ipv4(v4)),
+            name => g
+                .providers
+                .get(name)
+                .is_some_and(|p| ip.is_some_and(|a| p.matches_ip(a))),
+        },
+        RuleMatcher::GeoSite(tag) => match tag.as_str() {
+            "private" | "lan" => domain.is_some_and(matches_private_domain),
+            "cn" => domain.is_some_and(matches_cn_domain),
+            name => g
+                .providers
+                .get(name)
+                .is_some_and(|p| domain.is_some_and(|d| p.matches_domain(d))),
+        },
+        RuleMatcher::RuleSet(set_id) => match set_id.as_str() {
+            "builtin:private" => {
+                domain.is_some_and(matches_private_domain) || ip.is_some_and(matches_private_ip)
+            }
+            "builtin:cn-core" => {
+                domain.is_some_and(matches_cn_domain)
+                    || matches!(ip, Some(IpAddr::V4(v4)) if matches_cn_ipv4(v4))
+            }
+            other => {
+                let name = other.strip_prefix("provider:").unwrap_or(other);
+                g.providers.get(name).is_some_and(|p| {
+                    domain.is_some_and(|d| p.matches_domain(d))
+                        || ip.is_some_and(|a| p.matches_ip(a))
+                })
+            }
+        },
+        RuleMatcher::Final => true,
+    }
+}
+
+fn describe_matcher(m: &RuleMatcher) -> String {
+    match m {
+        RuleMatcher::Domain(v) => format!("domain:{v}"),
+        RuleMatcher::DomainSuffix(v) => format!("domain_suffix:{v}"),
+        RuleMatcher::DomainKeyword(v) => format!("domain_keyword:{v}"),
+        RuleMatcher::IpCidr(v) => format!("ip_cidr:{v}"),
+        RuleMatcher::RuleSet(v) => format!("rule_set:{v}"),
+        RuleMatcher::GeoIp(v) => format!("geoip:{v}"),
+        RuleMatcher::GeoSite(v) => format!("geosite:{v}"),
+        RuleMatcher::Port(_) => "port".to_string(),
+        RuleMatcher::Final => "final".to_string(),
+    }
+}
+
+pub fn normalize_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn domain_suffix_match(domain: &str, suffix: &str) -> bool {
+    if domain.is_empty() || suffix.is_empty() {
+        return false;
+    }
+    domain == suffix
+        || domain
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// 刷新并编译规则集至 `<cache_dir>/rules/<name>.grs`（失败时保留本地已有缓存）。
+pub async fn refresh_rule_provider(
+    def: &RuleProviderDef,
+    cache_dir: &Path,
+    dialer: &OutboundDialer,
+) -> anyhow::Result<CompiledGrsProvider> {
+    let Some(url) = def.url.as_deref() else {
+        let local = def
+            .path
+            .clone()
+            .unwrap_or_else(|| cache_dir.join("rules").join(format!("{}.grs", def.name)));
+        return Ok(load_provider_from_file(&local)?);
+    };
+    let bytes = fetch_url_bytes_bypass_tun(url, dialer).await?;
+    let compiled = if bytes.starts_with(GRS_MAGIC) {
+        CompiledGrsProvider::from_bytes(&bytes)?
+    } else {
+        let text = String::from_utf8(bytes)?;
+        CompiledGrsProvider::compile_from_text(&text)
+    };
+    let target = def
+        .path
+        .clone()
+        .unwrap_or_else(|| cache_dir.join("rules").join(format!("{}.grs", def.name)));
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&target, compiled.to_bytes())?;
+    Ok(compiled)
+}
+
+/// 使用防环路拨号逻辑拉取 HTTP(S) 内容（无 `dynamic-http` 时仅支持明文 HTTP）。
+pub async fn fetch_url_bytes_bypass_tun(
+    url: &str,
+    dialer: &OutboundDialer,
+) -> anyhow::Result<Vec<u8>> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") {
+        #[cfg(feature = "dynamic-http")]
+        {
+            // 先使用 OutboundDialer 进行引导解析并确认未命中虚拟网段，再走 HTTPS 请求
+            let without = trimmed.trim_start_matches("https://");
+            let host_port = without.split('/').next().unwrap_or("");
+            let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+                (h, p.parse::<u16>().unwrap_or(443))
+            } else {
+                (host_port, 443)
+            };
+            let resolved = dialer.resolve_host(host, port).await?;
+            let builder = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .resolve(host, resolved[0]);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let builder = if let Some(iface) = dialer.explicit_interface_name() {
+                builder.interface(iface)
+            } else {
+                builder
+            };
+            let client = builder.build()?;
+            let resp = client.get(trimmed).send().await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP 状态码异常: {}", resp.status());
+            }
+            let body = resp.bytes().await?;
+            return Ok(body.to_vec());
+        }
+        #[cfg(not(feature = "dynamic-http"))]
+        {
+            let _ = dialer;
+            anyhow::bail!(
+                "下载 HTTPS 资源 ({trimmed}) 需要 Cargo feature \"dynamic-http\"（路由器离线环境可预置 .grs/.yaml 缓存）"
+            );
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (host_port, path) = match rest.split_once('/') {
+            Some((hp, p)) => (hp, format!("/{p}")),
+            None => (rest, "/".to_string()),
+        };
+        let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+            (h, p.parse::<u16>().unwrap_or(80))
+        } else {
+            (host_port, 80)
+        };
+        let mut stream = dialer.connect_tcp_host(host, port).await?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: gbox/0.3\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await?;
+        let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            anyhow::bail!("HTTP 响应缺少头部结束标记");
+        };
+        return Ok(raw[pos + 4..].to_vec());
+    }
+
+    anyhow::bail!("不支持的 URL 协议: {url}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn layer0_iron_law_always_overrides_user_proxy_rules() {
+        let engine = RuleEngine::new(
+            RulesMode::Provider,
+            RuleAction::Target("PROXY".to_string()),
+            vec![
+                RuleItem::from_config("domain-suffix", Some("vnt"), "PROXY").unwrap(),
+                RuleItem::from_config("ip-cidr", Some("100.64.0.0/10"), "PROXY").unwrap(),
+                RuleItem::from_config("final", None, "PROXY").unwrap(),
+            ],
+        );
+        engine.update_layer0_bypass(
+            vec!["proxy.example.com".to_string()],
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))],
+            vec!["192.168.50.0/24".parse().unwrap()],
+        );
+
+        let r_vnt = engine.evaluate(Some("nas.vnt"), None, 80);
+        assert!(r_vnt.is_layer0);
+        assert_eq!(r_vnt.action, RuleAction::Direct);
+
+        let r_cgnat = engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(100, 65, 1, 2))), 443);
+        assert!(r_cgnat.is_layer0);
+        assert_eq!(r_cgnat.action, RuleAction::Direct);
+
+        let r_proxy_host = engine.evaluate(Some("proxy.example.com"), None, 443);
+        assert!(r_proxy_host.is_layer0);
+        assert_eq!(r_proxy_host.action, RuleAction::Direct);
+
+        let r_bootstrap_ip =
+            engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 443);
+        assert!(r_bootstrap_ip.is_layer0);
+        assert_eq!(r_bootstrap_ip.action, RuleAction::Direct);
+    }
+
+    #[test]
+    fn builtin_mode_matches_cn_core_and_falls_back_to_proxy() {
+        let engine = RuleEngine::default();
+        assert_eq!(
+            engine.evaluate(Some("www.baidu.com"), None, 443).action,
+            RuleAction::Direct
+        );
+        assert_eq!(
+            engine.evaluate(Some("sub.custom.cn"), None, 443).action,
+            RuleAction::Direct
+        );
+        assert_eq!(
+            engine.evaluate(Some("www.google.com"), None, 443).action,
+            RuleAction::Target("PROXY".to_string())
+        );
+        assert_eq!(
+            engine
+                .evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), 443)
+                .action,
+            RuleAction::Target("PROXY".to_string())
+        );
+    }
+
+    #[test]
+    fn grs_binary_roundtrip_and_offline_degradation() {
+        let raw = "DOMAIN,exact.example.org\nDOMAIN-SUFFIX,corp.example\nIP-CIDR,45.33.32.156/32\n+.cdn.test\n";
+        let compiled = CompiledGrsProvider::compile_from_text(raw);
+        let bytes = compiled.to_bytes();
+        let reloaded = CompiledGrsProvider::from_bytes(&bytes).unwrap();
+        assert!(reloaded.matches_domain("exact.example.org"));
+        assert!(reloaded.matches_domain("a.corp.example"));
+        assert!(reloaded.matches_domain("img.cdn.test"));
+        assert!(!reloaded.matches_domain("other.com"));
+        assert!(reloaded.matches_ip("45.33.32.156".parse().unwrap()));
+
+        let engine = RuleEngine::new(
+            RulesMode::Provider,
+            RuleAction::Direct,
+            vec![
+                RuleItem::from_config("rule-set", Some("provider:custom"), "PROXY").unwrap(),
+                RuleItem::from_config("rule-set", Some("provider:missing"), "REJECT").unwrap(),
+            ],
+        );
+        engine.set_provider("custom", reloaded);
+        assert_eq!(
+            engine.evaluate(Some("api.corp.example"), None, 443).action,
+            RuleAction::Target("PROXY".to_string())
+        );
+        // 缺失的外置 provider 优雅降级，不中断执行
+        assert_eq!(
+            engine.evaluate(Some("unknown.io"), None, 443).action,
+            RuleAction::Direct
+        );
+    }
+}

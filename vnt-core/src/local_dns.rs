@@ -152,9 +152,14 @@ impl P2pDnsBridge for NetworkDnsBridge {
 pub(crate) struct LocalDnsResolver {
     networks: Arc<RwLock<HashMap<NetworkId, DnsNetworkEntry>>>,
     bridges: Arc<RwLock<HashMap<NetworkId, Arc<NetworkDnsBridge>>>>,
+    unified: Arc<RwLock<Option<crate::dns::SharedUnifiedDns>>>,
 }
 
 impl LocalDnsResolver {
+    pub fn set_unified_dns(&self, engine: Option<crate::dns::SharedUnifiedDns>) {
+        *self.unified.write() = engine;
+    }
+
     pub fn upsert_network(&self, entry: DnsNetworkEntry, bridge: Arc<NetworkDnsBridge>) {
         let id = entry.root_pub;
         self.networks.write().insert(id, entry);
@@ -167,7 +172,18 @@ impl LocalDnsResolver {
     }
 
     pub async fn resolve_wire_query(&self, raw: &[u8]) -> Option<Vec<u8>> {
-        let packet = Packet::parse(raw).ok()?;
+        let Ok(packet) = Packet::parse(raw) else {
+            if let Some((_id, qname, _)) = crate::dns::parse_wire_question(raw)
+                && (qname == "vnt" || qname.ends_with(".vnt"))
+            {
+                return build_rcode_from_raw_query(raw, 0);
+            }
+            let unified_opt = self.unified.read().clone();
+            if let Some(unified) = unified_opt {
+                return unified.resolve_non_local(raw).await;
+            }
+            return None;
+        };
         let question = packet.questions.first()?;
         let qname = question
             .qname
@@ -211,7 +227,11 @@ impl LocalDnsResolver {
             return build_rcode_from_raw_query(raw, 2); // SERVFAIL
         }
 
-        // 非 .vnt 且非配置私有后缀 -> REFUSED (RCODE=5)，严格留待阶段 3 接管系统 53 端口
+        // 若已挂接阶段 3 三层统一 DNS 引擎，则非 .vnt / 非私有后缀转交 Layer 2/3；否则按 Stage 2 保守返回 REFUSED
+        let unified_opt = self.unified.read().clone();
+        if let Some(unified) = unified_opt {
+            return unified.resolve_non_local(raw).await;
+        }
         build_rcode_from_raw_query(raw, 5)
     }
 

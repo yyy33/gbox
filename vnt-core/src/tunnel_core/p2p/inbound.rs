@@ -663,8 +663,16 @@ impl P2pInboundHandler {
                 if !self.is_l3_mesh_authorized(&ctx.src_ip) {
                     return Ok(());
                 }
+                let allow_egress = self
+                    .self_effective_caps()
+                    .contains(CapabilitySet::PUBLIC_EGRESS)
+                    && self.authorized_peer(&ctx.src_ip).is_some_and(|n| {
+                        self.governance
+                            .granted_capabilities(&n.node_pub.0)
+                            .contains(CapabilitySet::PUBLIC_EGRESS)
+                    });
                 self.enhanced_inbound
-                    .inbound(net, ctx.msg_type, ctx.src_ip, net_packet)
+                    .inbound_with_egress(net, ctx.msg_type, ctx.src_ip, net_packet, allow_egress)
                     .await?;
             }
             MsgType::Broadcast => {

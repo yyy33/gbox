@@ -195,7 +195,7 @@ fn navigate_intermediate<'a>(
                     .and_then(toml::Value::as_str)
                     == Some(segment)
             });
-            found.ok_or_else(|| anyhow!("network '{segment}' not found in [[networks]]"))
+            found.ok_or_else(|| anyhow!("entry '{segment}' not found in TOML array"))
         }
         _ => Err(anyhow!(
             "cannot traverse segment '{segment}' on non-container TOML value"
@@ -441,5 +441,58 @@ invite = "gbox://join?v=2&p=work"
         assert!(apply_overrides(&mut doc, &["tun.mtu+=10".into()]).is_err());
         assert!(apply_overrides(&mut doc, &["tun.mtu-=10".into()]).is_err());
         assert!(apply_overrides(&mut doc, &["=bad".into()]).is_err());
+    }
+
+    #[test]
+    fn overrides_stage3_named_arrays_and_nested_dns() {
+        let mut doc: toml::Value = toml::from_str(
+            r#"
+active_profile = "rule"
+
+[dns.fakeip]
+enabled = true
+cidr = "198.18.0.0/15"
+
+[[node_groups]]
+name = "PROXY"
+strategy = "url_test"
+members = ["node-a"]
+tolerance_ms = 50
+
+[[subscriptions]]
+name = "airport"
+url = "https://example.com/sub"
+auto_tags = true
+"#,
+        )
+        .unwrap();
+
+        apply_overrides(
+            &mut doc,
+            &[
+                "active_profile=global".into(),
+                "dns.fakeip.enabled=false".into(),
+                "node_groups.PROXY.tolerance_ms=100".into(),
+                "node_groups.PROXY.members+=node-b".into(),
+                "subscriptions.airport.auto_tags=false".into(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(doc["active_profile"].as_str(), Some("global"));
+        assert_eq!(doc["dns"]["fakeip"]["enabled"].as_bool(), Some(false));
+        let groups = doc["node_groups"].as_array().unwrap();
+        assert_eq!(groups[0]["tolerance_ms"].as_integer(), Some(100));
+        assert_eq!(
+            groups[0]["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["node-a", "node-b"]
+        );
+        let subs = doc["subscriptions"].as_array().unwrap();
+        assert_eq!(subs[0]["auto_tags"].as_bool(), Some(false));
     }
 }

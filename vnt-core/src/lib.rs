@@ -3,6 +3,7 @@ pub(crate) mod compression;
 pub mod context;
 pub mod core;
 pub mod crypto;
+pub mod dns;
 pub(crate) mod ethernet;
 pub(crate) mod event_script;
 #[cfg(feature = "fec")]
@@ -14,6 +15,9 @@ pub mod log_manager;
 pub mod nat;
 pub mod network_info;
 pub mod protocol;
+pub mod proxy;
+pub(crate) mod router;
+pub mod rules;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 mod system_subnet_routes;
 #[cfg(feature = "quic")]

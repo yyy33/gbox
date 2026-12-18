@@ -8,18 +8,33 @@ use std::path::{Path, PathBuf};
 use vnt_core::capabilities::CapabilitySet;
 use vnt_core::context::config::{
     Config, DEFAULT_DNS_LISTEN, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig,
-    KernelGlobalConfig, LogLevel, MAX_MTU, MIN_MTU, PeerAddress, PunchRule, TurnRule, VirtualIp,
+    KernelGlobalConfig, KernelProxyConfig, LogLevel, MAX_MTU, MIN_MTU, PeerAddress, PunchRule,
+    TurnRule, VirtualIp,
 };
+use vnt_core::dns::direct::DirectDnsConfig;
+use vnt_core::dns::fakeip::FakeIpConfig;
 use vnt_core::identity::{
     InvitePayload, NetworkId, NetworkRootFile, decode_psk, normalize_network_name,
 };
 use vnt_core::nat::{NetInput, SubnetMapping};
 use vnt_core::port_mapping::PortMapping;
+use vnt_core::proxy::health::{GroupStrategy, NodeGroupConfig};
+use vnt_core::proxy::stack::SniffConfig;
+use vnt_core::proxy::subscription::SubscriptionSource;
+use vnt_core::proxy::uri::{
+    decode_32byte_b64, decode_hex_bytes, parse_proxy_uri, parse_uuid_bytes,
+};
+use vnt_core::proxy::{
+    ProtocolConfig, ProxyNodeConfig, TransportConfig, TransportKind, check_node_compiled_features,
+};
+use vnt_core::rules::{RuleAction, RuleItem, RuleProviderDef, RulesMode};
 use vnt_core::utils::paths;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GboxFileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
     #[serde(default)]
     pub device: DeviceSection,
     #[serde(default)]
@@ -30,6 +45,18 @@ pub struct GboxFileConfig {
     pub networks: Vec<NetworkSection>,
     #[serde(default)]
     pub dns: DnsSection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<SubscriptionSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_groups: Vec<NodeGroupSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_providers: Vec<RuleProviderSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RuleSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<ProfileSection>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -63,6 +90,150 @@ pub struct P2pSection {
 #[serde(deny_unknown_fields)]
 pub struct DnsSection {
     pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hijack_tun_53: Option<bool>,
+    #[serde(default, skip_serializing_if = "DnsDirectSection::is_empty")]
+    pub direct: DnsDirectSection,
+    #[serde(default, skip_serializing_if = "DnsFakeIpSection::is_empty")]
+    pub fakeip: DnsFakeIpSection,
+    #[serde(default, skip_serializing_if = "DnsSniffingSection::is_empty")]
+    pub sniffing: DnsSniffingSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsDirectSection {
+    pub upstreams: Option<Vec<String>>,
+    pub bootstrap_dns: Option<Vec<String>>,
+    pub failover_threshold: Option<u32>,
+    pub recovery_probe_sec: Option<u64>,
+    pub timeout_ms: Option<u64>,
+}
+
+impl DnsDirectSection {
+    pub fn is_empty(&self) -> bool {
+        self.upstreams.is_none()
+            && self.bootstrap_dns.is_none()
+            && self.failover_threshold.is_none()
+            && self.recovery_probe_sec.is_none()
+            && self.timeout_ms.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsFakeIpSection {
+    pub enabled: Option<bool>,
+    pub ipv4_cidr: Option<Ipv4Net>,
+    pub ipv6_cidr: Option<Ipv6Net>,
+    pub pool_size: Option<usize>,
+    pub exclude_suffixes: Option<Vec<String>>,
+}
+
+impl DnsFakeIpSection {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.ipv4_cidr.is_none()
+            && self.ipv6_cidr.is_none()
+            && self.pool_size.is_none()
+            && self.exclude_suffixes.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsSniffingSection {
+    pub tls: Option<bool>,
+    pub http: Option<bool>,
+    pub override_dest: Option<bool>,
+    pub timeout_ms: Option<u64>,
+}
+
+impl DnsSniffingSection {
+    pub fn is_empty(&self) -> bool {
+        self.tls.is_none()
+            && self.http.is_none()
+            && self.override_dest.is_none()
+            && self.timeout_ms.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionSection {
+    pub name: String,
+    pub url: String,
+    pub interval_sec: Option<u64>,
+    pub auto_tags: Option<bool>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSection {
+    pub name: String,
+    pub uri: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub cipher: Option<String>,
+    pub password: Option<String>,
+    pub uuid: Option<String>,
+    pub flow: Option<String>,
+    pub transport: Option<String>,
+    pub tls: Option<bool>,
+    pub sni: Option<String>,
+    pub alpn: Option<Vec<String>>,
+    pub skip_cert_verify: Option<bool>,
+    pub ws_path: Option<String>,
+    pub ws_host: Option<String>,
+    pub reality_pbk: Option<String>,
+    pub reality_sid: Option<String>,
+    pub obfs_password: Option<String>,
+    pub up_mbps: Option<u64>,
+    pub down_mbps: Option<u64>,
+    pub udp: Option<bool>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeGroupSection {
+    pub name: String,
+    pub strategy: Option<String>,
+    pub members: Vec<String>,
+    pub probe_url: Option<String>,
+    pub interval_sec: Option<u64>,
+    pub tolerance_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleProviderSection {
+    pub name: String,
+    pub url: Option<String>,
+    pub path: Option<PathBuf>,
+    pub format: Option<String>,
+    pub interval_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSection {
+    #[serde(rename = "type")]
+    pub rule_type: String,
+    pub value: Option<String>,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSection {
+    pub name: String,
+    pub rules_mode: Option<String>,
+    pub default_group: Option<String>,
+    pub rules: Option<Vec<RuleSection>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -289,7 +460,8 @@ pub fn resolve_and_validate(
         all_networks.push(mat);
     }
 
-    let effective_file = materialize_file_config(&global, all_networks.clone());
+    let proxy = build_kernel_proxy_config(file, conf_dir, !active_configs.is_empty())?;
+    let effective_file = materialize_file_config(&global, all_networks.clone(), file);
     Ok(ResolvedConfig {
         conf_path: conf_path.to_path_buf(),
         conf_dir: conf_dir.to_path_buf(),
@@ -297,8 +469,312 @@ pub fn resolve_and_validate(
         kernel_config: KernelConfig {
             global,
             networks: active_configs,
+            proxy,
         },
         all_networks,
+    })
+}
+
+fn validate_dns_upstreams_compiled(upstreams: &[String]) -> anyhow::Result<()> {
+    for up in upstreams {
+        let u = up.trim();
+        if u.starts_with("tls://") {
+            #[cfg(not(feature = "transport-tls"))]
+            anyhow::bail!(
+                "DNS 上游 '{u}' 使用 DoT (TLS)，当前构建未启用 Cargo feature \"transport-tls\""
+            );
+        }
+        if u.starts_with("https://") {
+            #[cfg(not(feature = "dynamic-http"))]
+            anyhow::bail!(
+                "DNS 上游 '{u}' 使用 DoH (HTTPS)，当前构建未启用 Cargo feature \"dynamic-http\"（路由器精简版请改用 udp:// 或 tls://）"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn node_section_to_config(s: &NodeSection) -> anyhow::Result<ProxyNodeConfig> {
+    if let Some(uri) = s.uri.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        let mut parsed = parse_proxy_uri(uri, Some(&s.name))?;
+        if let Some(tags) = &s.tags {
+            parsed.tags = tags.clone();
+        }
+        if let Some(udp) = s.udp {
+            parsed.udp = udp;
+        }
+        check_node_compiled_features(&parsed)?;
+        return Ok(parsed);
+    }
+
+    let kind = s
+        .kind
+        .as_deref()
+        .context("[[nodes]] 条目必须提供 'uri' 或 'type'")?
+        .trim()
+        .to_ascii_lowercase();
+    let server = s
+        .server
+        .as_deref()
+        .context("[[nodes]] 条目缺少 'server'")?
+        .trim()
+        .to_string();
+    let port = s.port.context("[[nodes]] 条目缺少 'port'")?;
+
+    let mut tcfg = TransportConfig {
+        sni: s.sni.clone(),
+        alpn: s.alpn.clone().unwrap_or_default(),
+        skip_cert_verify: s.skip_cert_verify.unwrap_or(false),
+        ws_path: s.ws_path.clone().unwrap_or_else(|| "/".to_string()),
+        ws_host: s.ws_host.clone(),
+        ..Default::default()
+    };
+
+    if let Some(pbk) = s.reality_pbk.as_deref() {
+        tcfg.reality_public_key = Some(decode_32byte_b64(pbk)?);
+        tcfg.kind = TransportKind::Reality;
+    }
+    if let Some(sid) = s.reality_sid.as_deref().filter(|x| !x.is_empty()) {
+        tcfg.reality_short_id = Some(decode_hex_bytes(sid).context("无效 reality_sid hex")?);
+    }
+    if let Some(tr) = s.transport.as_deref() {
+        match tr.trim().to_ascii_lowercase().as_str() {
+            "tcp" => tcfg.kind = TransportKind::Tcp,
+            "tls" => {
+                tcfg.kind = TransportKind::Tls;
+                tcfg.tls = true;
+            }
+            "ws" => {
+                tcfg.kind = TransportKind::Ws;
+                tcfg.tls = s.tls.unwrap_or(false);
+            }
+            "reality" => tcfg.kind = TransportKind::Reality,
+            "quic" => {
+                tcfg.kind = TransportKind::Quic;
+                tcfg.tls = true;
+            }
+            other => bail!("节点 '{}' 不支持的传输层: {other}", s.name),
+        }
+    } else if s.tls == Some(true) && matches!(tcfg.kind, TransportKind::Tcp) {
+        tcfg.kind = TransportKind::Tls;
+        tcfg.tls = true;
+    }
+
+    let protocol = match kind.as_str() {
+        "ss" | "shadowsocks" => ProtocolConfig::Shadowsocks {
+            cipher: s.cipher.clone().context("Shadowsocks 节点缺少 cipher")?,
+            password: s
+                .password
+                .clone()
+                .context("Shadowsocks 节点缺少 password")?,
+            udp_over_tcp: false,
+        },
+        "vless" => ProtocolConfig::Vless {
+            uuid: parse_uuid_bytes(s.uuid.as_deref().context("VLESS 节点缺少 uuid")?)?,
+            flow: s.flow.clone(),
+        },
+        "trojan" => {
+            if s.tls.is_none() && s.transport.is_none() {
+                tcfg.kind = TransportKind::Tls;
+                tcfg.tls = true;
+            }
+            ProtocolConfig::Trojan {
+                password: s.password.clone().context("Trojan 节点缺少 password")?,
+            }
+        }
+        "hy2" | "hysteria2" => {
+            tcfg.kind = TransportKind::Quic;
+            tcfg.tls = true;
+            ProtocolConfig::Hysteria2 {
+                password: s.password.clone().context("Hysteria2 节点缺少 password")?,
+                obfs_password: s.obfs_password.clone(),
+                up_mbps: s.up_mbps.unwrap_or(50),
+                down_mbps: s.down_mbps.unwrap_or(100),
+            }
+        }
+        other => bail!("节点 '{}' 不支持的协议: {other}", s.name),
+    };
+
+    let node = ProxyNodeConfig {
+        name: s.name.clone(),
+        server,
+        port,
+        protocol,
+        transport: tcfg,
+        udp: s.udp.unwrap_or(true),
+        tags: s.tags.clone().unwrap_or_default(),
+        interface: None,
+        source_sub: None,
+    };
+    check_node_compiled_features(&node)?;
+    Ok(node)
+}
+
+fn build_kernel_proxy_config(
+    file: &GboxFileConfig,
+    conf_dir: &Path,
+    _has_networks: bool,
+) -> anyhow::Result<KernelProxyConfig> {
+    if let Some(ref explicit_upstreams) = file.dns.direct.upstreams {
+        validate_dns_upstreams_compiled(explicit_upstreams)?;
+    }
+
+    let mut nodes = Vec::with_capacity(file.nodes.len());
+    let mut seen_nodes = HashSet::new();
+    for ns in &file.nodes {
+        if !seen_nodes.insert(ns.name.clone()) {
+            bail!("duplicate node name '{}' in [[nodes]]", ns.name);
+        }
+        nodes.push(node_section_to_config(ns)?);
+    }
+
+    let mut groups = Vec::with_capacity(file.node_groups.len());
+    for gs in &file.node_groups {
+        let def = NodeGroupConfig::default();
+        groups.push(NodeGroupConfig {
+            name: gs.name.clone(),
+            strategy: gs
+                .strategy
+                .as_deref()
+                .map(GroupStrategy::parse)
+                .transpose()?
+                .unwrap_or(def.strategy),
+            members: gs.members.clone(),
+            probe_url: gs.probe_url.clone().unwrap_or(def.probe_url),
+            interval_sec: gs.interval_sec.unwrap_or(def.interval_sec),
+            tolerance_ms: gs.tolerance_ms.unwrap_or(def.tolerance_ms),
+        });
+    }
+
+    let subscriptions = file
+        .subscriptions
+        .iter()
+        .map(|sub| SubscriptionSource {
+            name: sub.name.clone(),
+            url: sub.url.clone(),
+            auto_tags: sub.auto_tags.unwrap_or(true),
+            default_tags: sub.tags.clone().unwrap_or_default(),
+        })
+        .collect();
+
+    let rule_providers = file
+        .rule_providers
+        .iter()
+        .map(|rp| RuleProviderDef {
+            name: rp.name.clone(),
+            url: rp.url.clone(),
+            path: rp
+                .path
+                .as_ref()
+                .map(|p| paths::resolve_relative_to(conf_dir, p)),
+        })
+        .collect();
+
+    let mut rules_mode = RulesMode::Builtin;
+    let mut default_rule_action = RuleAction::Target("PROXY".to_string());
+    let mut rules_src = &file.rules;
+
+    if let Some(ref active) = file.active_profile {
+        let profile = file
+            .profiles
+            .iter()
+            .find(|p| p.name == *active)
+            .ok_or_else(|| anyhow!("active_profile '{active}' 在 [[profiles]] 中不存在"))?;
+        if let Some(ref rm) = profile.rules_mode {
+            rules_mode = RulesMode::parse(rm)?;
+        }
+        if let Some(ref dg) = profile.default_group {
+            default_rule_action = RuleAction::parse(dg);
+        }
+        if let Some(ref prules) = profile.rules {
+            rules_src = prules;
+        }
+    }
+
+    let mut parsed_rules = Vec::with_capacity(rules_src.len());
+    for r in rules_src {
+        parsed_rules.push(RuleItem::from_config(
+            &r.rule_type,
+            r.value.as_deref(),
+            &r.action,
+        )?);
+    }
+
+    let mut dns_direct = DirectDnsConfig::default();
+    if let Some(ref u) = file.dns.direct.upstreams {
+        dns_direct.upstreams = u.clone();
+    } else if !cfg!(feature = "dynamic-http") {
+        // K2P 等无 dynamic-http 构建自动将内置默认直连上游切换为纯 UDP，零阻塞冷启动
+        dns_direct.upstreams = vec![
+            "udp://223.5.5.5:53".to_string(),
+            "udp://119.29.29.29:53".to_string(),
+        ];
+    }
+    if let Some(ref b) = file.dns.direct.bootstrap_dns {
+        dns_direct.bootstrap_dns = b.clone();
+    }
+    if let Some(t) = file.dns.direct.failover_threshold {
+        dns_direct.failover_threshold = t;
+    }
+    if let Some(r) = file.dns.direct.recovery_probe_sec {
+        dns_direct.recovery_probe_sec = r;
+    }
+    if let Some(ms) = file.dns.direct.timeout_ms {
+        dns_direct.timeout_ms = ms;
+    }
+
+    let mut dns_fakeip = FakeIpConfig::default();
+    if let Some(e) = file.dns.fakeip.enabled {
+        dns_fakeip.enabled = e;
+    }
+    if let Some(v4) = file.dns.fakeip.ipv4_cidr {
+        dns_fakeip.ipv4_cidr = v4;
+    }
+    if let Some(v6) = file.dns.fakeip.ipv6_cidr {
+        dns_fakeip.ipv6_cidr = Some(v6);
+    }
+    if let Some(sz) = file.dns.fakeip.pool_size {
+        dns_fakeip.pool_size = sz;
+    }
+    if let Some(ref ex) = file.dns.fakeip.exclude_suffixes {
+        dns_fakeip.exclude_suffixes = ex.clone();
+    }
+
+    let mut sniff = SniffConfig::default();
+    if let Some(v) = file.dns.sniffing.tls {
+        sniff.tls = v;
+    }
+    if let Some(v) = file.dns.sniffing.http {
+        sniff.http = v;
+    }
+    if let Some(v) = file.dns.sniffing.override_dest {
+        sniff.override_dest = v;
+    }
+    if let Some(v) = file.dns.sniffing.timeout_ms {
+        sniff.timeout_ms = v;
+    }
+
+    let proxy_enabled = !nodes.is_empty()
+        || !file.subscriptions.is_empty()
+        || !groups.is_empty()
+        || !parsed_rules.is_empty()
+        || file.active_profile.is_some();
+
+    Ok(KernelProxyConfig {
+        proxy_enabled,
+        active_profile: file.active_profile.clone(),
+        cache_dir: Some(paths::default_cache_dir()?),
+        dns_hijack_tun_53: file.dns.hijack_tun_53.unwrap_or(true),
+        dns_direct,
+        dns_fakeip,
+        sniff,
+        nodes,
+        groups,
+        subscriptions,
+        rule_providers,
+        rules_mode,
+        default_rule_action,
+        rules: parsed_rules,
     })
 }
 
@@ -471,8 +947,17 @@ fn materialize_network_section(
 fn materialize_file_config(
     global: &KernelGlobalConfig,
     networks: Vec<NetworkSection>,
+    source: &GboxFileConfig,
 ) -> GboxFileConfig {
+    let mut dns = source.dns.clone();
+    dns.listen = Some(
+        global
+            .dns_listen
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|| "off".to_string()),
+    );
     GboxFileConfig {
+        active_profile: source.active_profile.clone(),
         device: DeviceSection {
             name: (!global.device_name.is_empty()).then(|| global.device_name.clone()),
             id: (!global.device_id.is_empty()).then(|| global.device_id.clone()),
@@ -492,14 +977,13 @@ fn materialize_file_config(
             tcp_stun: Some(global.tcp_stun.clone()),
         },
         networks,
-        dns: DnsSection {
-            listen: Some(
-                global
-                    .dns_listen
-                    .map(|addr| addr.to_string())
-                    .unwrap_or_else(|| "off".to_string()),
-            ),
-        },
+        dns,
+        subscriptions: source.subscriptions.clone(),
+        nodes: source.nodes.clone(),
+        node_groups: source.node_groups.clone(),
+        rule_providers: source.rule_providers.clone(),
+        rules: source.rules.clone(),
+        profiles: source.profiles.clone(),
     }
 }
 
@@ -829,8 +1313,30 @@ fn minimal_base_file_config() -> GboxFileConfig {
         networks: Vec::new(),
         dns: DnsSection {
             listen: Some(DEFAULT_DNS_LISTEN.to_string()),
+            ..DnsSection::default()
         },
+        ..GboxFileConfig::default()
     }
+}
+
+pub fn load_editable_file_config(conf_path: &Path) -> anyhow::Result<GboxFileConfig> {
+    if !conf_path.exists() {
+        return Ok(minimal_base_file_config());
+    }
+    let raw = std::fs::read_to_string(conf_path)
+        .with_context(|| format!("读取配置文件 {} 失败", conf_path.display()))?;
+    toml::from_str::<GboxFileConfig>(&raw)
+        .with_context(|| format!("解析现有配置文件 {} 失败", conf_path.display()))
+}
+
+pub fn save_editable_file_config(conf_path: &Path, doc: &GboxFileConfig) -> anyhow::Result<()> {
+    let conf_dir = paths::config_base_dir(conf_path)?;
+    if !conf_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&conf_dir)?;
+    }
+    let rendered = toml::to_string_pretty(doc)?;
+    std::fs::write(conf_path, rendered)
+        .with_context(|| format!("写入配置文件 {} 失败", conf_path.display()))
 }
 
 /// 向 `conf_path` 追加一条 `[[networks]]`（若文件尚未创建则先初始化底座配置）；严格查重网络别名与 `root_pub`。
@@ -1117,5 +1623,107 @@ lan_hosts = { NAS = "192.168.1.50" }
         assert!(load_file_with_overrides(&missing, &[]).is_err());
         assert!(!missing.exists());
         assert!(!temp.exists());
+    }
+
+    #[test]
+    fn stage3_proxy_dns_profile_and_missing_feature_checks() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-stage3-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+        let toml_body = r#"
+active_profile = "rule"
+
+[device]
+name = "stage3-node"
+
+[dns]
+listen = "127.0.0.1:53530"
+
+[dns.direct]
+upstreams = ["udp://223.5.5.5:53"]
+
+[dns.fakeip]
+enabled = true
+ipv4_cidr = "198.18.0.0/15"
+ipv6_cidr = "fc00::/18"
+
+[dns.sniffing]
+tls = true
+http = true
+override_dest = true
+
+[[subscriptions]]
+name = "main-sub"
+url = "https://example.com/sub"
+auto_tags = true
+
+[[nodes]]
+name = "ss-hk"
+type = "ss"
+server = "1.2.3.4"
+port = 8388
+cipher = "2022-blake3-aes-128-gcm"
+password = "aaaaaaaaaaaaaaaaaaaaaa=="
+
+[[node_groups]]
+name = "PROXY"
+strategy = "url_test"
+members = ["ss-hk"]
+tolerance_ms = 50
+
+[[rules]]
+type = "domain-suffix"
+value = "cn"
+action = "DIRECT"
+
+[[profiles]]
+name = "rule"
+rules_mode = "builtin"
+default_group = "PROXY"
+"#;
+        std::fs::write(&conf_path, toml_body).unwrap();
+        let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, &[]).unwrap();
+        let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false).unwrap();
+        assert!(resolved.kernel_config.proxy.dns_fakeip.enabled);
+        assert_eq!(resolved.kernel_config.proxy.nodes.len(), 1);
+        assert_eq!(resolved.kernel_config.proxy.groups.len(), 1);
+        assert_eq!(resolved.kernel_config.proxy.subscriptions.len(), 1);
+
+        // deny_unknown_fields on Stage 3 section
+        let bad_conf = temp.join("bad.toml");
+        std::fs::write(
+            &bad_conf,
+            format!("{toml_body}\n[dns.unknown_block]\nfoo = 1\n"),
+        )
+        .unwrap();
+        assert!(load_file_with_overrides(&bad_conf, &[]).is_err());
+
+        // Missing feature check for router-lite (without transport-tls)
+        #[cfg(not(feature = "transport-tls"))]
+        {
+            let trojan_no_tls = NodeSection {
+                name: "tr-test".into(),
+                kind: Some("trojan".into()),
+                server: Some("1.2.3.4".into()),
+                port: Some(443),
+                password: Some("secret".into()),
+                udp: Some(true),
+                ..Default::default()
+            };
+            let err = node_section_to_config(&trojan_no_tls).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("transport-tls"),
+                "expected missing feature error mentioning transport-tls, got: {msg}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

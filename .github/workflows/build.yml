@@ -35,12 +35,14 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo clippy --locked --bin gbox --no-default-features --features route-manager,fec -- -D warnings
+          cargo clippy --locked --bin gbox --no-default-features --features k2p -- -D warnings
+          cargo clippy --locked --bin gbox --no-default-features --features router-tls -- -D warnings
 
       - name: Run unit tests
         run: |
           cargo test --locked --workspace --all-targets
-          cargo test --locked -p vnt-core --no-default-features --features route-manager,fec
+          cargo test --locked -p vnt-core --no-default-features --features k2p
+          cargo test --locked --bin gbox --no-default-features --features k2p
 
   build-linux-x86_64:
     name: Build Linux (x86_64-unknown-linux-musl)
@@ -218,25 +220,30 @@ jobs:
           if [ -f "$RUST_LIB_SRC/library/Cargo.lock" ] && [ ! -f "$RUST_LIB_SRC/Cargo.lock" ]; then
             cp "$RUST_LIB_SRC/library/Cargo.lock" "$RUST_LIB_SRC/Cargo.lock"
           fi
-          CARGO_PROFILE_RELEASE_PANIC=immediate-abort cargo +nightly build --locked \
+          cargo +nightly build --locked \
+            --profile tiny \
             -Z build-std=std,panic_abort \
             -Z panic-immediate-abort \
-            -Z build-std-features=panic-unwind,optimize_for_size \
-            --release \
+            -Z build-std-features=optimize_for_size \
             --target mipsel-unknown-linux-musl \
             --bin gbox \
             --no-default-features \
-            --features route-manager,fec
-          /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-strip \
-            target/mipsel-unknown-linux-musl/release/gbox || true
-          ls -lh target/mipsel-unknown-linux-musl/release/gbox
-          stat -c "SIZE_BYTES=%s" target/mipsel-unknown-linux-musl/release/gbox
+            --features k2p
+          bin="target/mipsel-unknown-linux-musl/tiny/gbox"
+          /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-strip "$bin" || true
+          ls -lh "$bin"
+          stat -c "SIZE_BYTES=%s" "$bin"
+          size=$(stat -c "%s" "$bin")
+          if [ "$size" -gt 3670016 ]; then
+            echo "ERROR: K2P binary $size bytes exceeds 3.5 MiB (3670016 bytes) limit"
+            exit 1
+          fi
 
       - name: Upload K2P artifact
         uses: actions/upload-artifact@v4
         with:
           name: gbox-k2p-mipsel-muslsf
-          path: target/mipsel-unknown-linux-musl/release/gbox
+          path: target/mipsel-unknown-linux-musl/tiny/gbox
 
   build-android-aarch64:
     name: Build Android JNI (aarch64-linux-android)

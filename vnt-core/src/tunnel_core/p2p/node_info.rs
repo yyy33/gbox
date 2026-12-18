@@ -160,6 +160,16 @@ impl NodeInfoMap {
             .collect()
     }
 
+    pub fn public_egress_peers(&self) -> Vec<Ipv4Addr> {
+        self.inner
+            .read()
+            .by_ip
+            .values()
+            .filter(|n| n.effective_caps.contains(CapabilitySet::PUBLIC_EGRESS))
+            .map(|n| n.ip)
+            .collect()
+    }
+
     pub fn authorized_exported_subnets(&self) -> Vec<(Ipv4Addr, NodePublicId, Vec<Ipv4Net>)> {
         self.inner
             .read()

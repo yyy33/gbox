@@ -22,12 +22,39 @@ hostname.workspace = true
 ipnet.workspace = true
 
 [features]
-default = ["rolling-logs", "quic", "dynamic-http", "route-manager", "fec"]
+default = ["full"]
+full = [
+    "rolling-logs",
+    "quic",
+    "dynamic-http",
+    "route-manager",
+    "fec",
+    "proxy-ss",
+    "proxy-vless",
+    "proxy-trojan",
+    "proxy-hy2",
+    "transport-tls",
+    "transport-ws",
+    "transport-reality",
+    "transport-quic",
+]
+router-lite = ["vnt-core/router-lite"]
+k2p = ["router-lite"]
+router-tls = ["vnt-core/router-tls"]
+
 rolling-logs = ["dep:log4rs"]
 quic = ["vnt-core/quic"]
 dynamic-http = ["vnt-core/dynamic-http"]
 route-manager = ["vnt-core/route-manager"]
 fec = ["vnt-core/fec"]
+proxy-ss = ["vnt-core/proxy-ss"]
+proxy-vless = ["vnt-core/proxy-vless"]
+proxy-trojan = ["vnt-core/proxy-trojan"]
+proxy-hy2 = ["vnt-core/proxy-hy2"]
+transport-tls = ["vnt-core/transport-tls"]
+transport-ws = ["vnt-core/transport-ws"]
+transport-reality = ["vnt-core/transport-reality"]
+transport-quic = ["vnt-core/transport-quic"]
 mini = []
 
 [[bin]]
@@ -66,3 +93,11 @@ lto = true
 incremental = false
 codegen-units = 1
 rpath = false
+
+[profile.tiny]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+strip = "symbols"
+codegen-units = 1
+panic = "abort"

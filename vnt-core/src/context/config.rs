@@ -615,11 +615,52 @@ impl Default for KernelGlobalConfig {
     }
 }
 
-/// 完整多虚拟网络守护配置（底座全局项 + `[[networks]]`）。
+/// 阶段 3 统一代理、三层 DNS 与规则引擎运行时配置。
+#[derive(Debug, Clone)]
+pub struct KernelProxyConfig {
+    pub proxy_enabled: bool,
+    pub active_profile: Option<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub dns_hijack_tun_53: bool,
+    pub dns_direct: crate::dns::direct::DirectDnsConfig,
+    pub dns_fakeip: crate::dns::fakeip::FakeIpConfig,
+    pub sniff: crate::proxy::stack::SniffConfig,
+    pub nodes: Vec<crate::proxy::ProxyNodeConfig>,
+    pub groups: Vec<crate::proxy::health::NodeGroupConfig>,
+    pub subscriptions: Vec<crate::proxy::subscription::SubscriptionSource>,
+    pub rule_providers: Vec<crate::rules::RuleProviderDef>,
+    pub rules_mode: crate::rules::RulesMode,
+    pub default_rule_action: crate::rules::RuleAction,
+    pub rules: Vec<crate::rules::RuleItem>,
+}
+
+impl Default for KernelProxyConfig {
+    fn default() -> Self {
+        Self {
+            proxy_enabled: false,
+            active_profile: None,
+            cache_dir: None,
+            dns_hijack_tun_53: true,
+            dns_direct: Default::default(),
+            dns_fakeip: Default::default(),
+            sniff: Default::default(),
+            nodes: Vec::new(),
+            groups: Vec::new(),
+            subscriptions: Vec::new(),
+            rule_providers: Vec::new(),
+            rules_mode: Default::default(),
+            default_rule_action: Default::default(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// 完整多虚拟网络守护配置（底座全局项 + `[[networks]]` + 阶段 3 统一代理/DNS/规则配置）。
 #[derive(Debug, Clone, Default)]
 pub struct KernelConfig {
     pub global: KernelGlobalConfig,
     pub networks: Vec<Config>,
+    pub proxy: KernelProxyConfig,
 }
 
 #[derive(Debug, Clone)]

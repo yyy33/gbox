@@ -85,6 +85,15 @@ impl InternalNatInbound {
         })
     }
     pub async fn send(&self, data: &[u8], net: &NetworkAddr) -> anyhow::Result<()> {
+        self.send_with_egress(data, net, false).await
+    }
+
+    pub async fn send_with_egress(
+        &self,
+        data: &[u8],
+        net: &NetworkAddr,
+        allow_public_egress: bool,
+    ) -> anyhow::Result<()> {
         if data.is_empty() || data[0] >> 4 != 4 {
             return Ok(());
         }
@@ -92,12 +101,13 @@ impl InternalNatInbound {
             return Ok(());
         };
         let dest = ipv4.get_destination();
-        if net.network().contains(&dest)
+        let allowed_overlay_or_subnet = net.network().contains(&dest)
             || dest == net.broadcast
             || dest.is_broadcast()
             || dest.is_multicast()
-            || self.allow_subnet.allow(&dest)
-        {
+            || self.allow_subnet.allow(&dest);
+        let allowed_public = allow_public_egress && !is_private_or_reserved_v4(dest);
+        if allowed_overlay_or_subnet || allowed_public {
             self.ip_stack_send.send_ip_packet(data).await?;
         }
         Ok(())
@@ -115,6 +125,17 @@ impl InternalNatInbound {
             .await?;
         Ok(())
     }
+}
+
+fn is_private_or_reserved_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
 async fn ip_stack_recv_task(

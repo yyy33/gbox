@@ -328,9 +328,13 @@ fn handle_net(
             }
             Ok(())
         }
-        NetCommand::Grant { name, target, caps } => {
+        NetCommand::Grant {
+            name,
+            node_pub,
+            caps,
+        } => {
             let (root, gov_dir) = load_network_root_and_gov_dir(cli_conf, overrides, &name)?;
-            let target_pub = NodePublicId::from_hex_or_b64(&target)?;
+            let target_pub = NodePublicId::from_hex_or_b64(&node_pub)?;
             let cap_list: Vec<&str> = caps
                 .split(',')
                 .map(str::trim)
@@ -370,11 +374,11 @@ fn handle_net(
         }
         NetCommand::Revoke {
             name,
-            target,
+            node_pub,
             reason,
         } => {
             let (root, gov_dir) = load_network_root_and_gov_dir(cli_conf, overrides, &name)?;
-            let target_pub = NodePublicId::from_hex_or_b64(&target)?;
+            let target_pub = NodePublicId::from_hex_or_b64(&node_pub)?;
             let reason = reason.unwrap_or_else(|| "revoked by owner".to_string());
             let gov_path = default_governance_file_path(&gov_dir, root.root_pub);
             let gov = GovernanceState::new(root.root_pub, Some(gov_path.clone()))?;
@@ -611,26 +615,34 @@ mod tests {
         handle_config(ConfigCommand::Check, Some(&conf_b), &[], false).unwrap();
 
         let peer_kp = NodeKeypair::generate().unwrap();
-        handle_net(
-            NetCommand::Grant {
-                name: "home".into(),
-                target: peer_kp.public_id().to_b64(),
-                caps: "l3_mesh,remote_dns".into(),
-            },
-            Some(&conf_a),
-            &[],
-            false,
+        let peer_b64 = peer_kp.public_id().to_b64();
+        let conf_str = conf_a.to_string_lossy().into_owned();
+        run_with_args(
+            Args::try_parse_from([
+                "gbox",
+                "-c",
+                &conf_str,
+                "net",
+                "grant",
+                "home",
+                &peer_b64,
+                "l3_mesh,remote_dns",
+            ])
+            .unwrap(),
         )
         .unwrap();
-        handle_net(
-            NetCommand::Revoke {
-                name: "home".into(),
-                target: peer_kp.public_id().to_b64(),
-                reason: Some("test revoke".into()),
-            },
-            Some(&conf_a),
-            &[],
-            false,
+        run_with_args(
+            Args::try_parse_from([
+                "gbox",
+                "-c",
+                &conf_str,
+                "net",
+                "revoke",
+                "home",
+                &peer_b64,
+                "test revoke",
+            ])
+            .unwrap(),
         )
         .unwrap();
         let gov_file = default_governance_file_path(&dir.join("node-a/governance"), root.root_pub);

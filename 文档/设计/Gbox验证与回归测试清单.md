@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V2.3（阶段 2 全量 24 项真机实测与遗留问题复测全部通过，24/24 全绿收口）
-最后更新: 2026-12-14
-基线提交: 81add70（CI #49212925031）
+版本: V2.5（阶段 2.5 全量 18 项真机实测完成：17 项通过，1 项定位 CLI 阻塞 Bug `ISS-005` 待修复复测）
+最后更新: 2026-12-18
+基线提交: f6f8621（CI #50100037004）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -155,7 +155,56 @@
 
 ---
 
-## 4. 已知遗留问题与复测跟踪表
+## 4. 阶段 2.5 验证与回归基准（配置契约、两级 CLI、`-o` 覆盖与固定路径）
+
+> **验收基线**：提交 `f6f8621` / GitHub Actions Run `#50100037004`。全流程严守 K2P 仅用 `/tmp/gbox-test`（零闪存写入）及与生产 `vnt2_cli`（`tun0: 3.3.3.1 ↔ 3.3.3.2`）零干扰共存规范。
+
+### 4.1 产物质量与 0 向下兼容硬拦截
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2.5-CI-01** | 三端产物与老 CPU 兼容回归 | 拉取 CI `#50100037004` 产物：K2P 裸二进制 `<= 3.5 MiB`（CI 实测 `2.91 MiB`）；Linux 产物在 3 代 `i5-3230M` 上正常启动运行、零 `SIGILL`；Android JNI 16KB 对齐 | CI `#50100037004` 4 Job 全绿：K2P `3,050,300 B`（2.91 MiB）、Linux `7,517,304 B`（7.17 MiB）、Android `4.6 MiB`；Linux 产物在 `i5-3230M` 全流程实跑零 `SIGILL` | **通过** |
+| **S2.5-CLI-01** | 根命令散装 Flag 彻底清零 | 传入旧版 `-n`、`--invite`、`--tunnel-addr`、`--dns`、`--conf-example` 及 `gbox net join <URI> --ip ...` 均被直接报错拒绝 | 全部 6 类旧 Flag 与 `net join --ip` 均被 Clap 直接拒绝（`rc=2`） | **通过** |
+| **S2.5-CLI-02** | 旧版 TOML 结构硬拒绝 | 传入阶段 2 `[global]`、`networks[].dns`、或 `networks[]` 内任意 8 个重复全局字段（如 `tunnel_addr`/`identity_file`），均被 `deny_unknown_fields` 直接报错拦截 | `[global]`、`networks[].dns`、`networks[].tunnel_addr`、`networks[].identity_file` 均被 `deny_unknown_fields` 报错拒绝 | **通过** |
+| **S2.5-CLI-03** | `-t / --target` 阶段 4 占位拦截 | 执行 `gbox -t 100.64.0.1 config show` 明确报错提示“远程控制面将在阶段 4 开放”，且确认进程未私自监听任何控制端口或 Unix Socket | 报错：`远程控制面将在阶段 4 开放（暂不支持 -t/--target '100.64.0.1'）`；全仓 `UnixListener` 0 命中 | **通过** |
+
+### 4.2 固定默认路径与配置/缓存目录分离
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2.5-PATH-01** | 查找优先级与缺失不静默建文件 | 严格按 `-c/--conf > GBOX_CONF > 默认路径`（`root` 为 `/etc/gbox/gbox.toml`，普通用户为 `~/.config/gbox/gbox.toml`）查找；无配置文件直接跑 `gbox` 或 `gbox config check` 清晰报错，当前目录与默认目录均零文件生成 | 缺失默认配置执行裸 `gbox` 与 `config check` 均报错提示先 `config init`，`$XDG_CONFIG_HOME` 未创建（`False`） | **通过** |
+| **S2.5-PATH-02** | 相对路径锚定 `gbox.toml` 所在目录 | 在不同工作目录（如 `/`、`/tmp`）用 `-c /tmp/gbox-s25/gbox.toml` 运行，相对路径的 `node.key`、`governance/`、`*.root.json` 始终解析到 `/tmp/gbox-s25/`，不依赖 CWD 或二进制目录 | `cwd=/` 与 `cwd=/tmp` 及 `GBOX_CONF` 下 `config show --json` 输出 100% 一致 | **通过** |
+| **S2.5-PATH-03** | 日志与缓存分离（零污染工作目录/闪存） | Linux 端运行后当前目录无 `./logs`（日志归位至缓存目录 `logs/`）；K2P 端全程仅在 `/tmp/gbox-test` 运行，无任何闪存写入与日志落盘 | Linux 守护运行后 `cwd_check/` 完全为空（无 `./logs`）；K2P `/tmp/gbox-test` 无 `logs/` 目录，零闪存写入 | **通过** |
+
+### 4.3 两级 `<名词> <动词>` CLI 闭环与冷启动体验
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2.5-CMD-01** | `key init / show` 冷启动行为 | 尚无 `gbox.toml` 时：`gbox key show` 报错且不建文件；`gbox key init` 正常生成 `0600` 权限的 `node.key` 并输出公钥；支持 `-o device.identity_file=...` 覆盖路径 | 无配置时 `key show` 报错且不建目录；`key init` 生成 `0600` `node.key`；`key show --json` 与 `-o device.identity_file` 均通过 | **通过** |
+| **S2.5-CMD-02** | `config init / check / show` 与防误覆盖 | `config init` 生成干净标准底座并通过 `config check`；重复执行 `config init` 报错拒绝覆盖已有文件；`config show`（含 `--json`）清晰输出完整生效视图 | `config init` / `check` / `show --json` 均通过；重复 `init` 拒绝覆盖；0 启用网络时 `run` 清晰报错 | **通过** |
+| **S2.5-CMD-03** | `net create / invite / join` 整洁落盘 | `net create home` 生成 `0600` 根密钥、输出 `gbox://join?...` 并追加至 `gbox.toml`；`net join <URI>` 零附加 Flag 完成校验入网；落盘的 `gbox.toml` 无冗余空子表，重复 join 同一网络报错防呆 | `home.root.json` 权限 `0600`；`net join <URI>` 零附加 Flag 落盘无空子表；重复 join 报 `网络 'home' 已存在` | **通过** |
+| **S2.5-CMD-04** | 裸 `gbox` 默认等价于 `gbox run` | 不传子命令直接运行 `gbox -c <path>` 正常拉起单内核守护进程；若配置中无任何 `enabled = true` 网络，启动前清晰报错提示 | 双端直接跑裸 `gbox -c <path>` 均成功拉起 2 TUN + 1 TAP 三网混合内核并监听 `127.0.0.1:53530` | **通过** |
+
+### 4.4 `-o / --override` 纯内存运行时覆盖引擎
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2.5-OVR-01** | 标量、带 `=` 值与按 `name` 索引覆盖 | `gbox -o tun.mtu=1400 -o dns.listen=off -o networks.home.p2p.fec=true config show` 生效；带 `=` 的 `invite` URI 正确解析；不存在的网络名明确报错 | 全部生效；不存在网络报 `network 'missing' not found in [[networks]]`；真机 `-o tun.mtu=1360` 实际生效于 `gbox0` | **通过** |
+| **S2.5-OVR-02** | 数组 `=` / `+=` / `-=` 与 `"all"` 展开减法 | `networks.home.subnet.export+=10.10.10.0/24` 正常追加；对缺省 `capabilities.offer+=remote_dns` 保留默认 `l3_mesh`；对缺省 `capabilities.accept-=anchor_relay` 正确展开 `"all"` 为其余 4 项 | `export=['10.10.10.0/24']`、`offer=['l3_mesh','remote_dns']`、`accept=['public_egress','l3_mesh','subnet_export','remote_dns']` | **通过** |
+| **S2.5-OVR-03** | 未知字段覆盖拦截 | `-o networks.home.dns=["1.1.1.1"]` 或 `-o global.tun_name=x` 被 `deny_unknown_fields` 直接拦截报错 | 均被 `deny_unknown_fields` 报错拦截 | **通过** |
+| **S2.5-OVR-04** | 纯内存红线（绝不改写原文件） | 执行带 `-o` 的 `config show` 与 `run` 前后，比对磁盘原 `gbox.toml` 的哈希值与修改时间，100% 字节级未变 | `bytes=True`、`mtime=True`，磁盘原文件 100% 未修改 | **通过** |
+
+### 4.5 核心组网能力真机端到端回归
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S2.5-REG-01** | 新契约双端多网 TUN + TAP 混合互通 | 用新版 `gbox.toml`（5 子表 + TAP 专属 `tap_name`/`tap_mtu` + `-o` 临时覆盖端口/参数）在 K2P 与 Linux 上并发跑通双 TUN（共享 `gbox0` + `pref_src` 路由 + 跨网 100% 隔离）及独立 TAP（ARP 隔离），0% 丢包 | `gbox0` MTU=1360（`-o` 生效）、`gboxtapA` MTU=1360（`tap_mtu` 生效）；K2P ping Linux `neta`/`netb`/`tapa` 均 **3/3 零丢包**（15.8/15.9/19.0 ms）；跨网 `Net-A -> Net-B` **3/3 100% 丢包拦截**；TAP 双端 ARP 独立学习正常 | **通过** |
+| **S2.5-REG-02** | 冲突 NAT、`53530` 本地 DNS 与 `net grant / revoke` | 通过新两级命令 `gbox net grant` / `gbox net revoke` 在线热生效：物理子网 `10.10.10.0/24` 撞车自动映射 `100.124.x.0/24`、`127.0.0.1:53530` 解析 `*.vnt` 正常、踢人后保持 Fail-Closed 100% 丢包零回魂 | **复现 CLI 阻塞 Bug (`ISS-005`)**：执行 `gbox net grant <name> <pub> <caps>` 与 `gbox net revoke <name> <pub>` 时，因 `NetCommand::Grant/Revoke` 位置参数名 `target` 与根全局选项 `-t/--target` 同名，Clap 将 `<pub>` 误回填至 `Args.target`，导致直接被阶段 4 占位检查拦死无法执行 | **失败（待修复复测 `ISS-005`）** |
+| **S2.5-REG-03** | 全局锁、`SIGTERM` 退服与生产共存清理 | 同机双启被全局守护锁拦截；全程生产 `vnt2_cli`（`3.3.3.1`）零丢包；`SIGTERM` 后 2 秒内销毁全部虚拟网卡与端口，清空双端 `/tmp` 后 K2P 闪存零残留 | 双启拦截 `another client instance holds vnt-c477d223d404611e`；双端 `SIGTERM` 2s 内销毁 `gbox0`/`gboxtapA` 与 `53530` 端口；双端 `/tmp` 已清空；生产 `vnt2_cli`（`3.3.3.1`）**2/2 零丢包** | **通过** |
+
+---
+
+## 5. 已知遗留问题与复测跟踪表
 
 | 问题编号 | 归属阶段 | 现象与根因 | 修复要求与复测标准 | 当前状态 |
 | :--- | :---: | :--- | :--- | :---: |
@@ -163,10 +212,11 @@
 | **ISS-002** | 阶段 1 / 阶段 2 | K2P 正常分配虚拟 IPv6，但 Linux 测试机虚拟网卡未出现 IPv6 地址 | 已确认根因为宿主 Arch Linux `sysctl net.ipv6.conf.*.disable_ipv6=1` 禁用了 IPv6（非代码缺陷）；同时阶段 2 已将地址族全面升级为每网络独立 RFC 4193 ULA `/64` | **已定位关闭（非代码问题）** |
 | **ISS-003** | 阶段 2（高危安全） | `gbox revoke` 踢出 Node-C 后，前 2 个包丢包生效，但 2 秒后 Node-C 发来 `MsgType::Ping` 经 `add_probe_route` 重新写入路由表，且 `MsgType::Turn`/`Broadcast` 对 `node_info_map` 缺失节点采用 `is_none_or`（Fail-Open）放行，导致被踢节点“回魂”恢复互通 | 1) 数据面/探测/打洞/隧道 DNS 全部改为 **Fail-Closed**；2) 新增 `inbound::tests` 双单测覆盖；3) 已于 `62d55a1`（CI `#49242601413`）真机复测通过（吊销后 8/8 丢包、重启重连 5/5 拒收） | **已关闭（真机复测通过）** |
 | **ISS-004** | 阶段 2（体验优化） | Linux 桌面默认 `dns_listen = "127.0.0.1:5353"` 与 `avahi-daemon`/`systemd-resolved` 的 mDNS（`0.0.0.0:5353`）端口冲突，启动报 `Address in use` | 默认 `dns_listen` 调整为 `127.0.0.1:53530`，已于 `62d55a1` 真机复测零配置绑定与解析通过 | **已关闭（真机复测通过）** |
+| **ISS-005** | 阶段 2.5（CLI 阻塞） | `src/cli.rs` 中 `NetCommand::Grant` 与 `NetCommand::Revoke` 的位置参数 `target` 与根全局选项 `#[arg(short='t', long="target", global=true)] pub target` 同名，Clap 解析子命令时将位置参数 `<pub>` 误回填到 `Args.target`，触发阶段 4 `-t` 占位报错导致 `net grant` / `net revoke` 完全不可用 | 将 `Grant`/`Revoke` 位置参数重命名为 `node_pub`（`value_name = "NODE_PUB"`），补全单测断言解析 `net grant`/`net revoke` 后 `args.target.is_none()`；拉取新 CI 产物真机复测 `S2.5-REG-02` 全通过即关闭 | **待修复复测** |
 
 ---
 
-## 5. 后续阶段回归验证预留骨架（随进度增量填充）
+## 6. 后续阶段回归验证预留骨架（随进度增量填充）
 
 > 每完成一个阶段，将对应的**具体验证命令、预期指标与实测证据**补充至对应小节，同时全量回归前面所有已通过项。
 

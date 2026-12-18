@@ -99,7 +99,8 @@ pub enum NetCommand {
         /// 虚拟网络别名
         name: String,
         /// 目标节点公钥（hex 或 base64url）
-        target: String,
+        #[arg(value_name = "NODE_PUB")]
+        node_pub: String,
         /// 能力列表（逗号分隔，如 l3_mesh,remote_dns 或 all / none）
         caps: String,
     },
@@ -108,7 +109,8 @@ pub enum NetCommand {
         /// 虚拟网络别名
         name: String,
         /// 被吊销节点公钥（hex 或 base64url）
-        target: String,
+        #[arg(value_name = "NODE_PUB")]
+        node_pub: String,
         /// 可选吊销原因
         reason: Option<String>,
     },
@@ -185,6 +187,54 @@ mod tests {
 
         let target = Args::try_parse_from(["gbox", "-t", "100.64.0.2", "config", "show"]).unwrap();
         assert_eq!(target.target.as_deref(), Some("100.64.0.2"));
+    }
+
+    #[test]
+    fn net_grant_and_revoke_do_not_collide_with_global_target_flag() {
+        let grant =
+            Args::try_parse_from(["gbox", "net", "grant", "neta", "pub_abc_123", "l3_mesh"])
+                .unwrap();
+        assert!(
+            grant.target.is_none(),
+            "global -t/--target must stay None when parsing net grant"
+        );
+        match grant.command {
+            Some(Command::Net {
+                action:
+                    NetCommand::Grant {
+                        name,
+                        node_pub,
+                        caps,
+                    },
+            }) => {
+                assert_eq!(name, "neta");
+                assert_eq!(node_pub, "pub_abc_123");
+                assert_eq!(caps, "l3_mesh");
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let revoke =
+            Args::try_parse_from(["gbox", "net", "revoke", "neta", "pub_abc_123"]).unwrap();
+        assert!(
+            revoke.target.is_none(),
+            "global -t/--target must stay None when parsing net revoke"
+        );
+        match revoke.command {
+            Some(Command::Net {
+                action:
+                    NetCommand::Revoke {
+                        name,
+                        node_pub,
+                        reason,
+                    },
+            }) => {
+                assert_eq!(name, "neta");
+                assert_eq!(node_pub, "pub_abc_123");
+                assert!(reason.is_none());
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
     }
 
     #[test]

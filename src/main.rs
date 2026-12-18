@@ -174,13 +174,10 @@ fn handle_config(
             std::fs::write(&conf_path, default_template_toml())
                 .with_context(|| format!("写入配置文件 {} 失败", conf_path.display()))?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "status": "created",
                         "conf_file": conf_path,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("conf_file = {}", conf_path.display());
             }
@@ -194,15 +191,12 @@ fn handle_config(
             let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
             let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "valid": true,
                         "conf_file": conf_path,
                         "total_networks": resolved.all_networks.len(),
                         "enabled_networks": resolved.kernel_config.networks.len(),
-                    }))?
-                );
+                }))?;
             } else {
                 println!(
                     "OK: {} (networks: {}, enabled: {})",
@@ -221,7 +215,8 @@ fn handle_config(
             let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, overrides)?;
             let resolved = resolve_and_validate(&file_cfg, &conf_path, &conf_dir, false)?;
             if json {
-                let doc = toml::Value::try_from(&resolved.effective_file)?;
+                let rendered = toml::to_string_pretty(&resolved.effective_file)?;
+                let doc: toml::Value = toml::from_str(&rendered)?;
                 println!("{}", serde_json::to_string_pretty(&doc)?);
             } else {
                 print!("{}", toml::to_string_pretty(&resolved.effective_file)?);
@@ -253,15 +248,12 @@ fn handle_key(
             let keypair = NodeKeypair::load_or_generate(&id_path)?;
             let pub_id = keypair.public_id();
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "identity_file": id_path,
                         "created": !existed,
                         "node_pub_b64": pub_id.to_b64(),
                         "node_pub_hex": pub_id.to_hex(),
-                    }))?
-                );
+                }))?;
             } else {
                 println!("identity_file = {}", id_path.display());
                 println!("node_pub_b64  = {}", pub_id.to_b64());
@@ -279,14 +271,11 @@ fn handle_key(
             let keypair = NodeKeypair::load(&id_path)?;
             let pub_id = keypair.public_id();
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "identity_file": id_path,
                         "node_pub_b64": pub_id.to_b64(),
                         "node_pub_hex": pub_id.to_hex(),
-                    }))?
-                );
+                }))?;
             } else {
                 println!("identity_file = {}", id_path.display());
                 println!("node_pub_b64  = {}", pub_id.to_b64());
@@ -345,9 +334,7 @@ fn handle_net(
             let invite_uri = root.to_invite(Vec::new())?.to_uri()?;
 
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "network_name": root.network_name,
                         "conf_file": conf_path,
                         "root_key_file": root_path,
@@ -356,8 +343,7 @@ fn handle_net(
                         "v4_prefix": root.ip_prefix_v4.to_string(),
                         "ula_prefix_v6": root.ula_prefix_v6.to_string(),
                         "invite_uri": invite_uri,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("network_name  = {}", root.network_name);
                 println!("conf_file     = {}", conf_path.display());
@@ -390,13 +376,10 @@ fn handle_net(
             let peers = net.p2p.peers.clone().unwrap_or_default();
             let uri = root.to_invite(peers)?.to_uri()?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "network_name": root.network_name,
                         "invite_uri": uri,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("{uri}");
             }
@@ -417,16 +400,13 @@ fn handle_net(
             };
             append_network_to_file(&conf_path, section, Some(payload.root_pub))?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "network_name": net_name,
                         "conf_file": conf_path,
                         "root_pub_b64": payload.root_pub.to_b64(),
                         "v4_prefix": payload.effective_v4_prefix().to_string(),
                         "ula_prefix_v6": payload.effective_v6_ula().to_string(),
-                    }))?
-                );
+                }))?;
             } else {
                 println!("network_name  = {net_name}");
                 println!("conf_file     = {}", conf_path.display());
@@ -466,16 +446,13 @@ fn handle_net(
                 grants: vec![record],
             })?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "network_name": root.network_name,
                         "governance_file": gov_path,
                         "target_node": target_pub.to_b64(),
                         "granted_caps": cap_set.to_string(),
                         "seq": seq,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("governance_file = {}", gov_path.display());
                 println!("target_node     = {}", target_pub.to_b64());
@@ -509,16 +486,13 @@ fn handle_net(
                 grants: Vec::new(),
             })?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                control_cmd::print_json(&serde_json::json!({
                         "network_name": root.network_name,
                         "governance_file": gov_path,
                         "revoked_node": target_pub.to_b64(),
                         "reason": reason,
                         "seq": seq,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("governance_file = {}", gov_path.display());
                 println!("revoked_node    = {}", target_pub.to_b64());

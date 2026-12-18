@@ -575,54 +575,69 @@ impl KernelHub {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn network_summary_json(
+        cfg: &Config,
+        state: &str,
+        mode: DeviceMode,
+        virtual_ipv4: Option<String>,
+        prefix_len: Option<u8>,
+        virtual_ipv6: Option<String>,
+        peers_total: usize,
+        peers_direct: usize,
+    ) -> Value {
+        json!({
+            "name": cfg.network_name,
+            "root_pub": cfg.root_pub.map(|id| id.to_b64()).unwrap_or_default(),
+            "state": state,
+            "device_mode": format!("{mode:?}").to_ascii_lowercase(),
+            "virtual_ipv4": virtual_ipv4,
+            "prefix_len": prefix_len,
+            "virtual_ipv6": virtual_ipv6,
+            "peers_total": peers_total,
+            "peers_direct": peers_direct,
+            "offer_capabilities": cfg.offer_capabilities.names(),
+            "accept_capabilities": cfg.accept_capabilities.names(),
+            "exported_subnets": cfg.output.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        })
+    }
+
     pub async fn list_networks(&self) -> Vec<Value> {
         let mut out = Vec::new();
         {
             let guard = self.networks.lock().await;
             for manager in guard.iter() {
-                let root_pub = manager
-                    .config
-                    .root_pub
-                    .map(|id| id.to_b64())
-                    .unwrap_or_default();
                 let net = manager.app_state.network.get();
                 let peers = manager.app_state.node_info_map.list();
                 let direct_count = peers
                     .iter()
                     .filter(|p| manager.app_state.route_table.p2p_num(&p.ip) > 0)
                     .count();
-                out.push(json!({
-                    "name": manager.config.network_name,
-                    "root_pub": root_pub,
-                    "state": "up",
-                    "device_mode": format!("{:?}", manager.device_mode()).to_ascii_lowercase(),
-                    "virtual_ipv4": net.map(|n| n.ip.to_string()),
-                    "prefix_len": net.map(|n| n.prefix_len),
-                    "virtual_ipv6": net.and_then(|n| n.ipv6.map(|v| v.to_string())),
-                    "peers_total": peers.len(),
-                    "peers_direct": direct_count,
-                    "offer_capabilities": manager.config.offer_capabilities.names(),
-                    "accept_capabilities": manager.config.accept_capabilities.names(),
-                    "exported_subnets": manager.config.output.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                }));
+                out.push(Self::network_summary_json(
+                    &manager.config,
+                    "up",
+                    manager.device_mode(),
+                    net.map(|n| n.ip.to_string()),
+                    net.map(|n| n.prefix_len),
+                    net.and_then(|n| n.ipv6.map(|v| v.to_string())),
+                    peers.len(),
+                    direct_count,
+                ));
             }
         }
         let disabled = self.active_config.lock().await.disabled_networks.clone();
         for cfg in disabled {
-            out.push(json!({
-                "name": cfg.network_name,
-                "root_pub": cfg.root_pub.map(|id| id.to_b64()).unwrap_or_default(),
-                "state": "down",
-                "device_mode": format!("{:?}", cfg.device_mode).to_ascii_lowercase(),
-                "virtual_ipv4": cfg.ip.map(|v| v.ip().to_string()),
-                "prefix_len": cfg.ip.map(|v| v.prefix_len()),
-                "virtual_ipv6": cfg.ula_prefix.map(|v| v.to_string()),
-                "peers_total": 0,
-                "peers_direct": 0,
-                "offer_capabilities": cfg.offer_capabilities.names(),
-                "accept_capabilities": cfg.accept_capabilities.names(),
-                "exported_subnets": cfg.output.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            }));
+            out.push(Self::network_summary_json(
+                &cfg,
+                "down",
+                cfg.device_mode,
+                cfg.ip.map(|v| v.ip().to_string()),
+                cfg.ip.map(|v| v.prefix_len()),
+                cfg.ula_prefix.map(|v| v.to_string()),
+                0,
+                0,
+            ));
         }
         out
     }

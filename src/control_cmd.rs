@@ -56,12 +56,18 @@ impl ControlConfigBridge for GboxControlConfigBridge {
     }
 }
 
-fn block_on<F: std::future::Future>(fut: F) -> anyhow::Result<F::Output> {
+pub fn block_on<F: std::future::Future>(fut: F) -> anyhow::Result<F::Output> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("创建 CLI 控制面异步运行时失败")?;
     Ok(rt.block_on(fut))
+}
+
+#[inline(never)]
+pub fn print_json(val: &Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
 }
 
 fn split_host_and_optional_port(raw: &str, default_port: u16) -> (&str, u16) {
@@ -249,7 +255,7 @@ pub fn handle_config_push(
         json!({ "toml": raw_toml }),
     )?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
     } else {
         let timeout = val
             .get("rollback_timeout_sec")
@@ -277,7 +283,7 @@ pub fn handle_config_confirm(
 ) -> anyhow::Result<()> {
     let val = rpc_call(target, cli_conf, overrides, "config.confirm", json!({}))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
     } else {
         println!("config confirmed and committed atomically");
     }
@@ -292,7 +298,7 @@ pub fn handle_config_rollback(
 ) -> anyhow::Result<()> {
     let val = rpc_call(target, cli_conf, overrides, "config.rollback", json!({}))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
     } else {
         println!("config rolled back to previous good snapshot");
     }
@@ -307,7 +313,7 @@ pub fn handle_net_list(
 ) -> anyhow::Result<()> {
     let val = rpc_call(target, cli_conf, overrides, "net.list", json!({}))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
         return Ok(());
     }
     let nets = val
@@ -356,7 +362,7 @@ pub fn handle_net_up(
         json!({ "name": name }),
     )?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
     } else {
         println!("network '{name}' is up");
     }
@@ -378,7 +384,7 @@ pub fn handle_net_down(
         json!({ "name": name }),
     )?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
     } else {
         println!("network '{name}' is down");
     }
@@ -400,7 +406,7 @@ pub fn handle_net_peers(
         json!({ "name": name }),
     )?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
         return Ok(());
     }
     let peers = val
@@ -452,7 +458,7 @@ pub fn handle_daemon_status(
 ) -> anyhow::Result<()> {
     let val = rpc_call(target, cli_conf, overrides, "daemon.status", json!({}))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
         return Ok(());
     }
     println!("version:         {}", val["version"].as_str().unwrap_or(""));
@@ -516,7 +522,7 @@ pub fn handle_daemon_conn(
         json!({ "limit": limit }),
     )?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
         return Ok(());
     }
     let conns = val
@@ -562,7 +568,7 @@ pub fn handle_daemon_log(
         json!({ "limit": limit }),
     )?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        print_json(&val)?;
         return Ok(());
     }
     let logs = val

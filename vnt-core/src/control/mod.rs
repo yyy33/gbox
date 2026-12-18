@@ -2,7 +2,7 @@ pub mod handlers;
 pub mod rollback;
 pub mod server;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -145,42 +145,29 @@ pub fn sign_control_request(
 }
 
 /// 进程内随机 Nonce 防重放去重表（基于过期时间自动清理并限制上界）。
-#[derive(Debug, Default)]
-pub struct NonceReplayCache {
-    inner: Mutex<ReplayState>,
-}
-
 type NonceKey = ([u8; 32], [u8; 16]);
 
 #[derive(Debug, Default)]
-struct ReplayState {
-    seen: HashMap<NonceKey, Instant>,
-    order: VecDeque<(NonceKey, Instant)>,
+pub struct NonceReplayCache {
+    seen: Mutex<HashMap<NonceKey, Instant>>,
 }
 
 impl NonceReplayCache {
     pub fn check_and_insert(&self, client: [u8; 32], nonce: [u8; 16]) -> bool {
         let now = Instant::now();
         let ttl = Duration::from_millis(CONTROL_REPLAY_WINDOW_MS as u64);
-        let mut g = self.inner.lock();
-        while let Some((k, inserted_at)) = g.order.front().cloned() {
-            if now.duration_since(inserted_at) > ttl || g.seen.len() >= MAX_NONCE_CACHE {
-                g.order.pop_front();
-                if let Some(ts) = g.seen.get(&k)
-                    && *ts == inserted_at
-                {
-                    g.seen.remove(&k);
-                }
-            } else {
-                break;
+        let mut g = self.seen.lock();
+        if g.len() >= 256 {
+            g.retain(|_, ts| now.duration_since(*ts) <= ttl);
+            if g.len() >= MAX_NONCE_CACHE {
+                g.clear();
             }
         }
         let key = (client, nonce);
-        if g.seen.contains_key(&key) {
+        if g.contains_key(&key) {
             return false;
         }
-        g.seen.insert(key, now);
-        g.order.push_back((key, now));
+        g.insert(key, now);
         true
     }
 }

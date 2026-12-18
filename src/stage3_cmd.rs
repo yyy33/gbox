@@ -21,13 +21,6 @@ use vnt_core::proxy::uri::parse_proxy_uri;
 use vnt_core::rules::{RuleEngine, refresh_rule_provider};
 use vnt_core::utils::paths;
 
-fn block_on<F: std::future::Future<Output = T>, T>(fut: F) -> anyhow::Result<T> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    Ok(rt.block_on(fut))
-}
-
 fn load_effective_proxy(
     cli_conf: Option<&Path>,
     overrides: &[String],
@@ -70,7 +63,7 @@ pub fn handle_node(
                     .cloned()
                     .unwrap_or_default();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&items)?);
+                    crate::control_cmd::print_json(&serde_json::Value::Array(items))?;
                 } else if items.is_empty() {
                     println!("(暂无节点)");
                 } else {
@@ -141,7 +134,7 @@ pub fn handle_node(
                 }
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&items)?);
+                crate::control_cmd::print_json(&serde_json::Value::Array(items))?;
             } else if items.is_empty() {
                 println!("(暂无节点)");
             } else {
@@ -190,14 +183,11 @@ pub fn handle_node(
             });
             save_editable_file_config(&conf_path, &doc)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::control_cmd::print_json(&serde_json::json!({
                         "status": "added",
                         "name": parsed.name,
                         "conf_file": conf_path,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("added node '{}' -> {}", parsed.name, conf_path.display());
             }
@@ -218,88 +208,69 @@ pub fn handle_node(
             }
             save_editable_file_config(&conf_path, &doc)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::control_cmd::print_json(&serde_json::json!({
                         "status": "removed",
                         "name": name,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("removed node '{name}'");
             }
             Ok(())
         }
         NodeCommand::Test { name, probe_url } => {
-            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+            let results = if let Some(val) = crate::control_cmd::try_daemon_rpc(
                 target,
                 cli_conf,
                 overrides,
                 "node.test",
                 serde_json::json!({ "name": name, "url": probe_url }),
             )? {
-                let results = val
-                    .get("results")
+                val.get("results")
                     .and_then(serde_json::Value::as_array)
                     .cloned()
-                    .unwrap_or_default();
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&results)?);
-                } else {
-                    for r in &results {
-                        let n = r["name"].as_str().unwrap_or("");
-                        if r["ok"].as_bool() == Some(true) {
-                            println!("{n:<24} {} ms", r["latency_ms"].as_u64().unwrap_or(0));
-                        } else {
-                            println!(
-                                "{n:<24} FAILED ({})",
-                                r["error"].as_str().unwrap_or("unknown")
-                            );
-                        }
+                    .unwrap_or_default()
+            } else {
+                let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
+                let mut nodes = resolved.kernel_config.proxy.nodes.clone();
+                for sub in &resolved.kernel_config.proxy.subscriptions {
+                    if let Some((cnodes, _)) = load_cached_subscription(&cache_dir, &sub.name) {
+                        nodes.extend(cnodes);
                     }
                 }
-                return Ok(());
-            }
-            let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
-            let mut nodes = resolved.kernel_config.proxy.nodes.clone();
-            for sub in &resolved.kernel_config.proxy.subscriptions {
-                if let Some((cnodes, _)) = load_cached_subscription(&cache_dir, &sub.name) {
-                    nodes.extend(cnodes);
+                if let Some(target_name) = name {
+                    nodes.retain(|n| n.name == target_name);
+                    if nodes.is_empty() {
+                        bail!("未找到节点 '{target_name}'");
+                    }
                 }
-            }
-            if let Some(target_name) = name {
-                nodes.retain(|n| n.name == target_name);
-                if nodes.is_empty() {
-                    bail!("未找到节点 '{target_name}'");
-                }
-            }
-            let dialer = OutboundDialer::new(
-                resolved.kernel_config.global.outbound_interface.clone(),
-                Vec::new(),
-            )?;
-            let pool = NodePool::default();
-            let results = block_on(async {
-                let mut rows = Vec::new();
-                for n in &nodes {
-                    let res = pool.probe_l4_node(n, &probe_url, &dialer).await;
-                    rows.push((n.name.clone(), res.map_err(|e| e.to_string())));
-                }
-                rows
-            })?;
+                let dialer = OutboundDialer::new(
+                    resolved.kernel_config.global.outbound_interface.clone(),
+                    Vec::new(),
+                )?;
+                let pool = NodePool::default();
+                crate::control_cmd::block_on(async {
+                    let mut rows = Vec::new();
+                    for n in &nodes {
+                        rows.push(match pool.probe_l4_node(n, &probe_url, &dialer).await {
+                            Ok(ms) => serde_json::json!({"name": n.name, "ok": true, "latency_ms": ms}),
+                            Err(e) => serde_json::json!({"name": n.name, "ok": false, "error": e.to_string()}),
+                        });
+                    }
+                    rows
+                })?
+            };
             if json {
-                let list: Vec<_> = results
-                    .iter()
-                    .map(|(n, r)| match r {
-                        Ok(ms) => serde_json::json!({"name": n, "ok": true, "latency_ms": ms}),
-                        Err(e) => serde_json::json!({"name": n, "ok": false, "error": e}),
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                crate::control_cmd::print_json(&serde_json::Value::Array(results))?;
             } else {
-                for (n, r) in results {
-                    match r {
-                        Ok(ms) => println!("{n:<24} {ms} ms"),
-                        Err(e) => println!("{n:<24} FAILED ({e})"),
+                for r in &results {
+                    let n = r["name"].as_str().unwrap_or("");
+                    if r["ok"].as_bool() == Some(true) {
+                        println!("{n:<24} {} ms", r["latency_ms"].as_u64().unwrap_or(0));
+                    } else {
+                        println!(
+                            "{n:<24} FAILED ({})",
+                            r["error"].as_str().unwrap_or("unknown")
+                        );
                     }
                 }
             }
@@ -317,88 +288,70 @@ pub fn handle_group(
 ) -> anyhow::Result<()> {
     match action {
         GroupCommand::List => {
-            if let Some(val) = crate::control_cmd::try_daemon_rpc(
+            let groups = if let Some(val) = crate::control_cmd::try_daemon_rpc(
                 target,
                 cli_conf,
                 overrides,
                 "group.list",
                 serde_json::json!({}),
             )? {
-                let groups = val
-                    .get("groups")
+                val.get("groups")
                     .and_then(serde_json::Value::as_array)
                     .cloned()
-                    .unwrap_or_default();
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&groups)?);
-                } else if groups.is_empty() {
-                    println!("(暂无 [[node_groups]])");
-                } else {
-                    for g in &groups {
-                        let members = g["members"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(serde_json::Value::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .unwrap_or_default();
-                        println!(
-                            "{} (strategy={}, active={}) -> [{}]",
-                            g["name"].as_str().unwrap_or(""),
-                            g["strategy"].as_str().unwrap_or(""),
-                            g["current"].as_str().unwrap_or("-"),
-                            members
-                        );
+                    .unwrap_or_default()
+            } else {
+                let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
+                let mut all_nodes = resolved.kernel_config.proxy.nodes.clone();
+                for sub in &resolved.kernel_config.proxy.subscriptions {
+                    if let Some((cnodes, _)) = load_cached_subscription(&cache_dir, &sub.name) {
+                        all_nodes.extend(cnodes);
                     }
                 }
-                return Ok(());
-            }
-            let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
-            let mut all_nodes = resolved.kernel_config.proxy.nodes.clone();
-            for sub in &resolved.kernel_config.proxy.subscriptions {
-                if let Some((cnodes, _)) = load_cached_subscription(&cache_dir, &sub.name) {
-                    all_nodes.extend(cnodes);
-                }
-            }
-            let l3_names: Vec<String> = resolved
-                .kernel_config
-                .networks
-                .iter()
-                .map(|n| n.network_name.clone())
-                .collect();
-            let pool = NodePool::default();
-            pool.reload(
-                all_nodes,
-                resolved.kernel_config.proxy.groups.clone(),
-                l3_names,
-            );
-            let groups = pool.list_groups();
-            if json {
-                let list: Vec<_> = groups
+                let l3_names: Vec<String> = resolved
+                    .kernel_config
+                    .networks
                     .iter()
+                    .map(|n| n.network_name.clone())
+                    .collect();
+                let pool = NodePool::default();
+                pool.reload(
+                    all_nodes,
+                    resolved.kernel_config.proxy.groups.clone(),
+                    l3_names,
+                );
+                pool.list_groups()
+                    .into_iter()
                     .map(|(g, sel, cands)| {
                         serde_json::json!({
                             "name": g.name,
                             "strategy": format!("{:?}", g.strategy).to_ascii_lowercase(),
-                            "selected": sel,
-                            "candidates": cands.iter().map(|c| c.id()).collect::<Vec<_>>(),
+                            "current": sel,
+                            "members": cands.into_iter().map(|c| c.id()).collect::<Vec<_>>(),
                         })
                     })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                    .collect()
+            };
+            if json {
+                crate::control_cmd::print_json(&serde_json::Value::Array(groups))?;
             } else if groups.is_empty() {
                 println!("(暂无 [[node_groups]])");
             } else {
-                for (g, sel, cands) in groups {
-                    let ids: Vec<_> = cands.into_iter().map(|c| c.id()).collect();
+                for g in &groups {
+                    let members = g["members"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
                     println!(
-                        "{} (strategy={:?}, active={:?}) -> [{}]",
-                        g.name,
-                        g.strategy,
-                        sel,
-                        ids.join(", ")
+                        "{} (strategy={}, active={}) -> [{}]",
+                        g["name"].as_str().unwrap_or(""),
+                        g["strategy"].as_str().unwrap_or(""),
+                        g["current"].as_str().unwrap_or("-"),
+                        members
                     );
                 }
             }
@@ -413,7 +366,7 @@ pub fn handle_group(
                 serde_json::json!({ "group": group, "member": member }),
             )? {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&val)?);
+                    crate::control_cmd::print_json(&val)?;
                 } else {
                     println!("group '{group}' selected '{member}' (live)");
                 }
@@ -431,13 +384,10 @@ pub fn handle_group(
             gs.members.insert(0, member.clone());
             save_editable_file_config(&conf_path, &doc)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::control_cmd::print_json(&serde_json::json!({
                         "group": group,
                         "selected": member,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("group '{group}' selected '{member}'");
             }
@@ -478,7 +428,7 @@ pub fn handle_sub(
                 })
                 .collect();
             if json {
-                println!("{}", serde_json::to_string_pretty(&items)?);
+                crate::control_cmd::print_json(&serde_json::Value::Array(items))?;
             } else if items.is_empty() {
                 println!("(暂无 [[subscriptions]])");
             } else {
@@ -545,7 +495,7 @@ pub fn handle_sub(
                     .cloned()
                     .unwrap_or_default();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&results)?);
+                    crate::control_cmd::print_json(&serde_json::Value::Array(results))?;
                 } else {
                     for r in &results {
                         println!(
@@ -574,7 +524,7 @@ pub fn handle_sub(
                 resolved.kernel_config.global.outbound_interface.clone(),
                 Vec::new(),
             )?;
-            let results = block_on(async {
+            let results = crate::control_cmd::block_on(async {
                 let mut rows = Vec::new();
                 for sub in &subs {
                     match update_subscription(sub, &cache_dir, &dialer).await {
@@ -673,7 +623,7 @@ pub fn handle_rule(
                 serde_json::json!({ "host_or_ip": host_or_ip, "port": port }),
             )? {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&val)?);
+                    crate::control_cmd::print_json(&val)?;
                 } else {
                     println!("action       = {}", val["action"].as_str().unwrap_or(""));
                     println!(
@@ -700,16 +650,13 @@ pub fn handle_rule(
             };
             let outcome = engine.evaluate(domain, ip, port);
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::control_cmd::print_json(&serde_json::json!({
                         "input": host_or_ip,
                         "port": port,
                         "action": outcome.action.as_str(),
                         "matched_rule": outcome.matched_rule,
                         "is_layer0": outcome.is_layer0,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("action       = {}", outcome.action.as_str());
                 println!("matched_rule = {}", outcome.matched_rule);
@@ -731,7 +678,7 @@ pub fn handle_rule(
                     .cloned()
                     .unwrap_or_default();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&results)?);
+                    crate::control_cmd::print_json(&serde_json::Value::Array(results))?;
                 } else {
                     for r in &results {
                         println!(
@@ -761,7 +708,7 @@ pub fn handle_rule(
                 resolved.kernel_config.global.outbound_interface.clone(),
                 Vec::new(),
             )?;
-            block_on(async {
+            crate::control_cmd::block_on(async {
                 for def in &defs {
                     match refresh_rule_provider(def, &cache_dir, &dialer).await {
                         Ok(c) => {
@@ -798,7 +745,7 @@ pub fn handle_dns(
             serde_json::json!({}),
         )?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&val)?);
+            crate::control_cmd::print_json(&val)?;
         } else {
             println!("DNS cache and FakeIP pool flushed");
         }
@@ -822,7 +769,7 @@ pub fn handle_dns(
         DnsCommand::Flush => unreachable!(),
     } {
         if json {
-            println!("{}", serde_json::to_string_pretty(&val)?);
+            crate::control_cmd::print_json(&val)?;
         } else {
             match &action {
                 DnsCommand::Status => {
@@ -862,9 +809,7 @@ pub fn handle_dns(
     match action {
         DnsCommand::Status => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::control_cmd::print_json(&serde_json::json!({
                         "listen": resolved.kernel_config.global.dns_listen.map(|a| a.to_string()),
                         "hijack_tun_53": p.dns_hijack_tun_53,
                         "fakeip_enabled": p.dns_fakeip.enabled,
@@ -876,8 +821,7 @@ pub fn handle_dns(
                             "http": p.sniff.http,
                             "override_dest": p.sniff.override_dest,
                         }
-                    }))?
-                );
+                }))?;
             } else {
                 println!(
                     "listen        = {}",
@@ -918,20 +862,17 @@ pub fn handle_dns(
             let dns = UnifiedDnsEngine::new(engine, direct, fakeip.clone(), p.dns_hijack_tun_53);
 
             let query = build_simple_dns_query(&domain, qt);
-            let resp = block_on(dns.resolve_non_local(&query))?
+            let resp = crate::control_cmd::block_on(dns.resolve_non_local(&query))?
                 .ok_or_else(|| anyhow!("DNS 解析未返回有效报文"))?;
 
             if let Some(answers) = summarize_wire_answers(&resp) {
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "domain": domain,
-                            "qtype": qtype,
-                            "rcode": resp[3] & 0x0f,
-                            "answers": answers,
-                        }))?
-                    );
+                    crate::control_cmd::print_json(&serde_json::json!({
+                        "domain": domain,
+                        "qtype": qtype,
+                        "rcode": resp[3] & 0x0f,
+                        "answers": answers,
+                    }))?;
                 } else {
                     println!("domain  = {domain} ({qtype})");
                     println!("rcode   = {}", resp[3] & 0x0f);
@@ -953,7 +894,7 @@ pub fn handle_dns(
 
 fn print_rule_list(val: &serde_json::Value, json: bool) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(val)?);
+        crate::control_cmd::print_json(val)?;
         return Ok(());
     }
     println!(
@@ -1008,7 +949,7 @@ pub fn handle_profile(
                     serde_json::json!({}),
                 )?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&val)?);
+                    crate::control_cmd::print_json(&val)?;
                 } else {
                     println!(
                         "active_profile = {}",
@@ -1032,7 +973,7 @@ pub fn handle_profile(
                 })
                 .collect();
             if json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                crate::control_cmd::print_json(&serde_json::Value::Array(list))?;
             } else if list.is_empty() {
                 println!(
                     "(暂无 [[profiles]]，active_profile = {:?})",
@@ -1065,7 +1006,7 @@ pub fn handle_profile(
                 serde_json::json!({ "name": name }),
             )? {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&val)?);
+                    crate::control_cmd::print_json(&val)?;
                 } else {
                     println!("active_profile = {name} (applied & committed)");
                 }
@@ -1079,12 +1020,9 @@ pub fn handle_profile(
             doc.active_profile = Some(name.clone());
             save_editable_file_config(&conf_path, &doc)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::control_cmd::print_json(&serde_json::json!({
                         "active_profile": name,
-                    }))?
-                );
+                }))?;
             } else {
                 println!("active_profile = {name}");
             }

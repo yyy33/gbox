@@ -1450,27 +1450,15 @@ pub fn write_toml_atomic(conf_path: &Path, raw_toml: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// 在 TOML 原文中更新 `active_profile`（保留其余字段原样并验证目标 profile 存在）。
+/// 在 TOML 原文中更新 `active_profile`（验证目标 profile 存在并以标准结构重新渲染）。
 pub fn render_toml_with_active_profile(raw_toml: &str, profile: &str) -> anyhow::Result<String> {
-    let mut doc: toml::Value = toml::from_str(raw_toml)?;
-    let tbl = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("配置文件根必须是 TOML Table"))?;
-    let exists = tbl
-        .get("profiles")
-        .and_then(toml::Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|item| item.get("name").and_then(toml::Value::as_str) == Some(profile))
-        });
-    if !exists {
+    let val: toml::Value = toml::from_str(raw_toml)?;
+    let mut cfg: GboxFileConfig = val.try_into()?;
+    if !cfg.profiles.iter().any(|p| p.name == profile) {
         bail!("[[profiles]] 中不存在名为 '{profile}' 的配置档");
     }
-    tbl.insert(
-        "active_profile".to_string(),
-        toml::Value::String(profile.to_string()),
-    );
-    Ok(toml::to_string_pretty(&doc)?)
+    cfg.active_profile = Some(profile.to_string());
+    Ok(toml::to_string_pretty(&cfg)?)
 }
 
 /// 解析本地控制接口监听地址、配置中 `dns_listen` 与本地 `node.key` 路径（冷启动或无 `gbox.toml` 时自动退化为默认端口）。

@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
@@ -68,7 +68,7 @@ pub struct KernelHub {
     local_dns_task: Mutex<Option<(Option<SocketAddr>, SubTask)>>,
     active_config: Mutex<KernelConfig>,
     pending_rebuild: Mutex<Option<PendingNetworkRebuild>>,
-    instance_rebuilds: AtomicU64,
+    instance_rebuilds: AtomicUsize,
     networks: Arc<Mutex<Vec<NetworkManager>>>,
     op_lock: Mutex<()>,
     conflict_notify: Arc<Notify>,
@@ -248,7 +248,7 @@ impl KernelHub {
             local_dns_task: Mutex::new(dns_task_entry),
             active_config: Mutex::new(config),
             pending_rebuild: Mutex::new(None),
-            instance_rebuilds: AtomicU64::new(0),
+            instance_rebuilds: AtomicUsize::new(0),
             networks: Arc::new(Mutex::new(Vec::new())),
             op_lock: Mutex::new(()),
             conflict_notify,
@@ -296,7 +296,7 @@ impl KernelHub {
         self.control_server.rollback_manager()
     }
 
-    pub fn instance_rebuild_count(&self) -> u64 {
+    pub fn instance_rebuild_count(&self) -> usize {
         self.instance_rebuilds.load(Ordering::Relaxed)
     }
 

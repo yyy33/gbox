@@ -248,10 +248,10 @@ fn handle_connection(
             ))
             .unwrap_or_else(|_| Value::Null.to_string().into_bytes()),
         };
-        // 严格先将响应完整写出并 flush 给客户端，再执行控制面监听句柄重绑（约束 3）
+        // 严格先将响应完整写出并 flush 给客户端，再执行延迟网络重建与控制面监听句柄重绑（约束 3 & ISS-008）
         let _ = write_frame(&mut stream, &bytes).await;
         if outcome.rebind_listeners {
-            spawn_deferred_listener_reconcile(hub);
+            spawn_deferred_listener_reconcile(hub, Arc::clone(&srv.rollback));
         }
     })
 }

@@ -317,8 +317,11 @@ impl ControlClient {
     }
 }
 
-pub(crate) fn spawn_deferred_listener_reconcile(hub: Arc<crate::core::kernel_hub::KernelHub>) {
+pub(crate) fn spawn_deferred_listener_reconcile(
+    hub: Arc<crate::core::kernel_hub::KernelHub>,
+    rollback: Arc<rollback::ControlRollbackManager>,
+) {
     tokio::spawn(async move {
-        hub.reconcile_control_listeners().await;
+        hub.run_post_response_tasks(&rollback).await;
     });
 }

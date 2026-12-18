@@ -122,7 +122,7 @@ async fn handle_config_rpc(
             };
             match state
                 .rollback
-                .push(&state.hub, bridge, toml_str.to_string(), None)
+                .push_deferred(&state.hub, bridge, toml_str.to_string())
                 .await
             {
                 Ok(timeout_sec) => HandleOutcome::ok_rebind(json!({
@@ -146,7 +146,7 @@ async fn handle_config_rpc(
                 Err(e) => err_400(e),
             }
         }
-        "config.rollback" => match state.rollback.rollback(&state.hub).await {
+        "config.rollback" => match state.rollback.rollback_deferred(&state.hub).await {
             Ok(()) => HandleOutcome::ok_rebind(json!({
                 "status": "rolled_back",
                 "note": "已立即回滚至上一份正常配置并取消倒计时",

@@ -66,6 +66,11 @@ pub struct NetworkManager {
     tun_receiver: Option<TunReceiver>,
     /// 运行期策略存储：apply_policy_change 通过 store() 热更新策略字段
     runtime_policy: RuntimePolicyStore,
+    allow_subnet: AllowSubnetExternalRoute,
+    relay_subnets: AllowSubnetExternalRoute,
+    subnet_mapping: SubnetMappingTable,
+    node_identity: SharedNodeIdentity,
+    p2p_handler: P2pInboundHandler,
     pub(crate) consumer_mapping: SubnetMappingTable,
     #[allow(dead_code)]
     pub(crate) node_keypair: NodeKeypair,
@@ -529,7 +534,7 @@ impl NetworkManager {
                 }
             });
         } else if let Some(p2p_task) = p2p_task {
-            p2p_task.start(handler);
+            p2p_task.start(handler.clone());
         }
 
         app_state.set_config(config.clone());
@@ -545,6 +550,11 @@ impl NetworkManager {
             enhanced_outbound,
             tun_receiver,
             runtime_policy,
+            allow_subnet,
+            relay_subnets,
+            subnet_mapping,
+            node_identity,
+            p2p_handler: handler,
             consumer_mapping,
             node_keypair,
             #[cfg(feature = "fec")]
@@ -552,6 +562,47 @@ impl NetworkManager {
             instance_lock,
         };
         Ok(manager)
+    }
+
+    pub(crate) fn apply_in_place_hub_update(&mut self, new_cfg: Config) {
+        let current_routes = self.app_state.subnet_route.all_route();
+        let change = crate::network_info::RuntimeChange {
+            config: new_cfg.clone(),
+            routes: current_routes,
+        };
+        let _ = self.apply_policy_change(&change);
+
+        let new_relay = advertised_subnets(&new_cfg.output, &new_cfg.subnet_mapping);
+        self.allow_subnet.replace(new_cfg.output.clone());
+        self.relay_subnets.replace(new_relay.clone());
+        self.subnet_mapping.replace(new_cfg.subnet_mapping.clone());
+        if self.config.input != new_cfg.input {
+            self.app_state
+                .subnet_route
+                .set_route_table(new_cfg.input.clone());
+        }
+
+        let advertised = if new_cfg
+            .offer_capabilities
+            .contains(crate::capabilities::CapabilitySet::SUBNET_EXPORT)
+        {
+            new_relay
+        } else {
+            Vec::new()
+        };
+        self.node_identity.update(
+            new_cfg.device_name.clone(),
+            new_cfg.offer_capabilities,
+            advertised,
+        );
+
+        if *self.app_state.consumer_trust.read() != new_cfg.accept_capabilities {
+            *self.app_state.consumer_trust.write() = new_cfg.accept_capabilities;
+            self.p2p_handler.refresh_governance_enforcement();
+        }
+
+        *self.config = new_cfg;
+        self.app_state.set_config(self.config.clone());
     }
 
     pub(crate) fn conflict_input(&self) -> Option<NetworkConflictInput> {

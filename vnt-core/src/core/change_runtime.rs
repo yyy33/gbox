@@ -529,6 +529,22 @@ fn instance_rebuild_fields_differ(current: &Config, target: &Config) -> bool {
         || current.event_script != target.event_script
 }
 
+/// Hub 多网宿主模式下需要真正停网重建的破坏性字段差分；
+/// `device_name`/`network_name`/`output`/`subnet_mapping` 等均支持 `apply_in_place_hub_update` 原地热更新。
+pub(crate) fn hub_instance_rebuild_fields_differ(current: &Config, target: &Config) -> bool {
+    current.password != target.password
+        || current.root_pub != target.root_pub
+        || current.network_psk != target.network_psk
+        || current.device_id != target.device_id
+        || current.outbound_interface != target.outbound_interface
+        || current.tunnel_addr != target.tunnel_addr
+        || current.device_mode != target.device_mode
+        || current.port_mapping != target.port_mapping
+        || current.event_script != target.event_script
+        || current.ip != target.ip
+        || current.ula_prefix != target.ula_prefix
+}
+
 /// 设备重建字段差分：重启虚拟网卡任务（或宿主重建 fd 接口）才能生效的
 /// 字段集合。桌面平台的 MTU 已支持热更新，不参与本差分；该函数目前仅
 /// 移动平台调用。

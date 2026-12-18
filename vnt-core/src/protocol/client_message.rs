@@ -107,6 +107,26 @@ impl SharedNodeIdentity {
     pub async fn changed(&self) {
         self.changed.notified().await;
     }
+
+    pub fn update(
+        &self,
+        name: String,
+        offered_caps: crate::capabilities::CapabilitySet,
+        advertised_subnets: Vec<ipnet::Ipv4Net>,
+    ) {
+        let mut g = self.value.write();
+        if g.name == name
+            && g.offered_caps == offered_caps
+            && g.advertised_subnets == advertised_subnets
+        {
+            return;
+        }
+        g.name = name;
+        g.offered_caps = offered_caps;
+        g.advertised_subnets = advertised_subnets;
+        drop(g);
+        self.changed.notify_waiters();
+    }
 }
 
 impl NodeIdentityTemplate {

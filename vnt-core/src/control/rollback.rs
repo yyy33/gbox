@@ -89,6 +89,27 @@ impl ControlRollbackManager {
         raw_toml: String,
         timeout_override: Option<Duration>,
     ) -> anyhow::Result<u64> {
+        self.push_internal(hub, bridge, raw_toml, timeout_override, false)
+            .await
+    }
+
+    pub(crate) async fn push_deferred(
+        self: &Arc<Self>,
+        hub: &Arc<KernelHub>,
+        bridge: &Arc<dyn ControlConfigBridge>,
+        raw_toml: String,
+    ) -> anyhow::Result<u64> {
+        self.push_internal(hub, bridge, raw_toml, None, true).await
+    }
+
+    async fn push_internal(
+        self: &Arc<Self>,
+        hub: &Arc<KernelHub>,
+        bridge: &Arc<dyn ControlConfigBridge>,
+        raw_toml: String,
+        timeout_override: Option<Duration>,
+        defer_destructive: bool,
+    ) -> anyhow::Result<u64> {
         {
             let g = self.inner.lock();
             if let Some(ref p) = g.pending {
@@ -120,7 +141,15 @@ impl ControlRollbackManager {
         let prev_kernel_cfg = hub.current_kernel_config().await;
 
         // 3. 热重载生效；若中途失败必须立即自愈恢复上一份正常内核配置并报错，绝不进入 PendingConfirm
-        if let Err(apply_err) = hub.apply_runtime_config(new_kernel_cfg, false).await {
+        if let Err(apply_err) = hub
+            .apply_runtime_config_staged(
+                new_kernel_cfg,
+                Some(prev_kernel_cfg.clone()),
+                defer_destructive,
+                false,
+            )
+            .await
+        {
             log::error!("config push 热重载失败，正在立即自愈恢复上一份正常配置: {apply_err:#}");
             if let Err(heal_err) = hub.apply_runtime_config(prev_kernel_cfg, true).await {
                 log::error!("热重载失败后的自愈恢复亦出现异常: {heal_err:#}");
@@ -184,7 +213,25 @@ impl ControlRollbackManager {
         Ok(())
     }
 
+    pub fn clear_pending_on_deferred_failure(&self) {
+        if let Some(pending) = self.inner.lock().pending.take() {
+            pending.timer_handle.abort();
+        }
+    }
+
     pub async fn rollback(&self, hub: &Arc<KernelHub>) -> anyhow::Result<()> {
+        self.rollback_internal(hub, false).await
+    }
+
+    pub(crate) async fn rollback_deferred(&self, hub: &Arc<KernelHub>) -> anyhow::Result<()> {
+        self.rollback_internal(hub, true).await
+    }
+
+    async fn rollback_internal(
+        &self,
+        hub: &Arc<KernelHub>,
+        defer_destructive: bool,
+    ) -> anyhow::Result<()> {
         let pending = {
             let mut g = self.inner.lock();
             g.pending
@@ -192,8 +239,18 @@ impl ControlRollbackManager {
                 .ok_or_else(|| anyhow::anyhow!("当前没有待回滚的配置推送"))?
         };
         pending.timer_handle.abort();
-        hub.apply_runtime_config(pending.prev_kernel_cfg, false)
-            .await?;
+        let cur_cfg = if defer_destructive {
+            Some(hub.current_kernel_config().await)
+        } else {
+            None
+        };
+        hub.apply_runtime_config_staged(
+            pending.prev_kernel_cfg,
+            cur_cfg,
+            defer_destructive,
+            !defer_destructive,
+        )
+        .await?;
         self.inner.lock().current_good_toml = Some(pending.prev_toml);
         Ok(())
     }

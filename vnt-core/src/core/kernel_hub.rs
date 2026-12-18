@@ -30,8 +30,15 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
+
+struct PendingNetworkRebuild {
+    to_stop: Vec<NetworkId>,
+    to_start: Vec<Config>,
+    rollback_cfg: Option<KernelConfig>,
+}
 
 /// 单内核多虚拟网络守护宿主：
 /// - 全局唯一 `InstanceLock::acquire_daemon()`
@@ -60,6 +67,8 @@ pub struct KernelHub {
     proxy_stack: Mutex<Option<ProxyStackHandle>>,
     local_dns_task: Mutex<Option<(Option<SocketAddr>, SubTask)>>,
     active_config: Mutex<KernelConfig>,
+    pending_rebuild: Mutex<Option<PendingNetworkRebuild>>,
+    instance_rebuilds: AtomicU64,
     networks: Arc<Mutex<Vec<NetworkManager>>>,
     op_lock: Mutex<()>,
     conflict_notify: Arc<Notify>,
@@ -238,6 +247,8 @@ impl KernelHub {
             proxy_stack: Mutex::new(initial_proxy_handle),
             local_dns_task: Mutex::new(dns_task_entry),
             active_config: Mutex::new(config),
+            pending_rebuild: Mutex::new(None),
+            instance_rebuilds: AtomicU64::new(0),
             networks: Arc::new(Mutex::new(Vec::new())),
             op_lock: Mutex::new(()),
             conflict_notify,
@@ -283,6 +294,10 @@ impl KernelHub {
 
     pub fn control_rollback_manager(&self) -> &Arc<ControlRollbackManager> {
         self.control_server.rollback_manager()
+    }
+
+    pub fn instance_rebuild_count(&self) -> u64 {
+        self.instance_rebuilds.load(Ordering::Relaxed)
     }
 
     pub fn resolve_node_control_ip(&self, target: &str) -> anyhow::Result<IpAddr> {
@@ -384,6 +399,7 @@ impl KernelHub {
         }
 
         self.networks.lock().await.push(manager);
+        self.instance_rebuilds.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -435,11 +451,27 @@ impl KernelHub {
     /// 热重载全量 `KernelConfig`（供 `config push` / `config rollback` / `profile use` 调用）。
     pub fn apply_runtime_config(
         self: &Arc<Self>,
-        mut new_config: KernelConfig,
+        new_config: KernelConfig,
         rebind_control_now: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
         Box::pin(async move {
+            self.apply_runtime_config_staged(new_config, None, false, rebind_control_now)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    pub(crate) fn apply_runtime_config_staged(
+        self: &Arc<Self>,
+        mut new_config: KernelConfig,
+        rollback_cfg: Option<KernelConfig>,
+        defer_destructive: bool,
+        rebind_control_now: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + '_>>
+    {
+        Box::pin(async move {
             let _op = self.op_lock.lock().await;
+            *self.pending_rebuild.lock().await = None;
             validate_kernel_config_static(
                 &mut new_config,
                 &self.id_path,
@@ -523,40 +555,68 @@ impl KernelHub {
                 }
             }
 
-            // 2. 多虚拟网络按 root_pub 差量热收敛（未变更网络保持不断线）
+            // 2. 多虚拟网络按 root_pub 差量热收敛：
+            //    非破坏性变更直接原地热更新（零停网断流），仅真正需要重建/移除的网络才放入 to_stop/to_start
             let desired_map: HashMap<NetworkId, Config> = new_config
                 .networks
                 .iter()
                 .filter_map(|c| Some((c.root_pub?, c.clone())))
                 .collect();
 
-            let existing_snapshot: Vec<(NetworkId, Config)> = {
-                let guard = self.networks.lock().await;
-                guard
-                    .iter()
-                    .filter_map(|m| Some((m.config.root_pub?, (*m.config).clone())))
-                    .collect()
-            };
-
             let mut to_stop = Vec::new();
             let mut to_start = Vec::new();
-            for (id, old_cfg) in &existing_snapshot {
-                match desired_map.get(id) {
-                    None => to_stop.push(*id),
-                    Some(new_cfg) if !network_config_equiv(old_cfg, new_cfg) => {
-                        to_stop.push(*id);
-                        to_start.push(new_cfg.clone());
+            let mut active_ids = HashSet::new();
+            {
+                let mut guard = self.networks.lock().await;
+                for manager in guard.iter_mut() {
+                    let Some(id) = manager.config.root_pub else {
+                        continue;
+                    };
+                    active_ids.insert(id);
+                    match desired_map.get(&id) {
+                        None => to_stop.push(id),
+                        Some(new_cfg) if network_requires_hub_rebuild(manager, new_cfg) => {
+                            to_stop.push(id);
+                            to_start.push(new_cfg.clone());
+                        }
+                        Some(new_cfg) => {
+                            if !network_config_equiv(&manager.config, new_cfg) {
+                                manager.apply_in_place_hub_update(new_cfg.clone());
+                                self.shared_tun
+                                    .register_network_alias(new_cfg.network_name.clone(), id);
+                                self.dns_resolver.update_network_metadata(
+                                    &id,
+                                    new_cfg.network_name.clone(),
+                                    new_cfg.device_name.clone(),
+                                    new_cfg.lan_hosts.clone(),
+                                    new_cfg.private_dns_suffixes.clone(),
+                                );
+                            }
+                        }
                     }
-                    Some(_) => {}
                 }
             }
             for (id, new_cfg) in &desired_map {
-                if !existing_snapshot.iter().any(|(old_id, _)| old_id == id) {
+                if !active_ids.contains(id) {
                     to_start.push(new_cfg.clone());
                 }
             }
 
             *self.active_config.lock().await = new_config;
+
+            if !to_stop.is_empty() && defer_destructive {
+                // 破坏性停网/重建在远程 RPC 响应写回并 flush 后延迟执行，避免提前掐断控制连接
+                *self.pending_rebuild.lock().await = Some(PendingNetworkRebuild {
+                    to_stop,
+                    to_start,
+                    rollback_cfg,
+                });
+                self.reconcile_conflicts_once().await;
+                self.refresh_dialer_virtual_guard().await;
+                self.kernel_log
+                    .info("runtime configuration staged (destructive rebuild deferred)");
+                return Ok(true);
+            }
 
             for id in to_stop {
                 self.stop_single_network(id).await;
@@ -571,8 +631,46 @@ impl KernelHub {
                 self.reconcile_control_listeners().await;
             }
             self.kernel_log.info("runtime configuration reloaded");
-            Ok(())
+            Ok(false)
         })
+    }
+
+    pub async fn run_post_response_tasks(self: &Arc<Self>, rollback: &Arc<ControlRollbackManager>) {
+        let has_pending_rebuild = self.pending_rebuild.lock().await.is_some();
+        if has_pending_rebuild {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let op_guard = self.op_lock.lock().await;
+            let pending = self.pending_rebuild.lock().await.take();
+            if let Some(job) = pending {
+                for id in job.to_stop {
+                    self.stop_single_network(id).await;
+                }
+                let mut rebuild_err = None;
+                for cfg in job.to_start {
+                    if let Err(err) = self.start_single_network(cfg).await {
+                        rebuild_err = Some(err);
+                        break;
+                    }
+                }
+                if let Some(err) = rebuild_err {
+                    log::error!(
+                        "延迟破坏性网络重建失败，正在自动触发回滚恢复上一正常配置: {err:#}"
+                    );
+                    rollback.clear_pending_on_deferred_failure();
+                    drop(op_guard);
+                    if let Some(prev_cfg) = job.rollback_cfg
+                        && let Err(heal_err) = self.apply_runtime_config(prev_cfg, true).await
+                    {
+                        log::error!("延迟重建失败后的自动回滚亦出现异常: {heal_err:#}");
+                    }
+                    return;
+                }
+                self.reconcile_conflicts_once().await;
+                self.refresh_dialer_virtual_guard().await;
+                self.kernel_log.info("deferred network rebuild completed");
+            }
+        }
+        self.reconcile_control_listeners().await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1285,6 +1383,19 @@ fn spawn_local_dns_task(
         }
     });
     Some((Some(listen_addr), task))
+}
+
+fn network_requires_hub_rebuild(manager: &NetworkManager, target: &Config) -> bool {
+    let current = &*manager.config;
+    if crate::core::change_runtime::hub_instance_rebuild_fields_differ(current, target) {
+        return true;
+    }
+    if target.device_mode == DeviceMode::Tap
+        && (current.mtu != target.mtu || current.tun_name != target.tun_name)
+    {
+        return true;
+    }
+    false
 }
 
 fn network_config_equiv(a: &Config, b: &Config) -> bool {

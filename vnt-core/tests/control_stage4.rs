@@ -43,7 +43,9 @@ struct MockDiskBridge {
     id_path: PathBuf,
     gov_dir: PathBuf,
     ctrl_addr: SocketAddr,
+    p2p_port: u16,
     admin_pub: vnt_core::identity::NodePublicId,
+    live_root: vnt_core::identity::NetworkRootFile,
 }
 
 impl MockDiskBridge {
@@ -74,7 +76,7 @@ impl MockDiskBridge {
             ula_prefix: Some(disabled_root.ula_prefix_v6),
             identity_file: Some(self.id_path.clone()),
             governance_dir: Some(self.gov_dir.clone()),
-            device_id: format!("dev-{device_name}"),
+            device_id: "dev-stable-id".to_string(),
             device_name: device_name.to_string(),
             ..Default::default()
         };
@@ -83,7 +85,7 @@ impl MockDiskBridge {
                 device_name: device_name.to_string(),
                 identity_file: Some(self.id_path.clone()),
                 governance_dir: Some(self.gov_dir.clone()),
-                tunnel_addr: vec![SocketAddr::from(([127, 0, 0, 1], free_loopback_port()))],
+                tunnel_addr: vec![SocketAddr::from(([127, 0, 0, 1], self.p2p_port))],
                 dns_listen: None,
                 control: ControlConfig {
                     enabled: true,
@@ -101,6 +103,43 @@ impl MockDiskBridge {
             ..KernelConfig::default()
         }
     }
+
+    fn make_live_no_net(
+        &self,
+        device_name: &str,
+        offer_caps: &str,
+        accept_caps: &str,
+        exports: Vec<ipnet::Ipv4Net>,
+    ) -> vnt_core::context::config::Config {
+        vnt_core::context::config::Config {
+            device_mode: DeviceMode::No,
+            network_name: "live-no".into(),
+            root_pub: Some(self.live_root.root_pub),
+            network_psk: Some(self.live_root.network_psk().unwrap()),
+            ip: Some(
+                vnt_core::context::config::VirtualIp::new(
+                    std::net::Ipv4Addr::new(100, 64, 77, 1),
+                    24,
+                )
+                .unwrap(),
+            ),
+            ula_prefix: Some(self.live_root.ula_prefix_v6),
+            identity_file: Some(self.id_path.clone()),
+            governance_dir: Some(self.gov_dir.clone()),
+            device_id: "dev-stable-id".to_string(),
+            device_name: device_name.to_string(),
+            offer_capabilities: vnt_core::capabilities::CapabilitySet::from_name_list(
+                offer_caps.split(','),
+            )
+            .unwrap(),
+            accept_capabilities: vnt_core::capabilities::CapabilitySet::from_name_list(
+                accept_caps.split(','),
+            )
+            .unwrap(),
+            output: exports,
+            ..Default::default()
+        }
+    }
 }
 
 impl ControlConfigBridge for MockDiskBridge {
@@ -108,19 +147,40 @@ impl ControlConfigBridge for MockDiskBridge {
         let mut device_name = None;
         let mut timeout_sec = 30u64;
         let mut force_bad_apply = false;
+        let mut live_active = false;
+        let mut live_offer = "l3_mesh".to_string();
+        let mut live_accept = "all".to_string();
+        let mut live_export: Vec<ipnet::Ipv4Net> = Vec::new();
         for line in raw_toml.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim();
                 match k.trim() {
-                    "device_name" => device_name = Some(v.trim().to_string()),
+                    "device_name" => device_name = Some(val.to_string()),
                     "rollback_timeout_sec" => {
-                        timeout_sec = v.trim().parse().context("invalid rollback_timeout_sec")?;
+                        timeout_sec = val.parse().context("invalid rollback_timeout_sec")?;
                     }
                     "force_bad_apply" => {
-                        force_bad_apply = v.trim() == "true";
+                        force_bad_apply = val == "true";
+                    }
+                    "live_active" => {
+                        live_active = val == "true";
+                    }
+                    "live_offer" => {
+                        live_offer = val.to_string();
+                    }
+                    "live_accept" => {
+                        live_accept = val.to_string();
+                    }
+                    "live_export" => {
+                        live_export = if val.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![val.parse().context("invalid live_export cidr")?]
+                        };
                     }
                     other => bail!("未知测试配置字段 '{other}'"),
                 }
@@ -130,6 +190,10 @@ impl ControlConfigBridge for MockDiskBridge {
         }
         let name = device_name.ok_or_else(|| anyhow::anyhow!("缺少 device_name"))?;
         let mut cfg = self.base_kernel(&name, timeout_sec, false);
+        if live_active {
+            cfg.networks
+                .push(self.make_live_no_net(&name, &live_offer, &live_accept, live_export));
+        }
         if force_bad_apply {
             let root = vnt_core::identity::NetworkRootFile::generate("badapply", None).unwrap();
             let mut bad_net = vnt_core::context::config::Config {
@@ -326,12 +390,15 @@ async fn control_server_loopback_e2e_auth_push_confirm_rollback_and_auto_rollbac
     let ctrl_port = free_loopback_port();
     let ctrl_addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
 
+    let live_root = vnt_core::identity::NetworkRootFile::generate("live-no", None).unwrap();
     let bridge = Arc::new(MockDiskBridge {
         conf_path: conf_path.clone(),
         id_path: id_path.clone(),
         gov_dir: gov_dir.clone(),
         ctrl_addr,
+        p2p_port: free_loopback_port(),
         admin_pub: admin_kp.public_id(),
+        live_root,
     });
     let cfg = bridge.base_kernel("init-node", 30, false);
 
@@ -505,6 +572,116 @@ async fn control_server_loopback_e2e_auth_push_confirm_rollback_and_auto_rollbac
     let _: Value = ControlClient::call(ctrl_addr, &self_kp, "daemon.log", json!({ "limit": 10 }))
         .await
         .unwrap();
+
+    // 8. ISS-008：验证在线网络修改 device.name / capabilities / subnet.export 原地热更新零停网重建且秒级回执
+    let live_initial = "device_name = live-init\nrollback_timeout_sec = 30\nlive_active = true\nlive_offer = l3_mesh\nlive_accept = all\nlive_export =\n";
+    ControlClient::call(
+        ctrl_addr,
+        &admin_kp,
+        "config.push",
+        json!({ "toml": live_initial }),
+    )
+    .await
+    .unwrap();
+    ControlClient::call(ctrl_addr, &admin_kp, "config.confirm", json!({}))
+        .await
+        .unwrap();
+    let baseline_rebuilds = hub.instance_rebuild_count();
+    assert!(baseline_rebuilds >= 1);
+
+    let hot_toml = "device_name = live-hot-renamed\nrollback_timeout_sec = 30\nlive_active = true\nlive_offer = l3_mesh,subnet_export\nlive_accept = l3_mesh\nlive_export = 10.88.0.0/24\n";
+    let t0 = std::time::Instant::now();
+    let hot_res = ControlClient::call(
+        ctrl_addr,
+        &admin_kp,
+        "config.push",
+        json!({ "toml": hot_toml }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "non-destructive config.push must respond immediately"
+    );
+    assert_eq!(hot_res["status"], "pending_confirm");
+    assert_eq!(
+        hub.instance_rebuild_count(),
+        baseline_rebuilds,
+        "modifying device.name / capabilities / subnet.export must NOT stop/rebuild running network instance"
+    );
+
+    let live_nets = ControlClient::call(ctrl_addr, &self_kp, "net.list", json!({}))
+        .await
+        .unwrap();
+    let up_net = live_nets["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "live-no")
+        .unwrap();
+    assert_eq!(up_net["state"], "up");
+    assert_eq!(up_net["exported_subnets"], json!(["10.88.0.0/24"]));
+    assert_eq!(up_net["accept_capabilities"], json!(["l3_mesh"]));
+    assert_eq!(
+        up_net["offer_capabilities"],
+        json!(["l3_mesh", "subnet_export"])
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        hub.instance_rebuild_count(),
+        baseline_rebuilds,
+        "even after deferred timer window, non-destructive push must cause ZERO instance rebuilds"
+    );
+
+    // 非破坏性 config.rollback 同样零停网重建且秒级恢复
+    let rb_res = ControlClient::call(ctrl_addr, &admin_kp, "config.rollback", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(rb_res["status"], "rolled_back");
+    assert_eq!(hub.instance_rebuild_count(), baseline_rebuilds);
+    let restored_nets = ControlClient::call(ctrl_addr, &self_kp, "net.list", json!({}))
+        .await
+        .unwrap();
+    let restored_up = restored_nets["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "live-no")
+        .unwrap();
+    assert_eq!(restored_up["exported_subnets"], json!([]));
+    assert_eq!(restored_up["offer_capabilities"], json!(["l3_mesh"]));
+
+    // 9. 验证破坏性变更（移除在线网络 to_stop 非空）先返回 RPC 回执再延迟停网
+    let remove_live_toml =
+        "device_name = live-removed\nrollback_timeout_sec = 30\nlive_active = false\n";
+    let t1 = std::time::Instant::now();
+    let rm_res = ControlClient::call(
+        ctrl_addr,
+        &admin_kp,
+        "config.push",
+        json!({ "toml": remove_live_toml }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rm_res["status"], "pending_confirm");
+    assert!(t1.elapsed() < Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_defer = ControlClient::call(ctrl_addr, &self_kp, "net.list", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !after_defer["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "live-no" && n["state"] == "up"),
+        "deferred destructive stop should complete after response flush: {after_defer}"
+    );
+    ControlClient::call(ctrl_addr, &admin_kp, "config.rollback", json!({}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(hub.instance_rebuild_count() > baseline_rebuilds);
 
     hub.stop().await;
     let _ = std::fs::remove_dir_all(&dir);

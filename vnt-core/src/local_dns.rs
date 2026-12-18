@@ -166,6 +166,22 @@ impl LocalDnsResolver {
         self.bridges.write().insert(id, bridge);
     }
 
+    pub fn update_network_metadata(
+        &self,
+        id: &NetworkId,
+        network_alias: String,
+        local_device_name: String,
+        lan_hosts: HashMap<String, Ipv4Addr>,
+        private_dns_suffixes: Vec<String>,
+    ) {
+        if let Some(entry) = self.networks.write().get_mut(id) {
+            entry.network_alias = network_alias;
+            entry.local_device_name = local_device_name;
+            entry.lan_hosts = lan_hosts;
+            entry.private_dns_suffixes = private_dns_suffixes;
+        }
+    }
+
     pub fn remove_network(&self, id: &NetworkId) {
         self.networks.write().remove(id);
         self.bridges.write().remove(id);

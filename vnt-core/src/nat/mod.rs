@@ -210,6 +210,10 @@ impl AllowSubnetExternalRoute {
             route_table: Arc::new(ArcSwap::from_pointee(route_table)),
         }
     }
+    pub fn replace(&self, mut route_table: Vec<Ipv4Net>) {
+        route_table.sort_by_key(|r| r.prefix_len());
+        self.route_table.store(Arc::new(route_table));
+    }
     pub fn allow(&self, ip: &Ipv4Addr) -> bool {
         let route_table = self.route_table.load();
         if route_table.is_empty() {

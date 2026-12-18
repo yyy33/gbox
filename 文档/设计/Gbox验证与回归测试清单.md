@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V3.2（阶段 3 全量 20 项真机与端到端复测全部收口，`ISS-006`/`ISS-007` 已修复关闭，20/20 全绿通过）
+版本: V4.1（阶段 4 首轮真机实测完成：12 项通过，3 项定位跨网热重载断链 Bug `ISS-008` 待修复复测）
 最后更新: 2026-12-18
-基线提交: c74e412（CI #50301665806）
+基线提交: c50ef65（CI #50319032934）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -260,7 +260,48 @@
 
 ---
 
-## 6. 已知遗留问题与复测跟踪表
+## 6. 阶段 4 验证与回归基准（统一控制接口、单一 CLI 跨网远程管理与 30 秒防变砖回滚）
+
+> **验收基线**：提交 `c50ef65` / GitHub Actions Run `#50319032934`。全流程严守 K2P 仅用 `/tmp/gbox-test`（零闪存写入）、公开仓库严禁留存真实密钥或订阅链接，以及与生产 `vnt2_cli`（`tun0: 3.3.3.1 ↔ 3.3.3.2`）零干扰共存规范。
+
+### 6.1 产物质量与控制面零公网暴露门禁
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4-CI-01** | 三端产物与老 CPU 兼容验证 | 拉取 CI `#50319032934` 产物：K2P 裸二进制 `<= 3.5 MiB`（CI 实测 `3.47 MiB`）在路由器正常启动；Linux `8.38 MiB` 在 3 代 `i5-3230M` 零 `SIGILL` 运行；Android JNI `4.33 MiB` 16KB 对齐 | CI `#50319032934` 4 Job 全绿：K2P `3,640,212 B`（**3.47 MiB <= 3.5 MiB**）正常启动，Linux `8,783,064 B`（8.38 MiB）在 `i5-3230M` 零 `SIGILL` 运行，Android `4.33 MiB` 16KB 对齐 | **通过** |
+| **S4-CTRL-01** | 公网零暴露校验与端口监听边界 | 配置 `[control] listen = ["0.0.0.0:53531"]`、`[::]:53531` 或公网/物理网段 IP 时，`config check` / `run` / `config push` 直接报错拒绝；正常启动后确认仅监听 `127.0.0.1:53531` 与本机已激活虚网 IP:53531，物理口零监听 | 4 类非法监听地址均被硬拒绝；双端实测 `53531` 仅绑定 `127.0.0.1` 与已激活虚网 IP/ULA，物理口零暴露 | **通过** |
+| **S4-CTRL-02** | 本机 Ed25519 自信任与非管理员同网 `403` 拒签 | 本机无 `admin_peers` 时 CLI 凭本机 `0600` `node.key` 访问 `127.0.0.1:53531` 放行；同网第 3 节点（未在白名单）经虚网连 `53531` 被返回 `403 Forbidden`；已入白名单的管理员节点正常放行 | 本机回环 `daemon status` 返回 `200 OK`；非管理员 `node-c` 经虚网访问 `100.101.203.208:53531` 精确返回 `[403] 拒绝未授权控制访问：节点 ... 不在 [control].admin_peers 白名单内`；Linux 管理员访问 K2P 放行 | **通过** |
+
+### 6.2 单一 CLI 跨虚拟内网远程操控 K2P
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4-CLI-01** | `-t` 多形态跨网寻址与离线命令防呆 | Linux 分别用 `-t <k2p_vip>`、`-t <k2p_vip>:53531`、`-t k2p.neta.vnt` 远程执行 `daemon status`（含 `--json`）均返回 K2P 真实状态；对纯离线命令（如 `key init` / `net create`）传 `-t` 明确报错拒绝 | `-t 100.101.203.96`、`-t 100.101.203.96:53531`、`-t k2p.neta.vnt` 均返回 `200 OK`；`key init` / `net create` 传 `-t` 均被明确拒绝 | **通过** |
+| **S4-CLI-02** | 远程 `net list / peers / down / up` 热启停 | 远程 `net list` 与 `net peers neta` 准确展示 P2P 路径与能力；远程 `net down netb` 后 K2P 立即释放 `netb` 虚网 IP 及对应 `53531` 监听且不影响 `neta`；再远程 `net up netb` 恢复互通 | 远程 `net list`/`net peers neta` 均成功；`net down netb` 后 K2P 精确撤销 `100.71.151.4:53531` 监听且 `neta` 不断线；`net up netb` 立即恢复 | **通过** |
+| **S4-CLI-03** | 远程 `daemon status / conn / log` 观测 | 远程 `daemon status` 回显运行时间、本机 `node_pub`、监听地址、活跃网络数与回滚倒计时状态；远程 `daemon log` 返回近期内核日志、`daemon conn` 返回连接流表结构 | 远程 `daemon status`、`daemon conn --json`、`daemon log 5` 全部 `rc=0` 准确返回 K2P 实时数据 | **通过** |
+| **S4-CLI-04** | 远程阶段 3 运行时子命令统一接入 | 通过 `-t` 远程执行 `node list`、`group list`、`rule list / test`、`dns status / flush`、`profile list` 均走控制面实时返回远端运行时状态 | 全部 7 项远程子命令（`node list`/`group list`/`rule list`/`rule test`/`dns status`/`dns flush`/`profile list`）均 `rc=0` 正常响应 | **通过** |
+
+### 6.3 远程热重载与 30 秒防变砖自动回滚
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4-PUSH-01** | 远程 `config push` + `confirm` 原子落盘 | 向 K2P 远程推送修改后的合法配置：热重载实时生效且期间 K2P 磁盘原 `gbox.toml` 字节级未变（零闪存写入）；执行 `config confirm` 后取消倒计时并原子落盘 | **复现跨网热重载断链 Bug (`ISS-008`)**：因 `apply_runtime_config` 对非破坏性变更（如修改 `[device].name`）亦执行同步 `stop_single_network` + `start_single_network`，在发送 RPC 响应帧前先掐断了正在承载控制连接的 `neta` 隧道，导致 `config push` / `config rollback` 报 `control frame read timeout` | **失败（待修复复测 `ISS-008`）** |
+| **S4-PUSH-02** | 远程 `config push` + 显式 `rollback` 立即恢复 | 推送新配置进入倒计时窗口，验证 `daemon status` 显示 `pending = true`；执行 `config rollback` 后立即切回旧配置并清除倒计时，磁盘原文件始终未动 | 推送确实进入 `PendingConfirm`（磁盘 `md5` 未变且重叠推送被拒 `剩余 5s`），但 `push` 与 `rollback` 本身均因 `ISS-008` 同步停网导致响应超时 | **失败（待修复复测 `ISS-008`）** |
+| **S4-PUSH-03** | 防变砖保险丝：失联超时自动回滚 | 向 K2P 远程推送故意导致失联的高危配置（如移除自身 `admin_peers` 公钥，设短倒计时）：管理端立即被拒 `403`；等待倒计时结束后 K2P 自动回滚恢复原配置并重新上线，管理端恢复 `200 OK` | 因 `ISS-008` 导致 `push k2p_brick.toml` 阻塞超时 10s 超过 7s 倒计时，未能在窗口期内观测到 `403` 拦截态；待修复 `ISS-008` 后复测完整“push 成功 → 窗口期 403 → 超时自动回滚 200 OK”闭环 | **失败（待修复复测 `ISS-008`）** |
+| **S4-PUSH-04** | 非法/缺特性配置前置拒收与重叠推送拦截 | 向 K2P 远程推送含未知字段、`0.0.0.0:53531` 或缺失 feature（如 `hy2://`）的配置前置报错拒收且不进 `PendingConfirm`；已有 `PendingConfirm` 窗口内再次 `config push` 被明确拒绝 | 3 类非法推送均前置返回 `[400]` 精准报错（含未知字段、公网零暴露、缺 `proxy-hy2` feature）；窗口期内重叠推送被返回 `[400] 已有待确认的配置推送正在倒计时中` 拦截 | **通过** |
+
+### 6.4 跨阶段防退化回归与零残留清理
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4-REG-01** | L3 多网隔离 + 冲突 NAT + `net grant/revoke` 治理联动 | 双 TUN + 1 TAP 并发互通零丢包、跨网 100% 拦截；`net grant` 触发冲突 NAT `100.124.x.0/24` 自动映射；`net revoke` 踢出 `node-c` 后自动通知本机守护进程重载并保持 8/8 丢包零回魂 | `net grant`/`net revoke` 均即时通知本机守护重载；冲突 NAT `100.125.126.1` **3/3 零丢包（0.55 ms）**；`node-c` 踢出后 **8/8 100% 丢包零回魂** | **通过** |
+| **S4-REG-02** | 阶段 3 三层 DNS / FakeIP / 纯 `ring` REALITY 回归 | Linux 默认 DoH、FakeIP `198.18.0.1` 及阶段 3 协议栈无退化 | 默认 DoH `baidu.cn → 39.156.70.37/220.181.7.203`、FakeIP `openai.com → 198.18.0.1` 全部正常 | **通过** |
+| **S4-REG-03** | 协议文档与 V0.4.0 暴露面核对 | 抽检《V2 规格》第 5.2/5.3 节与 `gbox --help` 实际输出 100% 一致，无过时字段残留 | `gbox --help` 全部 11 组两级子命令与 V2 规格及 V0.4.0 暴露面 100% 一致 | **通过** |
+| **S4-REG-04** | `SIGTERM` 退服、端口释放与生产 VNT 共存清理 | 双端 `SIGTERM` 2 秒内销毁 `gbox0`/`gboxtapA` 并彻底释放全部 `53531` / `53530` 监听端口；清空双端 `/tmp` 后 K2P 闪存零残留，生产 `vnt2_cli`（`3.3.3.1`）零丢包 | 双端 `SIGTERM` 后 `gbox0` 与 `53531` 全部释放（`CLEAN`），双端 `/tmp` 与临时 `nft` 规则均已清空；生产 `vnt2_cli`（`3.3.3.1`）**2/2 零丢包（9.34 ms）** | **通过** |
+
+---
+
+## 7. 已知遗留问题与复测跟踪表
 
 | 问题编号 | 归属阶段 | 现象与根因 | 修复要求与复测标准 | 当前状态 |
 | :--- | :---: | :--- | :--- | :---: |
@@ -271,17 +312,13 @@
 | **ISS-005** | 阶段 2.5（CLI 阻塞） | `src/cli.rs` 中 `NetCommand::Grant` 与 `NetCommand::Revoke` 的位置参数 `target` 与根全局选项 `#[arg(short='t', long="target", global=true)] pub target` 同名，Clap 解析子命令时将位置参数 `<pub>` 误回填到 `Args.target`，触发阶段 4 `-t` 占位报错导致 `net grant` / `net revoke` 完全不可用 | 已于 `15f478c`（CI `#50241457442`）将位置参数重命名为 `node_pub` 并补充冲突防护单测；真机复测 `S2.5-REG-02`（`net grant` 冲突 NAT + `53530` DNS + `net revoke` 8/8 丢包零回魂）全部通过 | **已关闭（真机复测通过）** |
 | **ISS-006** | 阶段 3（P0 崩溃） | `reqwest` 启用了 `rustls-no-provider`，但 `rustls::crypto::ring::default_provider().install_default()` 仅在 `utils/http_get.rs` 中调用，未在进程入口与内核初始化时全局安装，导致执行 `gbox sub update`（HTTPS 订阅）与 `gbox dns resolve`（默认 DoH）直接 `panic`（退出码 101） | 已于 `c74e412`（CI `#50301665806`）在全部入口与 DoH/订阅调用点幂等安装 `ring::default_provider().install_default()`；真机复测两份真实 HTTPS 订阅与默认 DoH 解析均零 panic 通过 | **已关闭（真机复测通过）** |
 | **ISS-007** | 阶段 3（P1 订阅兼容） | `vnt-core/src/proxy/subscription.rs` 解析 Clash / sing-box / URI 订阅时，遇到暂未支持的传输层（如 `network: xhttp`、`grpc`、`httpupgrade`、`h2`）未跳过而是静默降级为普通 TCP/TLS，导致真实节点测试报 `invalid server protocol version, expected 0, got 72` | 已于 `c74e412` 统一拦截并跳过未支持传输层（Clash/sing-box/URI 全覆盖）；真机复测真实订阅解析纯净且显式 `xhttp`/`grpc` URI 均精准拒绝 | **已关闭（真机复测通过）** |
+| **ISS-008** | 阶段 4（P0 跨网热重载断链） | `KernelHub::apply_runtime_config` 对已在线网络只要 `!network_config_equiv`（即使仅修改 `[device].name`、`capabilities`、`subnet.export`、`dns` 等非破坏性字段）便同步执行 `stop_single_network` + `start_single_network`，导致在写出 `config.push` / `config.rollback` RPC 响应帧前就掐断了正在承载该控制连接的虚拟网络隧道，触发客户端 10s `control frame read timeout` | 1) 保留网络变更优先走 `NetworkManager` 原地热更新（`apply_policy_change` / 非破坏性更新），严禁无故停网重建；2) 仅当确实发生破坏性停网/重建（`to_stop` 非空）且由远程 RPC 触发时，先写出响应帧再延迟 ~100ms 异步执行停网/重建（失败则立即自愈回滚）；3) 真机复测 `S4-PUSH-01/02/03` 全闭环秒级响应且防变砖 403→自动回滚 200 OK 通过即关闭 | **待修复复测** |
 
 ---
 
-## 7. 后续阶段回归验证预留骨架（随进度增量填充）
+## 8. 后续阶段回归验证预留骨架（随进度增量填充）
 
 > 每完成一个阶段，将对应的**具体验证命令、预期指标与实测证据**补充至对应小节，同时全量回归前面所有已通过项。
-
-### 阶段 4：统一控制接口、单一 CLI 与跨网远程管理（待执行）
-* `S4-CTRL-01`：控制接口默认仅监听本机回环与虚拟内网地址（公网端口扫描零暴露），非管理员白名单同网节点访问被拒绝。
-* `S4-CTRL-02`：Linux CLI 跨虚拟内网远程修改 K2P 路由器配置并实时生效。
-* `S4-CTRL-03`：防变砖保险丝验证——远程推送会导致失联的高危错误配置，验证 K2P 在 30 秒未确认后自动回滚并重新恢复在线。
 
 ### 阶段 5：Android 端落地与单 VPN 完整闭环（待执行）
 * `S5-AND-01`：Android 真机单 `VpnService` 同时在线家庭虚拟网与外部 L4 代理分流，双层按应用分流生效，无 DNS 泄漏。

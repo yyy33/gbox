@@ -47,6 +47,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.gbox.android.BuildConfig
 import com.gbox.android.data.GboxUiState
 import com.gbox.android.data.arrayOrEmpty
@@ -583,11 +584,29 @@ fun SettingsScreen(
     }
 
     if (showPubQrSheet) {
-        StickyModalSheet(title = "本机身份公钥", onDismiss = { showPubQrSheet = false }) {
+        StickyModalSheet(
+            title = "本机身份公钥",
+            onDismiss = { showPubQrSheet = false },
+            footer = {
+                GboxSheetButtons(
+                    cancelText = "关闭",
+                    confirmText = "复制公钥",
+                    onCancel = { showPubQrSheet = false },
+                    onConfirm = {
+                        clipboard.setText(AnnotatedString(uiState.localNodePub))
+                        showPubQrSheet = false
+                    },
+                )
+            },
+        ) {
             Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 QrCodeImage(content = uiState.localNodePub, sizeDp = 200)
                 Spacer(Modifier.height(12.dp))
-                Text(uiState.localNodePub, style = MaterialTheme.typography.bodySmall.merge(TabularNumberStyle))
+                Text(
+                    text = uiState.localNodePub,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp).merge(TabularNumberStyle),
+                    maxLines = 1,
+                )
             }
         }
     }

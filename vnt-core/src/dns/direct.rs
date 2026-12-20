@@ -298,15 +298,14 @@ impl DirectDnsResolver {
     async fn query_doh(&self, url: &str, wire_query: &[u8]) -> io::Result<Vec<u8>> {
         #[cfg(feature = "dynamic-http")]
         {
-            crate::ensure_rustls_crypto_provider();
             let without = url.trim_start_matches("https://");
             let host_port = without.split('/').next().unwrap_or("");
             let (host, port) = split_host_port_default(host_port, 443);
             let resolved = self.dialer.resolve_host(host, port).await?;
             let timeout_ms = self.cfg.read().timeout_ms.max(200);
-            let builder = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
-                .resolve(host, resolved[0]);
+            let builder =
+                crate::utils::http_get::reqwest_client_builder(Duration::from_millis(timeout_ms))
+                    .resolve(host, resolved[0]);
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let builder = if let Some(iface) = self.dialer.explicit_interface_name() {
                 builder.interface(iface)

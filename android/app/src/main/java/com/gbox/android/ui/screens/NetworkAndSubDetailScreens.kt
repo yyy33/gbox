@@ -963,14 +963,17 @@ private fun PeerDetailSheet(
             Spacer(Modifier.height(6.dp))
             SectionGroupCard {
                 CAPABILITY_LABELS.forEachIndexed { idx, (id, label) ->
+                    val checked = id in selectedCaps
+                    val toggle = { selectedCaps = if (checked) selectedCaps - id else selectedCaps + id }
                     ListItem(
                         headlineContent = { Text(label) },
                         trailingContent = {
                             Checkbox(
-                                checked = id in selectedCaps,
+                                checked = checked,
                                 onCheckedChange = { selectedCaps = if (it) selectedCaps + id else selectedCaps - id },
                             )
                         },
+                        modifier = Modifier.clickable { toggle() },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     )
                     if (idx != CAPABILITY_LABELS.lastIndex) SubtleDivider()

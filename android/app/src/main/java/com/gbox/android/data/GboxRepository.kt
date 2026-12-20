@@ -85,25 +85,37 @@ class GboxRepository(private val context: Context) {
                 val offlineProfiles = parseOfflineProfiles(configObj)
                 val activeProf = configObj.strOrNull("active_profile")
                     ?: offlineProfiles.firstOrNull()?.name ?: "default"
-                val offlineNets = parseOfflineNetworks(configObj)
-                val offlineNodes = parseOfflineNodes(configObj)
-                val offlineGroups = parseOfflineGroups(configObj)
                 val viewedProf = _state.value.viewedProfile ?: activeProf
-                val offlineRules = parseOfflineRules(configObj, viewedProf)
+                val snapshot = if (!_state.value.isRemote && currentToml.isNotBlank()) {
+                    GboxNative.configAction("proxy_snapshot") {
+                        put("toml", currentToml)
+                        put("viewed_profile", viewedProf)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                val activeRulesObj = snapshot.objOrNull("active_rules")
+                val viewedRulesObj = snapshot.objOrNull("viewed_rules") ?: activeRulesObj
+                val offlineNets = parseOfflineNetworks(configObj)
+                val offlineNodes = parseNodes(snapshot)
+                val offlineGroups = parseGroups(snapshot)
+                val offlineProviders = parseProviders(activeRulesObj)
                 val devName = configObj.objOrNull("device").strOrNull("name")
+                    ?.takeIf { it.isNotBlank() && !it.equals("localhost", ignoreCase = true) }
                     ?: Build.MODEL
                 _state.update {
                     it.copy(
-                        localDeviceName = devName,
+                        localDeviceName = if (!it.isRemote) devName else it.localDeviceName,
                         localNodePub = localPub,
                         activeProfile = activeProf,
                         networks = offlineNets,
                         nodes = offlineNodes,
                         groups = offlineGroups,
                         profiles = offlineProfiles,
-                        activeRules = parseOfflineRules(configObj, activeProf),
+                        activeRules = parseRules(activeRulesObj),
                         viewedProfile = viewedProf,
-                        viewedRules = offlineRules,
+                        viewedRules = parseRules(viewedRulesObj),
+                        ruleProviders = offlineProviders,
                         configJson = configObj,
                         rawToml = currentToml,
                         traffic = TrafficStats(),
@@ -393,6 +405,11 @@ class GboxRepository(private val context: Context) {
 
     suspend fun selectGroupMember(group: String, member: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
+            val isRunning = GboxVpnService.status.value.state == VpnState.RUNNING ||
+                GboxVpnService.status.value.state == VpnState.RECONNECTING
+            if (!isRunning && !_state.value.isRemote) {
+                error("服务未运行，请在总览启动后再切换当前出口节点")
+            }
             val res = rpc("group.select", buildJsonObject {
                 put("group", group)
                 put("member", member)
@@ -415,20 +432,36 @@ class GboxRepository(private val context: Context) {
 
     suspend fun updateSubscriptions(name: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val res = rpc("sub.update", buildJsonObject {
-                if (name != null) put("name", name)
-            })
-            if (!res.ok) error(res.error ?: "更新订阅失败")
+            val isRunning = GboxVpnService.status.value.state == VpnState.RUNNING ||
+                GboxVpnService.status.value.state == VpnState.RECONNECTING
+            if (!isRunning && !_state.value.isRemote) {
+                GboxNative.configAction("sub_update") {
+                    if (name != null) put("name", name)
+                }.getOrThrow()
+            } else {
+                val res = rpc("sub.update", buildJsonObject {
+                    if (name != null) put("name", name)
+                })
+                if (!res.ok) error(res.error ?: "更新订阅失败")
+            }
             refreshAll()
         }
     }
 
     suspend fun updateRuleProviders(name: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val res = rpc("rule.update", buildJsonObject {
-                if (name != null) put("name", name)
-            })
-            if (!res.ok) error(res.error ?: "更新规则集失败")
+            val isRunning = GboxVpnService.status.value.state == VpnState.RUNNING ||
+                GboxVpnService.status.value.state == VpnState.RECONNECTING
+            if (!isRunning && !_state.value.isRemote) {
+                GboxNative.configAction("rule_update") {
+                    if (name != null) put("name", name)
+                }.getOrThrow()
+            } else {
+                val res = rpc("rule.update", buildJsonObject {
+                    if (name != null) put("name", name)
+                })
+                if (!res.ok) error(res.error ?: "更新规则集失败")
+            }
             refreshAll()
         }
     }
@@ -436,14 +469,25 @@ class GboxRepository(private val context: Context) {
     suspend fun testRule(hostOrIp: String, port: Int, uid: Int?, profile: String?): Result<JsonObject> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val res = rpc("rule.test", buildJsonObject {
-                    put("host_or_ip", hostOrIp)
-                    put("port", port)
-                    if (uid != null) put("uid", uid)
-                    if (!profile.isNullOrBlank()) put("profile", profile)
-                })
-                if (!res.ok) error(res.error ?: "规则测试失败")
-                res.data.asJsonObjectOrNull() ?: JsonObject(emptyMap())
+                val isRunning = GboxVpnService.status.value.state == VpnState.RUNNING ||
+                    GboxVpnService.status.value.state == VpnState.RECONNECTING
+                if (!isRunning && !_state.value.isRemote) {
+                    GboxNative.configAction("rule_test") {
+                        put("target", hostOrIp)
+                        put("port", port)
+                        if (uid != null) put("uid", uid)
+                        if (!profile.isNullOrBlank()) put("profile", profile)
+                    }.getOrThrow()
+                } else {
+                    val res = rpc("rule.test", buildJsonObject {
+                        put("host_or_ip", hostOrIp)
+                        put("port", port)
+                        if (uid != null) put("uid", uid)
+                        if (!profile.isNullOrBlank()) put("profile", profile)
+                    })
+                    if (!res.ok) error(res.error ?: "规则测试失败")
+                    res.data.asJsonObjectOrNull() ?: JsonObject(emptyMap())
+                }
             }
         }
 
@@ -653,65 +697,4 @@ class GboxRepository(private val context: Context) {
                 exportedSubnets = n.objOrNull("subnet").arrayOrEmpty("export").mapNotNull { it.asStringOrNull() },
             )
         }
-
-    private fun parseOfflineNodes(cfg: JsonObject?): List<NodeSummary> =
-        cfg.arrayOrEmpty("nodes").mapNotNull { el ->
-            val n = el.asJsonObjectOrNull() ?: return@mapNotNull null
-            NodeSummary(
-                name = n.strOrNull("name").orEmpty(),
-                server = n.strOrNull("server").orEmpty(),
-                port = n.intOrNull("port") ?: 0,
-                protocol = n.strOrNull("type") ?: "uri",
-                transport = n.strOrNull("transport") ?: "tcp",
-                tags = n.arrayOrEmpty("tags").mapNotNull { it.asStringOrNull() },
-                source = "config",
-                latencyMs = null,
-                circuitOpen = false,
-                consecutiveFailures = 0,
-                lastError = null,
-            )
-        }
-
-    private fun parseOfflineGroups(cfg: JsonObject?): List<GroupSummary> =
-        cfg.arrayOrEmpty("node_groups").mapNotNull { el ->
-            val g = el.asJsonObjectOrNull() ?: return@mapNotNull null
-            val members = g.arrayOrEmpty("members").mapNotNull { it.asStringOrNull() }
-            GroupSummary(
-                name = g.strOrNull("name").orEmpty(),
-                strategy = g.strOrNull("strategy") ?: "url_test",
-                current = members.firstOrNull(),
-                members = members,
-            )
-        }
-
-    private fun parseOfflineRules(cfg: JsonObject?, profileName: String): List<RuleEntry> {
-        val prof = cfg.arrayOrEmpty("profiles")
-            .firstOrNull { it.asJsonObjectOrNull().strOrNull("name") == profileName }
-            .asJsonObjectOrNull()
-        val profRules = prof?.get("rules") as? JsonArray
-        val rawList = profRules ?: cfg.arrayOrEmpty("rules")
-        return rawList.mapIndexedNotNull { idx, el ->
-            val r = el.asJsonObjectOrNull() ?: return@mapIndexedNotNull null
-            val action = r.strOrNull("action") ?: "DIRECT"
-            val conds = r.arrayOrEmpty("conditions").mapNotNull { c ->
-                val co = c.asJsonObjectOrNull() ?: return@mapNotNull null
-                RuleConditionEntry(
-                    type = co.strOrNull("type").orEmpty(),
-                    value = co.strOrNull("value"),
-                )
-            }
-            val type = r.strOrNull("type")
-            val value = r.strOrNull("value")
-            RuleEntry(
-                index = idx,
-                type = type,
-                value = value,
-                conditions = conds,
-                action = action,
-                stage = if (action == "BYPASS") "bypass" else "normal",
-                hasUid = type == "uid" || conds.any { it.type == "uid" },
-                androidOnly = (value?.startsWith("pkg:") == true) || conds.any { it.value?.startsWith("pkg:") == true },
-            )
-        }
-    }
 }

@@ -1205,25 +1205,7 @@ impl KernelHub {
     }
 
     pub fn list_nodes_json(&self) -> Vec<Value> {
-        self.node_pool
-            .list_nodes()
-            .into_iter()
-            .map(|(n, h)| {
-                json!({
-                    "name": n.name,
-                    "server": n.server,
-                    "port": n.port,
-                    "protocol": n.protocol.kind_str(),
-                    "transport": format!("{:?}", n.transport.kind).to_ascii_lowercase(),
-                    "tags": n.tags,
-                    "source": n.source_sub.map(|s| format!("sub:{s}")).unwrap_or_else(|| "config".into()),
-                    "latency_ms": h.ewma_latency_ms,
-                    "circuit_open": h.is_circuit_open(),
-                    "consecutive_failures": h.consecutive_failures,
-                    "last_error": h.last_error,
-                })
-            })
-            .collect()
+        serialize_nodes_json(&self.node_pool)
     }
 
     pub async fn test_nodes_json(
@@ -1262,19 +1244,7 @@ impl KernelHub {
     }
 
     pub fn list_groups_json(&self) -> Vec<Value> {
-        self.node_pool
-            .list_groups()
-            .into_iter()
-            .map(|(g, current, cands)| {
-                let members: Vec<String> = cands.into_iter().map(|c| c.id()).collect();
-                json!({
-                    "name": g.name,
-                    "strategy": format!("{:?}", g.strategy).to_ascii_lowercase(),
-                    "current": current,
-                    "members": members,
-                })
-            })
-            .collect()
+        serialize_groups_json(&self.node_pool)
     }
 
     pub fn select_group_member(&self, group: &str, member: &str) -> anyhow::Result<()> {
@@ -1323,76 +1293,7 @@ impl KernelHub {
     }
 
     pub fn list_rules_json_for(&self, engine: &RuleEngine, profile: Option<&str>) -> Value {
-        let (mode, default_act, items, providers) = engine.snapshot();
-        let mut bypass_rules_count = 0usize;
-        let mut has_uid_rules = false;
-        let rule_list: Vec<Value> = items
-            .iter()
-            .map(|r| {
-                let stage = if r.is_bypass() {
-                    bypass_rules_count += 1;
-                    "bypass"
-                } else {
-                    "normal"
-                };
-                let has_uid = r.has_uid_matcher();
-                let android_only = r.has_package_matcher();
-                if has_uid {
-                    has_uid_rules = true;
-                }
-                if r.is_multi_condition() {
-                    let conds: Vec<Value> = r
-                        .conditions_spec()
-                        .into_iter()
-                        .map(|(k, v)| json!({ "type": k, "value": v }))
-                        .collect();
-                    let mut item = json!({
-                        "conditions": conds,
-                        "action": r.action.as_str(),
-                        "stage": stage,
-                        "has_uid": has_uid,
-                    });
-                    if android_only {
-                        item["android_only"] = json!(true);
-                    }
-                    item
-                } else {
-                    let (kind, value, action) = r.spec();
-                    let mut item = json!({
-                        "type": kind,
-                        "value": value,
-                        "action": action,
-                        "stage": stage,
-                        "has_uid": has_uid,
-                    });
-                    if android_only {
-                        item["android_only"] = json!(true);
-                    }
-                    item
-                }
-            })
-            .collect();
-        let prov_list: Vec<Value> = providers
-            .into_iter()
-            .map(|(name, (e, s, v4, v6))| {
-                json!({
-                    "name": name,
-                    "domains_exact": e,
-                    "domain_suffixes": s,
-                    "v4_cidrs": v4,
-                    "v6_cidrs": v6,
-                })
-            })
-            .collect();
-        json!({
-            "profile": profile,
-            "mode": format!("{mode:?}").to_ascii_lowercase(),
-            "default_action": default_act.as_str(),
-            "has_uid_rules": has_uid_rules,
-            "bypass_rules_count": bypass_rules_count,
-            "rules": rule_list,
-            "providers": prov_list,
-        })
+        serialize_rules_json(engine, profile)
     }
 
     pub fn temporary_rule_engine_for(
@@ -1419,21 +1320,7 @@ impl KernelHub {
         uid: Option<u32>,
         profile: Option<&str>,
     ) -> Value {
-        let outcome = if let Ok(ip) = dest.parse::<IpAddr>() {
-            engine.evaluate_with_uid(None, Some(ip), port, uid)
-        } else {
-            engine.evaluate_with_uid(Some(dest), None, port, uid)
-        };
-        json!({
-            "profile": profile,
-            "target": dest,
-            "port": port,
-            "uid": uid,
-            "action": outcome.action.as_str(),
-            "stage": outcome.stage.as_str(),
-            "matched_rule": outcome.matched_rule,
-            "layer0": outcome.is_layer0,
-        })
+        evaluate_rule_json(engine, dest, port, uid, profile)
     }
 
     pub async fn update_rule_providers_json(
@@ -1732,6 +1619,187 @@ fn apply_proxy_materials(
         .map(|n| n.network_name.clone())
         .collect();
     node_pool.reload(all_nodes, config.proxy.groups.clone(), l3_net_names);
+}
+
+pub fn serialize_nodes_json(node_pool: &NodePool) -> Vec<Value> {
+    node_pool
+        .list_nodes()
+        .into_iter()
+        .map(|(n, h)| {
+            json!({
+                "name": n.name,
+                "server": n.server,
+                "port": n.port,
+                "protocol": n.protocol.kind_str(),
+                "transport": format!("{:?}", n.transport.kind).to_ascii_lowercase(),
+                "tags": n.tags,
+                "source": n.source_sub.map(|s| format!("sub:{s}")).unwrap_or_else(|| "config".into()),
+                "latency_ms": h.ewma_latency_ms,
+                "circuit_open": h.is_circuit_open(),
+                "consecutive_failures": h.consecutive_failures,
+                "last_error": h.last_error,
+            })
+        })
+        .collect()
+}
+
+pub fn serialize_groups_json(node_pool: &NodePool) -> Vec<Value> {
+    node_pool
+        .list_groups()
+        .into_iter()
+        .map(|(g, current, cands)| {
+            let members: Vec<String> = cands.into_iter().map(|c| c.id()).collect();
+            json!({
+                "name": g.name,
+                "strategy": format!("{:?}", g.strategy).to_ascii_lowercase(),
+                "current": current,
+                "members": members,
+            })
+        })
+        .collect()
+}
+
+pub fn serialize_rules_json(engine: &RuleEngine, profile: Option<&str>) -> Value {
+    let (mode, default_act, items, providers) = engine.snapshot();
+    let mut bypass_rules_count = 0usize;
+    let mut has_uid_rules = false;
+    let rule_list: Vec<Value> = items
+        .iter()
+        .map(|r| {
+            let stage = if r.is_bypass() {
+                bypass_rules_count += 1;
+                "bypass"
+            } else {
+                "normal"
+            };
+            let has_uid = r.has_uid_matcher();
+            let android_only = r.has_package_matcher();
+            if has_uid {
+                has_uid_rules = true;
+            }
+            if r.is_multi_condition() {
+                let conds: Vec<Value> = r
+                    .conditions_spec()
+                    .into_iter()
+                    .map(|(k, v)| json!({ "type": k, "value": v }))
+                    .collect();
+                let mut item = json!({
+                    "conditions": conds,
+                    "action": r.action.as_str(),
+                    "stage": stage,
+                    "has_uid": has_uid,
+                });
+                if android_only {
+                    item["android_only"] = json!(true);
+                }
+                item
+            } else {
+                let (kind, value, action) = r.spec();
+                let mut item = json!({
+                    "type": kind,
+                    "value": value,
+                    "action": action,
+                    "stage": stage,
+                    "has_uid": has_uid,
+                });
+                if android_only {
+                    item["android_only"] = json!(true);
+                }
+                item
+            }
+        })
+        .collect();
+    let prov_list: Vec<Value> = providers
+        .into_iter()
+        .map(|(name, (e, s, v4, v6))| {
+            json!({
+                "name": name,
+                "domains_exact": e,
+                "domain_suffixes": s,
+                "v4_cidrs": v4,
+                "v6_cidrs": v6,
+            })
+        })
+        .collect();
+    json!({
+        "profile": profile,
+        "mode": format!("{mode:?}").to_ascii_lowercase(),
+        "default_action": default_act.as_str(),
+        "has_uid_rules": has_uid_rules,
+        "bypass_rules_count": bypass_rules_count,
+        "rules": rule_list,
+        "providers": prov_list,
+    })
+}
+
+pub fn evaluate_rule_json(
+    engine: &RuleEngine,
+    dest: &str,
+    port: u16,
+    uid: Option<u32>,
+    profile: Option<&str>,
+) -> Value {
+    let outcome = if let Ok(ip) = dest.parse::<IpAddr>() {
+        engine.evaluate_with_uid(None, Some(ip), port, uid)
+    } else {
+        engine.evaluate_with_uid(Some(dest), None, port, uid)
+    };
+    json!({
+        "profile": profile,
+        "target": dest,
+        "port": port,
+        "uid": uid,
+        "action": outcome.action.as_str(),
+        "stage": outcome.stage.as_str(),
+        "matched_rule": outcome.matched_rule,
+        "layer0": outcome.is_layer0,
+    })
+}
+
+pub fn build_rule_engine_for_config(
+    proxy: &crate::context::config::KernelProxyConfig,
+    cache_dir: &Path,
+) -> RuleEngine {
+    let engine = RuleEngine::new(
+        proxy.rules_mode,
+        proxy.default_rule_action.clone(),
+        proxy.rules.clone(),
+    );
+    engine.load_cached_providers(&proxy.rule_providers, cache_dir);
+    engine
+}
+
+pub fn build_offline_proxy_snapshot(
+    config: &KernelConfig,
+    cache_dir: &Path,
+    viewed_proxy: Option<(&str, &crate::context::config::KernelProxyConfig)>,
+) -> Value {
+    let rule_engine = RuleEngine::new(
+        config.proxy.rules_mode,
+        config.proxy.default_rule_action.clone(),
+        config.proxy.rules.clone(),
+    );
+    let node_pool = NodePool::default();
+    apply_proxy_materials(config, cache_dir, &rule_engine, &node_pool);
+    let active_rules = serialize_rules_json(&rule_engine, config.proxy.active_profile.as_deref());
+    let viewed_rules = match viewed_proxy {
+        Some((vp_name, vp_cfg)) if Some(vp_name) != config.proxy.active_profile.as_deref() => {
+            let vp_engine = rule_engine.clone_with_rules(
+                vp_cfg.rules_mode,
+                vp_cfg.default_rule_action.clone(),
+                vp_cfg.rules.clone(),
+            );
+            serialize_rules_json(&vp_engine, Some(vp_name))
+        }
+        _ => active_rules.clone(),
+    };
+    json!({
+        "active_profile": config.proxy.active_profile,
+        "nodes": serialize_nodes_json(&node_pool),
+        "groups": serialize_groups_json(&node_pool),
+        "active_rules": active_rules,
+        "viewed_rules": viewed_rules,
+    })
 }
 
 fn spawn_local_dns_task(

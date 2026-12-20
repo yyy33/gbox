@@ -2,9 +2,11 @@ package com.gbox.android.storage
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import com.gbox.android.data.strOrNull
 import com.gbox.android.nativebridge.GboxNative
 import java.io.File
+import kotlinx.serialization.json.put
 
 enum class ThemeMode(val wireValue: String, val label: String) {
     SYSTEM("system", "跟随系统"),
@@ -52,11 +54,15 @@ class DeStorageManager(context: Context) {
         if (!configDir.exists()) configDir.mkdirs()
         if (!cacheDir.exists()) cacheDir.mkdirs()
         if (!configFile.exists()) {
-            val defaultToml = GboxNative.configAction("default_toml")
-                .getOrNull()
-                ?.strOrNull("toml")
+            val defaultToml = GboxNative.configAction("default_toml") {
+                put("device_name", Build.MODEL)
+            }.getOrNull()?.strOrNull("toml")
             if (!defaultToml.isNullOrBlank()) {
                 configFile.writeText(defaultToml)
+            }
+        } else {
+            GboxNative.configAction("ensure_device_name") {
+                put("device_name", Build.MODEL)
             }
         }
         return configFile

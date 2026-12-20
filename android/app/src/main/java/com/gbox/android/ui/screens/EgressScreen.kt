@@ -394,6 +394,7 @@ private fun GroupEditorSheet(
                 if (itemCount++ > 0) SubtleDivider()
                 val key = "sub:$sub"
                 val checked = key in selectedSources
+                val toggle = { selectedSources = if (checked) selectedSources - key else selectedSources + key }
                 ListItem(
                     headlineContent = { Text("订阅 · $sub") },
                     trailingContent = {
@@ -402,6 +403,7 @@ private fun GroupEditorSheet(
                             onCheckedChange = { selectedSources = if (it) selectedSources + key else selectedSources - key },
                         )
                     },
+                    modifier = Modifier.clickable { toggle() },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 )
             }
@@ -409,6 +411,7 @@ private fun GroupEditorSheet(
                 if (itemCount++ > 0) SubtleDivider()
                 val key = "tag:$tag"
                 val checked = key in selectedSources
+                val toggle = { selectedSources = if (checked) selectedSources - key else selectedSources + key }
                 ListItem(
                     headlineContent = { Text("标签 · $tag") },
                     trailingContent = {
@@ -417,6 +420,7 @@ private fun GroupEditorSheet(
                             onCheckedChange = { selectedSources = if (it) selectedSources + key else selectedSources - key },
                         )
                     },
+                    modifier = Modifier.clickable { toggle() },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 )
             }
@@ -424,6 +428,7 @@ private fun GroupEditorSheet(
                 if (itemCount++ > 0) SubtleDivider()
                 val key = "net:$netName"
                 val checked = key in selectedSources
+                val toggle = { selectedSources = if (checked) selectedSources - key else selectedSources + key }
                 val peers = uiState.peersByNetwork[netName].orEmpty()
                 val hasExit = peers.any { "public_egress" in it.effectiveCaps }
                 ListItem(
@@ -437,6 +442,7 @@ private fun GroupEditorSheet(
                             onCheckedChange = { selectedSources = if (it) selectedSources + key else selectedSources - key },
                         )
                     },
+                    modifier = Modifier.clickable { toggle() },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 )
             }

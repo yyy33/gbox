@@ -25,17 +25,14 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,9 +48,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gbox.android.data.GboxUiState
+import com.gbox.android.ui.components.GboxActionPill
 import com.gbox.android.ui.components.GboxFilledInput
 import com.gbox.android.ui.components.GboxSheetButtons
 import com.gbox.android.ui.components.GboxSwitch
+import com.gbox.android.ui.components.PillTone
 import com.gbox.android.ui.components.SectionGroupCard
 import com.gbox.android.ui.components.StickyModalSheet
 import com.gbox.android.ui.components.SubtleDivider
@@ -409,23 +408,12 @@ fun ProfileManagerSheet(
         title = "分流方案",
         onDismiss = onDismiss,
         footer = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                OutlinedButton(
-                    onClick = { onMutate("reset", buildJsonObject {}) },
-                    shape = CircleShape,
-                ) {
-                    Text("恢复默认")
-                }
-                Button(
-                    onClick = { showCreate = true },
-                    shape = CircleShape,
-                ) {
-                    Text("+ 新建方案")
-                }
-            }
+            GboxSheetButtons(
+                cancelText = "恢复默认",
+                confirmText = "+ 新建方案",
+                onCancel = { onMutate("reset", buildJsonObject {}) },
+                onConfirm = { showCreate = true },
+            )
         },
     ) {
         SectionGroupCard {
@@ -438,11 +426,13 @@ fun ProfileManagerSheet(
                             if (prof.active) {
                                 Icon(Icons.Outlined.Check, contentDescription = null, tint = sem.primaryText)
                             } else if (uiState.profiles.size > 1) {
-                                TextButton(onClick = {
-                                    onMutate("remove", buildJsonObject { put("name", prof.name) })
-                                }) {
-                                    Text("删除", color = sem.errorText)
-                                }
+                                GboxActionPill(
+                                    text = "删除",
+                                    tone = PillTone.DANGER_WASH,
+                                    onClick = {
+                                        onMutate("remove", buildJsonObject { put("name", prof.name) })
+                                    },
+                                )
                             }
                         }
                     },

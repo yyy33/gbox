@@ -6,6 +6,29 @@ pub(crate) fn is_http_url(source: &str) -> bool {
     })
 }
 
+/// 构造跨平台统一的 `reqwest::ClientBuilder`：
+/// 自动安装 `rustls` ring provider，并在 Android 上预配置 `webpki-roots` 根证书库
+/// （避免未初始化 `rustls-platform-verifier` 导致所有 HTTPS 请求失败）。
+#[cfg(feature = "dynamic-http")]
+pub(crate) fn reqwest_client_builder(timeout: std::time::Duration) -> reqwest::ClientBuilder {
+    crate::ensure_rustls_crypto_provider();
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(format!("vnt/{}", env!("CARGO_PKG_VERSION")));
+
+    #[cfg(target_os = "android")]
+    let builder = {
+        let root_store =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        builder.tls_backend_preconfigured(tls_config)
+    };
+
+    builder
+}
+
 /// 请求 dynamic://http(s)://xxx 接口，返回文本响应体（换行分隔的服务器地址列表）。
 /// HTTPS 使用系统根证书做标准校验。
 #[cfg(feature = "dynamic-http")]
@@ -17,31 +40,9 @@ pub(crate) async fn http_get_text(url: &str) -> anyhow::Result<String> {
     // 响应体最大长度，地址列表一般远小于此值。
     const MAX_BODY: usize = 1024 * 1024;
 
-    // reqwest 以 rustls-no-provider 模式集成：本 crate 的 rustls 启用 ring 特性，
-    // 构建 client 前确保进程内已安装默认 CryptoProvider（已安装则忽略冲突）
-    crate::ensure_rustls_crypto_provider();
-
-    let client_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(format!("vnt/{}", env!("CARGO_PKG_VERSION")));
-
-    // reqwest defaults to rustls-platform-verifier. On Android that verifier
-    // must be initialized with a JVM Context and requires companion Kotlin
-    // classes, neither of which a reusable native library can assume its host
-    // application has supplied. A preconfigured rustls client keeps HTTPS
-    // certificate and hostname verification enabled while making vnt-jni's
-    // dynamic server-list fetch self-contained.
-    #[cfg(target_os = "android")]
-    let client_builder = {
-        let root_store =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        client_builder.tls_backend_preconfigured(tls_config)
-    };
-
-    let client = client_builder.build().context("build http client failed")?;
+    let client = reqwest_client_builder(Duration::from_secs(15))
+        .build()
+        .context("build http client failed")?;
     let response = client
         .get(url)
         .send()

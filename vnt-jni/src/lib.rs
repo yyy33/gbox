@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -16,12 +17,15 @@ use vnt_core::capabilities::CapabilitySet;
 use vnt_core::config_toml::{
     GboxFileConfig, NetworkSection, append_network_to_file, apply_profile_mutation_to_config,
     default_template_toml, load_editable_file_config, render_toml_with_profile_mutation,
-    save_editable_file_config, validate_toml_str, write_toml_atomic,
+    resolve_proxy_for_profile, save_editable_file_config, validate_toml_str, write_toml_atomic,
 };
 use vnt_core::context::config::KernelConfig;
 use vnt_core::control::handlers::{ControlServerState, handle_request};
 use vnt_core::control::{ControlConfigBridge, ControlResponse, now_unix_ms};
-use vnt_core::core::kernel_hub::{KernelHub, KernelStartOptions};
+use vnt_core::core::kernel_hub::{
+    KernelHub, KernelStartOptions, build_offline_proxy_snapshot, build_rule_engine_for_config,
+    evaluate_rule_json,
+};
 use vnt_core::governance::{
     CapabilityGrantRecord, GovernanceSnapshot, GovernanceState, RevocationRecord,
     default_governance_file_path,
@@ -30,7 +34,11 @@ use vnt_core::identity::{
     InvitePayload, NetworkRootFile, NodeKeypair, NodePublicId, normalize_network_name,
 };
 use vnt_core::log_manager::LogManager;
-use vnt_core::rules::{extract_android_vpn_bypass_packages, resolve_android_rules};
+use vnt_core::proxy::dialer::OutboundDialer;
+use vnt_core::proxy::subscription::update_subscription;
+use vnt_core::rules::{
+    extract_android_vpn_bypass_packages, refresh_rule_provider, resolve_android_rules,
+};
 use vnt_core::uid::{UidLookupQuery, UidProtocol, UidResolver};
 
 struct JniContext {
@@ -587,6 +595,53 @@ fn require_str_field<'a>(req: &'a Value, key: &str) -> anyhow::Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("缺少参数 '{key}'"))
 }
 
+fn sanitize_device_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    let trimmed_clean = cleaned.trim_matches('-').to_string();
+    (!trimmed_clean.is_empty()).then_some(trimmed_clean)
+}
+
+fn default_toml_with_device_name(device_name: Option<&str>) -> String {
+    let base = default_template_toml();
+    match sanitize_device_name(device_name) {
+        Some(name) => base.replacen(
+            "# name = \"my-node\"                # 默认取系统 hostname",
+            &format!("name = \"{name}\""),
+            1,
+        ),
+        None => base,
+    }
+}
+
+fn build_bootstrap_dialer(config: &KernelConfig) -> anyhow::Result<OutboundDialer> {
+    let bootstrap_addrs: Vec<SocketAddr> = config
+        .proxy
+        .dns_direct
+        .bootstrap_dns
+        .iter()
+        .filter_map(|s| {
+            s.parse::<SocketAddr>()
+                .ok()
+                .or_else(|| s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 53)))
+        })
+        .collect();
+    OutboundDialer::new(config.global.outbound_interface.clone(), bootstrap_addrs)
+}
+
 fn load_network_root_file(
     conf_dir: &Path,
     net_name: &str,
@@ -622,7 +677,168 @@ fn handle_config_action(ctx: &JniContext, req: &Value) -> anyhow::Result<Value> 
             let kp = NodeKeypair::load_or_generate(&id_path)?;
             Ok(json!({ "node_pub": kp.public_id().to_b64() }))
         }
-        "default_toml" => Ok(json!({ "toml": default_template_toml() })),
+        "default_toml" => {
+            let dev_name = req.get("device_name").and_then(Value::as_str);
+            Ok(json!({ "toml": default_toml_with_device_name(dev_name) }))
+        }
+        "ensure_device_name" => {
+            let Some(clean_name) =
+                sanitize_device_name(req.get("device_name").and_then(Value::as_str))
+            else {
+                return Ok(json!({ "updated": false }));
+            };
+            if !conf_path.exists() {
+                return Ok(json!({ "updated": false }));
+            }
+            let mut file_cfg = load_editable_file_config(&conf_path)?;
+            let current = file_cfg.device.name.as_deref().map(str::trim).unwrap_or("");
+            if current.is_empty() || current.eq_ignore_ascii_case("localhost") {
+                file_cfg.device.name = Some(clean_name.clone());
+                let rendered = toml::to_string_pretty(&file_cfg)?;
+                let _ = validate_toml_str(&rendered, &conf_path, conf_dir, false)?;
+                write_toml_atomic(&conf_path, &rendered)?;
+                Ok(json!({ "updated": true, "device_name": clean_name }))
+            } else {
+                Ok(json!({ "updated": false, "device_name": current }))
+            }
+        }
+        "proxy_snapshot" => {
+            let raw = req
+                .get("toml")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    std::fs::read_to_string(&conf_path).unwrap_or_else(|_| default_template_toml())
+                });
+            let resolved = validate_toml_str(&raw, &conf_path, conf_dir, false)?;
+            let viewed_profile = req
+                .get("viewed_profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let viewed_proxy = match viewed_profile {
+                Some(vp) if Some(vp) != resolved.kernel_config.proxy.active_profile.as_deref() => {
+                    let vp_cfg =
+                        resolve_proxy_for_profile(&resolved.effective_file, conf_dir, vp).ok();
+                    vp_cfg.map(|c| (vp.to_string(), c))
+                }
+                _ => None,
+            };
+            Ok(build_offline_proxy_snapshot(
+                &resolved.kernel_config,
+                &ctx.cache_dir,
+                viewed_proxy.as_ref().map(|(n, c)| (n.as_str(), c)),
+            ))
+        }
+        "sub_update" => {
+            let raw =
+                std::fs::read_to_string(&conf_path).unwrap_or_else(|_| default_template_toml());
+            let resolved = validate_toml_str(&raw, &conf_path, conf_dir, false)?;
+            let dialer = build_bootstrap_dialer(&resolved.kernel_config)?;
+            let target_name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let subs = resolved.kernel_config.proxy.subscriptions;
+            let targets: Vec<_> = match target_name {
+                Some(n) => {
+                    let f: Vec<_> = subs.into_iter().filter(|s| s.name == n).collect();
+                    if f.is_empty() {
+                        bail!("未找到订阅源 '{n}'");
+                    }
+                    f
+                }
+                None => subs,
+            };
+            let results = ctx.runtime.block_on(async {
+                let mut out = Vec::new();
+                for sub in targets {
+                    let outcome = update_subscription(&sub, &ctx.cache_dir, &dialer).await?;
+                    out.push(json!({
+                        "name": sub.name,
+                        "format": outcome.format,
+                        "nodes": outcome.nodes.len(),
+                        "skipped": outcome.skipped_count,
+                    }));
+                }
+                anyhow::Ok(out)
+            })?;
+            Ok(json!({ "updated": results }))
+        }
+        "rule_update" => {
+            let raw =
+                std::fs::read_to_string(&conf_path).unwrap_or_else(|_| default_template_toml());
+            let resolved = validate_toml_str(&raw, &conf_path, conf_dir, false)?;
+            let dialer = build_bootstrap_dialer(&resolved.kernel_config)?;
+            let target_name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let providers = resolved.kernel_config.proxy.rule_providers;
+            let targets: Vec<_> = match target_name {
+                Some(n) => {
+                    let f: Vec<_> = providers.into_iter().filter(|p| p.name == n).collect();
+                    if f.is_empty() {
+                        bail!("未找到规则提供源 '{n}'");
+                    }
+                    f
+                }
+                None => providers,
+            };
+            let results = ctx.runtime.block_on(async {
+                let mut out = Vec::new();
+                for rp in targets {
+                    let compiled = refresh_rule_provider(&rp, &ctx.cache_dir, &dialer).await?;
+                    let (e, s, v4, v6) = compiled.stats();
+                    out.push(json!({
+                        "name": rp.name,
+                        "domains_exact": e,
+                        "domain_suffixes": s,
+                        "v4_cidrs": v4,
+                        "v6_cidrs": v6,
+                    }));
+                }
+                anyhow::Ok(out)
+            })?;
+            Ok(json!({ "updated": results }))
+        }
+        "rule_test" => {
+            let dest = require_str_field(req, "target")?;
+            let port = req.get("port").and_then(Value::as_u64).unwrap_or(443) as u16;
+            let uid = req
+                .get("uid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let raw =
+                std::fs::read_to_string(&conf_path).unwrap_or_else(|_| default_template_toml());
+            let resolved = validate_toml_str(&raw, &conf_path, conf_dir, false)?;
+            let profile_name = req
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| resolved.kernel_config.proxy.active_profile.clone());
+            let mut proxy_cfg = match profile_name.as_deref() {
+                Some(p) if Some(p) != resolved.kernel_config.proxy.active_profile.as_deref() => {
+                    resolve_proxy_for_profile(&resolved.effective_file, conf_dir, p)?
+                }
+                _ => resolved.kernel_config.proxy,
+            };
+            proxy_cfg.rules = resolve_android_rules(&proxy_cfg.rules, &|pkg| {
+                ctx.callback.resolve_package_uid(pkg)
+            });
+            let engine = build_rule_engine_for_config(&proxy_cfg, &ctx.cache_dir);
+            Ok(evaluate_rule_json(
+                &engine,
+                dest,
+                port,
+                uid,
+                profile_name.as_deref(),
+            ))
+        }
         "toml_to_json" => {
             let raw = req
                 .get("toml")

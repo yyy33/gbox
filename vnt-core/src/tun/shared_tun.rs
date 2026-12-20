@@ -12,17 +12,37 @@ use crate::utils::task_control::{SubTask, TaskGroup};
 use anyhow::Context;
 use futures::{SinkExt, StreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use pnet_packet::ipv4::Ipv4Packet;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tun_rs::AsyncDevice;
 use tun_rs::async_framed::{DeviceFramedRead, DeviceFramedWrite};
 
 const PER_NETWORK_OUTBOUND_QUEUE_CAP: usize = 512;
+
+/// 全平台一致的 64 位无锁感计数器：兼容缺少 64 位硬件原子的 32 位目标（如 mipsel-unknown-linux-musl）。
+struct CounterU64(Mutex<u64>);
+
+impl CounterU64 {
+    fn new(val: u64) -> Self {
+        Self(Mutex::new(val))
+    }
+
+    fn load(&self) -> u64 {
+        *self.0.lock()
+    }
+
+    fn fetch_add(&self, delta: u64) -> u64 {
+        let mut guard = self.0.lock();
+        let prev = *guard;
+        *guard = prev.wrapping_add(delta);
+        prev
+    }
+}
 
 pub(crate) enum QueuedTunAction {
     Virtual(TransmissionBytes),
@@ -249,10 +269,10 @@ pub(crate) struct SharedTunHost {
     device: Arc<tokio::sync::Mutex<Option<Arc<AsyncDevice>>>>,
     sender: Sender<TransmissionBytes>,
     receiver: Arc<tokio::sync::Mutex<Receiver<TransmissionBytes>>>,
-    up_bytes: Arc<AtomicU64>,
-    down_bytes: Arc<AtomicU64>,
+    up_bytes: Arc<CounterU64>,
+    down_bytes: Arc<CounterU64>,
     virtual_control_intercepts: Arc<RwLock<HashMap<u64, VirtualControlIntercept>>>,
-    next_intercept_id: Arc<AtomicU64>,
+    next_intercept_id: Arc<CounterU64>,
     #[cfg(not(target_os = "android"))]
     applied_v4: Arc<tokio::sync::Mutex<Vec<(Ipv4Addr, u8)>>>,
     #[cfg(not(target_os = "android"))]
@@ -279,10 +299,10 @@ impl SharedTunHost {
             device: Arc::new(tokio::sync::Mutex::new(None)),
             sender,
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
-            up_bytes: Arc::new(AtomicU64::new(0)),
-            down_bytes: Arc::new(AtomicU64::new(0)),
+            up_bytes: Arc::new(CounterU64::new(0)),
+            down_bytes: Arc::new(CounterU64::new(0)),
             virtual_control_intercepts: Arc::new(RwLock::new(HashMap::new())),
-            next_intercept_id: Arc::new(AtomicU64::new(1)),
+            next_intercept_id: Arc::new(CounterU64::new(1)),
             #[cfg(not(target_os = "android"))]
             applied_v4: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             #[cfg(not(target_os = "android"))]
@@ -296,14 +316,11 @@ impl SharedTunHost {
     }
 
     pub fn traffic_bytes(&self) -> (u64, u64) {
-        (
-            self.up_bytes.load(Ordering::Relaxed),
-            self.down_bytes.load(Ordering::Relaxed),
-        )
+        (self.up_bytes.load(), self.down_bytes.load())
     }
 
     pub fn register_virtual_control_intercept(&self, entry: VirtualControlIntercept) -> u64 {
-        let id = self.next_intercept_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_intercept_id.fetch_add(1);
         self.virtual_control_intercepts.write().insert(id, entry);
         id
     }
@@ -479,7 +496,7 @@ impl SharedTunHost {
                 let Ok(pkt) = res else {
                     break;
                 };
-                up_counter.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                up_counter.fetch_add(pkt.len() as u64);
                 // 全链路无阻塞非阻塞分流（try_send 满队即丢，彻底消除共享 TUN 跨网队头阻塞）
                 host_reader.route_packet_nonblocking(pkt);
             }
@@ -496,7 +513,7 @@ impl SharedTunHost {
                     log::error!("shared TUN write error: {err:?}");
                     break;
                 }
-                down_counter.fetch_add(pkt_len, Ordering::Relaxed);
+                down_counter.fetch_add(pkt_len);
             }
         });
 

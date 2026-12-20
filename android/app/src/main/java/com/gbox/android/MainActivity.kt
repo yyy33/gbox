@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -44,6 +45,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -249,250 +251,210 @@ private fun GboxAppRoot(
         }
     }
 
-    when (val route = secondaryRoute) {
-        is SecondaryRoute.NetworkDetail -> {
-            NetworkDetailScreen(
-                networkName = route.name,
-                uiState = uiState,
-                onBack = { secondaryRoute = SecondaryRoute.None },
-                onToggleNetwork = { n, en ->
-                    scope.launch { repo.toggleNetwork(n, en).onFailure { showError(it.message) } }
-                },
-                onGetInvite = { n, cb ->
-                    scope.launch {
-                        repo.getInviteUri(n).onSuccess(cb).onFailure { showError(it.message) }
-                    }
-                },
-                onGrantOrRevoke = { n, pub, caps, reason ->
-                    scope.launch {
-                        repo.grantOrRevokePeer(n, pub, caps, reason).onFailure { showError(it.message) }
-                    }
-                },
-                onSwitchRemoteDevice = { remote ->
-                    secondaryRoute = SecondaryRoute.None
-                    currentTab = MainTab.OVERVIEW
-                    scope.launch { repo.switchTarget(remote) }
-                },
-                onSaveConfig = { transform ->
-                    scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
-                },
-            )
-            return
-        }
-        is SecondaryRoute.SubscriptionDetail -> {
-            SubscriptionDetailScreen(
-                subName = route.name,
-                uiState = uiState,
-                onBack = { secondaryRoute = SecondaryRoute.None },
-                onUpdateSubscription = { s ->
-                    scope.launch { repo.updateSubscriptions(s).onFailure { showError(it.message) } }
-                },
-                onTestAll = {
-                    scope.launch { repo.testNodes().onFailure { showError(it.message) } }
-                },
-                onSaveConfig = { transform ->
-                    scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
-                },
-            )
-            return
-        }
-        is SecondaryRoute.RuleProviders -> {
-            RuleProvidersScreen(
-                uiState = uiState,
-                onBack = { secondaryRoute = SecondaryRoute.None },
-                onUpdateProvider = { p ->
-                    scope.launch { repo.updateRuleProviders(p).onFailure { showError(it.message) } }
-                },
-                onSaveConfig = { transform ->
-                    scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
-                },
-            )
-            return
-        }
-        is SecondaryRoute.Settings -> {
-            SettingsScreen(
-                uiState = uiState,
-                themeMode = themeMode,
-                autoStartEnabled = autoStart,
-                keepAliveReachable = keepAlive,
-                openDnsSheetInitially = route.openDns,
-                onThemeChange = onThemeChange,
-                onAutoStartChange = onAutoStartChange,
-                onKeepAliveChange = onKeepAliveChange,
-                onSaveConfig = { transform ->
-                    scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
-                },
-                onApplyRawToml = { raw ->
-                    scope.launch { repo.applyRawToml(raw).onFailure { showError(it.message) } }
-                },
-                onBack = { secondaryRoute = SecondaryRoute.None },
-            )
-            return
-        }
-        is SecondaryRoute.QrScanner -> {
-            QrScannerScreen(
-                title = if (route.mode == "network") "扫码入网" else "扫码导入节点",
-                onResult = { scanned ->
-                    secondaryRoute = SecondaryRoute.None
-                    scope.launch {
-                        if (scanned.startsWith("gbox://join")) {
-                            repo.joinNetwork(scanned)
-                                .onSuccess { showError("已加入虚拟网络：$it") }
-                                .onFailure { showError(it.message) }
-                        } else {
-                            repo.saveEditedConfig { cfg ->
-                                val cur = cfg.arrayOrEmpty("nodes")
-                                val item = buildJsonObject {
-                                    put("name", "node-${cur.size + 1}")
-                                    put("uri", scanned)
-                                }
-                                JsonObject(cfg + ("nodes" to JsonArray(cur + item)))
-                            }.onSuccess { showError("已导入节点") }.onFailure { showError(it.message) }
-                        }
-                    }
-                },
-                onBack = { secondaryRoute = SecondaryRoute.None },
-            )
-            return
-        }
-        SecondaryRoute.None -> Unit
-    }
-
     val sem = LocalGboxSemantic.current
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    shape = CircleShape,
-                    containerColor = MaterialTheme.colorScheme.inverseSurface,
-                    contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                )
-            }
-        },
-        topBar = {
-            Column {
-                GboxTopBar(
-                    uiState = uiState,
-                    onOpenDeviceSwitcher = { showDeviceSwitcher = true },
-                    onOpenSettings = { secondaryRoute = SecondaryRoute.Settings(openDns = false) },
-                )
-                RollbackBanner(
-                    rollback = uiState.rollback,
-                    onConfirm = {
-                        scope.launch { repo.confirmRemoteConfig().onFailure { showError(it.message) } }
-                    },
-                    onRollback = {
-                        scope.launch { repo.rollbackRemoteConfig().onFailure { showError(it.message) } }
-                    },
-                )
-            }
-        },
-        floatingActionButton = {
-            if (currentTab == MainTab.OVERVIEW && !uiState.isRemote) {
-                val running = vpnStatus.state == VpnState.RUNNING ||
-                    vpnStatus.state == VpnState.STARTING ||
-                    vpnStatus.state == VpnState.RECONNECTING
-                OverviewPrimaryFab(running = running, onToggle = ::startOrStopVpn)
-            }
-        },
-        bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                tonalElevation = 0.dp,
-            ) {
-                val navColors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = sem.primaryText,
-                    selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                    indicatorColor = sem.primaryWash,
-                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                MainTab.entries.forEach { tab ->
-                    val selected = currentTab == tab
-                    val icon = when (tab) {
-                        MainTab.OVERVIEW -> Icons.Outlined.Dashboard
-                        MainTab.CONNECTIONS -> Icons.Outlined.Hub
-                        MainTab.EGRESS -> Icons.Outlined.Public
-                        MainTab.ROUTING -> Icons.AutoMirrored.Outlined.AltRoute
-                        MainTab.DIAGNOSTICS -> Icons.Outlined.MonitorHeart
-                    }
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = { currentTab = tab },
-                        icon = { Icon(icon, contentDescription = tab.label) },
-                        label = {
-                            Text(
-                                text = tab.label,
-                                fontSize = 12.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            )
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = {
+                Column {
+                    GboxTopBar(
+                        uiState = uiState,
+                        onOpenDeviceSwitcher = { showDeviceSwitcher = true },
+                        onOpenSettings = { secondaryRoute = SecondaryRoute.Settings(openDns = false) },
+                    )
+                    RollbackBanner(
+                        rollback = uiState.rollback,
+                        onConfirm = {
+                            scope.launch { repo.confirmRemoteConfig().onFailure { showError(it.message) } }
                         },
-                        colors = navColors,
+                        onRollback = {
+                            scope.launch { repo.rollbackRemoteConfig().onFailure { showError(it.message) } }
+                        },
+                    )
+                }
+            },
+            floatingActionButton = {
+                if (currentTab == MainTab.OVERVIEW && !uiState.isRemote && secondaryRoute == SecondaryRoute.None) {
+                    val running = vpnStatus.state == VpnState.RUNNING ||
+                        vpnStatus.state == VpnState.STARTING ||
+                        vpnStatus.state == VpnState.RECONNECTING
+                    OverviewPrimaryFab(running = running, onToggle = ::startOrStopVpn)
+                }
+            },
+            bottomBar = {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 0.dp,
+                ) {
+                    val navColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = sem.primaryText,
+                        selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                        indicatorColor = sem.primaryWash,
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    MainTab.entries.forEach { tab ->
+                        val selected = currentTab == tab
+                        val icon = when (tab) {
+                            MainTab.OVERVIEW -> Icons.Outlined.Dashboard
+                            MainTab.CONNECTIONS -> Icons.Outlined.Hub
+                            MainTab.EGRESS -> Icons.Outlined.Public
+                            MainTab.ROUTING -> Icons.AutoMirrored.Outlined.AltRoute
+                            MainTab.DIAGNOSTICS -> Icons.Outlined.MonitorHeart
+                        }
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { currentTab = tab },
+                            icon = { Icon(icon, contentDescription = tab.label) },
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            },
+                            colors = navColors,
+                        )
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (currentTab) {
+                    MainTab.OVERVIEW -> OverviewScreen(
+                        uiState = uiState,
+                        vpnStatus = vpnStatus,
+                        onNavigateDiagnosticsConn = {
+                            diagSubTab = 1
+                            currentTab = MainTab.DIAGNOSTICS
+                        },
+                        onOpenNetworkDetail = { secondaryRoute = SecondaryRoute.NetworkDetail(it) },
+                        onToggleNetwork = { n, en ->
+                            scope.launch { repo.toggleNetwork(n, en).onFailure { showError(it.message) } }
+                        },
+                        onMutateProfile = { op, params ->
+                            scope.launch { repo.mutateProfile(op, params).onFailure { showError(it.message) } }
+                        },
+                        onNavigateEgress = { currentTab = MainTab.EGRESS },
+                    )
+                    MainTab.CONNECTIONS -> ConnectionsScreen(
+                        uiState = uiState,
+                        onOpenNetworkDetail = { secondaryRoute = SecondaryRoute.NetworkDetail(it) },
+                        onOpenSubscriptionDetail = { secondaryRoute = SecondaryRoute.SubscriptionDetail(it) },
+                        onToggleNetwork = { n, en ->
+                            scope.launch { repo.toggleNetwork(n, en).onFailure { showError(it.message) } }
+                        },
+                        onCreateNetwork = { name, prefix ->
+                            scope.launch {
+                                repo.createNetwork(name, prefix)
+                                    .onSuccess { showError("已创建虚拟网络：$name") }
+                                    .onFailure { showError(it.message) }
+                            }
+                        },
+                        onJoinNetwork = { uri ->
+                            scope.launch {
+                                repo.joinNetwork(uri)
+                                    .onSuccess { showError("已加入虚拟网络：$it") }
+                                    .onFailure { showError(it.message) }
+                            }
+                        },
+                        onOpenQrScanner = { mode -> secondaryRoute = SecondaryRoute.QrScanner(mode) },
+                        onUpdateSubscription = { s ->
+                            scope.launch { repo.updateSubscriptions(s).onFailure { showError(it.message) } }
+                        },
+                        onTestNode = { n ->
+                            scope.launch { repo.testNodes(n).onFailure { showError(it.message) } }
+                        },
+                        onSaveConfig = { transform ->
+                            scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
+                        },
+                    )
+                    MainTab.EGRESS -> EgressScreen(
+                        uiState = uiState,
+                        onSelectMember = { grp, mem ->
+                            scope.launch { repo.selectGroupMember(grp, mem).onFailure { showError(it.message) } }
+                        },
+                        onTestAll = {
+                            scope.launch { repo.testNodes().onFailure { showError(it.message) } }
+                        },
+                        onSaveConfig = { transform ->
+                            scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
+                        },
+                    )
+                    MainTab.ROUTING -> RoutingScreen(
+                        uiState = uiState,
+                        installedApps = installedApps,
+                        onSelectViewedProfile = { p -> scope.launch { repo.setViewedProfile(p) } },
+                        onMutateProfile = { op, params ->
+                            scope.launch { repo.mutateProfile(op, params).onFailure { showError(it.message) } }
+                        },
+                        onOpenRuleProviders = { secondaryRoute = SecondaryRoute.RuleProviders },
+                        onSaveConfig = { transform ->
+                            scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
+                        },
+                    )
+                    MainTab.DIAGNOSTICS -> DiagnosticsScreen(
+                        uiState = uiState,
+                        initialSubTab = diagSubTab,
+                        onTestRule = { host, port, prof, cb ->
+                            scope.launch {
+                                repo.testRule(host, port, null, prof).onSuccess(cb).onFailure { showError(it.message) }
+                            }
+                        },
+                        onResolveDns = { dom, cb ->
+                            scope.launch {
+                                repo.resolveDns(dom).onSuccess(cb).onFailure { showError(it.message) }
+                            }
+                        },
+                        onFlushDns = {
+                            scope.launch { repo.flushDns().onFailure { showError(it.message) } }
+                        },
+                        onOpenDnsConfig = { secondaryRoute = SecondaryRoute.Settings(openDns = true) },
                     )
                 }
             }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when (currentTab) {
-                MainTab.OVERVIEW -> OverviewScreen(
+        }
+
+        when (val route = secondaryRoute) {
+            is SecondaryRoute.NetworkDetail -> {
+                NetworkDetailScreen(
+                    networkName = route.name,
                     uiState = uiState,
-                    vpnStatus = vpnStatus,
-                    onNavigateDiagnosticsConn = {
-                        diagSubTab = 1
-                        currentTab = MainTab.DIAGNOSTICS
-                    },
-                    onOpenNetworkDetail = { secondaryRoute = SecondaryRoute.NetworkDetail(it) },
+                    onBack = { secondaryRoute = SecondaryRoute.None },
                     onToggleNetwork = { n, en ->
                         scope.launch { repo.toggleNetwork(n, en).onFailure { showError(it.message) } }
                     },
-                    onMutateProfile = { op, params ->
-                        scope.launch { repo.mutateProfile(op, params).onFailure { showError(it.message) } }
-                    },
-                    onNavigateEgress = { currentTab = MainTab.EGRESS },
-                )
-                MainTab.CONNECTIONS -> ConnectionsScreen(
-                    uiState = uiState,
-                    onOpenNetworkDetail = { secondaryRoute = SecondaryRoute.NetworkDetail(it) },
-                    onOpenSubscriptionDetail = { secondaryRoute = SecondaryRoute.SubscriptionDetail(it) },
-                    onToggleNetwork = { n, en ->
-                        scope.launch { repo.toggleNetwork(n, en).onFailure { showError(it.message) } }
-                    },
-                    onCreateNetwork = { name, prefix ->
+                    onGetInvite = { n, cb ->
                         scope.launch {
-                            repo.createNetwork(name, prefix)
-                                .onSuccess { showError("已创建虚拟网络：$name") }
-                                .onFailure { showError(it.message) }
+                            repo.getInviteUri(n).onSuccess(cb).onFailure { showError(it.message) }
                         }
                     },
-                    onJoinNetwork = { uri ->
+                    onGrantOrRevoke = { n, pub, caps, reason ->
                         scope.launch {
-                            repo.joinNetwork(uri)
-                                .onSuccess { showError("已加入虚拟网络：$it") }
-                                .onFailure { showError(it.message) }
+                            repo.grantOrRevokePeer(n, pub, caps, reason).onFailure { showError(it.message) }
                         }
                     },
-                    onOpenQrScanner = { mode -> secondaryRoute = SecondaryRoute.QrScanner(mode) },
-                    onUpdateSubscription = { s ->
-                        scope.launch { repo.updateSubscriptions(s).onFailure { showError(it.message) } }
-                    },
-                    onTestNode = { n ->
-                        scope.launch { repo.testNodes(n).onFailure { showError(it.message) } }
+                    onSwitchRemoteDevice = { remote ->
+                        secondaryRoute = SecondaryRoute.None
+                        currentTab = MainTab.OVERVIEW
+                        scope.launch { repo.switchTarget(remote) }
                     },
                     onSaveConfig = { transform ->
                         scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
                     },
                 )
-                MainTab.EGRESS -> EgressScreen(
+            }
+            is SecondaryRoute.SubscriptionDetail -> {
+                SubscriptionDetailScreen(
+                    subName = route.name,
                     uiState = uiState,
-                    onSelectMember = { grp, mem ->
-                        scope.launch { repo.selectGroupMember(grp, mem).onFailure { showError(it.message) } }
+                    onBack = { secondaryRoute = SecondaryRoute.None },
+                    onUpdateSubscription = { s ->
+                        scope.launch { repo.updateSubscriptions(s).onFailure { showError(it.message) } }
                     },
                     onTestAll = {
                         scope.launch { repo.testNodes().onFailure { showError(it.message) } }
@@ -501,47 +463,89 @@ private fun GboxAppRoot(
                         scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
                     },
                 )
-                MainTab.ROUTING -> RoutingScreen(
+            }
+            is SecondaryRoute.RuleProviders -> {
+                RuleProvidersScreen(
                     uiState = uiState,
-                    installedApps = installedApps,
-                    onSelectViewedProfile = { p -> scope.launch { repo.setViewedProfile(p) } },
-                    onMutateProfile = { op, params ->
-                        scope.launch { repo.mutateProfile(op, params).onFailure { showError(it.message) } }
+                    onBack = { secondaryRoute = SecondaryRoute.None },
+                    onUpdateProvider = { p ->
+                        scope.launch { repo.updateRuleProviders(p).onFailure { showError(it.message) } }
                     },
-                    onOpenRuleProviders = { secondaryRoute = SecondaryRoute.RuleProviders },
                     onSaveConfig = { transform ->
                         scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
                     },
                 )
-                MainTab.DIAGNOSTICS -> DiagnosticsScreen(
+            }
+            is SecondaryRoute.Settings -> {
+                SettingsScreen(
                     uiState = uiState,
-                    initialSubTab = diagSubTab,
-                    onTestRule = { host, port, prof, cb ->
-                        scope.launch {
-                            repo.testRule(host, port, null, prof).onSuccess(cb).onFailure { showError(it.message) }
-                        }
+                    themeMode = themeMode,
+                    autoStartEnabled = autoStart,
+                    keepAliveReachable = keepAlive,
+                    openDnsSheetInitially = route.openDns,
+                    onThemeChange = onThemeChange,
+                    onAutoStartChange = onAutoStartChange,
+                    onKeepAliveChange = onKeepAliveChange,
+                    onSaveConfig = { transform ->
+                        scope.launch { repo.saveEditedConfig(transform).onFailure { showError(it.message) } }
                     },
-                    onResolveDns = { dom, cb ->
-                        scope.launch {
-                            repo.resolveDns(dom).onSuccess(cb).onFailure { showError(it.message) }
-                        }
+                    onApplyRawToml = { raw ->
+                        scope.launch { repo.applyRawToml(raw).onFailure { showError(it.message) } }
                     },
-                    onFlushDns = {
-                        scope.launch { repo.flushDns().onFailure { showError(it.message) } }
-                    },
-                    onOpenDnsConfig = { secondaryRoute = SecondaryRoute.Settings(openDns = true) },
+                    onBack = { secondaryRoute = SecondaryRoute.None },
                 )
             }
+            is SecondaryRoute.QrScanner -> {
+                QrScannerScreen(
+                    title = if (route.mode == "network") "扫码入网" else "扫码导入节点",
+                    onResult = { scanned ->
+                        secondaryRoute = SecondaryRoute.None
+                        scope.launch {
+                            if (scanned.startsWith("gbox://join")) {
+                                repo.joinNetwork(scanned)
+                                    .onSuccess { showError("已加入虚拟网络：$it") }
+                                    .onFailure { showError(it.message) }
+                            } else {
+                                repo.saveEditedConfig { cfg ->
+                                    val cur = cfg.arrayOrEmpty("nodes")
+                                    val item = buildJsonObject {
+                                        put("name", "node-${cur.size + 1}")
+                                        put("uri", scanned)
+                                    }
+                                    JsonObject(cfg + ("nodes" to JsonArray(cur + item)))
+                                }.onSuccess { showError("已导入节点") }.onFailure { showError(it.message) }
+                            }
+                        }
+                    },
+                    onBack = { secondaryRoute = SecondaryRoute.None },
+                )
+            }
+            SecondaryRoute.None -> Unit
         }
-    }
 
-    if (showDeviceSwitcher) {
-        DeviceSwitcherSheet(
-            uiState = uiState,
-            onSelect = { target ->
-                scope.launch { repo.switchTarget(target) }
-            },
-            onDismiss = { showDeviceSwitcher = false },
-        )
+        if (showDeviceSwitcher) {
+            DeviceSwitcherSheet(
+                uiState = uiState,
+                onSelect = { target ->
+                    scope.launch { repo.switchTarget(target) }
+                },
+                onDismiss = { showDeviceSwitcher = false },
+            )
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.inverseSurface,
+                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+            )
+        }
     }
 }

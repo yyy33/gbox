@@ -1121,9 +1121,9 @@ pub async fn fetch_url_bytes_bypass_tun(
                 (host_port, 443)
             };
             let resolved = dialer.resolve_host(host, port).await?;
-            let builder = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .resolve(host, resolved[0]);
+            let builder =
+                crate::utils::http_get::reqwest_client_builder(std::time::Duration::from_secs(15))
+                    .resolve(host, resolved[0]);
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let builder = if let Some(iface) = dialer.explicit_interface_name() {
                 builder.interface(iface)

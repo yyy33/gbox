@@ -88,14 +88,7 @@ fn handle_sync_request(
             },
             (Err(e), _) | (_, Err(e)) => e,
         },
-        "rule.list" => HandleOutcome::ok(state.hub.list_rules_json()),
-        "rule.test" => match require_str(params, "host_or_ip") {
-            Ok(dest) => {
-                let port = params.get("port").and_then(Value::as_u64).unwrap_or(443) as u16;
-                HandleOutcome::ok(state.hub.evaluate_rule(dest, port))
-            }
-            Err(e) => e,
-        },
+        "rule.list" | "rule.test" => return None,
         "dns.flush" => {
             state.hub.flush_dns();
             HandleOutcome::ok(json!({ "flushed": true }))
@@ -229,6 +222,80 @@ async fn handle_proxy_async_rpc(
             }
             Err(e) => e,
         },
+        "rule.list" => {
+            if let Some(prof) = params
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(ref bridge) = state.bridge else {
+                    return HandleOutcome::err(
+                        501,
+                        "当前宿主未注册 ConfigBridge，不支持按 --profile 查询规则",
+                    );
+                };
+                let cfg = match bridge
+                    .read_disk_toml()
+                    .and_then(|raw| {
+                        bridge.apply_profile_mutation(&raw, "use", &json!({ "name": prof }))
+                    })
+                    .and_then(|(tmp_raw, _)| bridge.validate_toml(&tmp_raw))
+                {
+                    Ok(c) => c,
+                    Err(e) => return err_400(e),
+                };
+                let engine = state.hub.temporary_rule_engine_for(&cfg.proxy);
+                return HandleOutcome::ok(state.hub.list_rules_json_for(&engine, Some(prof)));
+            }
+            HandleOutcome::ok(state.hub.list_rules_json().await)
+        }
+        "rule.test" => {
+            let dest = match require_str(params, "host_or_ip") {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let port = params.get("port").and_then(Value::as_u64).unwrap_or(443) as u16;
+            let uid = match params.get("uid") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(u) => Some(u),
+                    None => return HandleOutcome::err(400, "参数 'uid' 必须为非负 u32 整数"),
+                },
+            };
+            if let Some(prof) = params
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(ref bridge) = state.bridge else {
+                    return HandleOutcome::err(
+                        501,
+                        "当前宿主未注册 ConfigBridge，不支持按 --profile 演练规则",
+                    );
+                };
+                let cfg = match bridge
+                    .read_disk_toml()
+                    .and_then(|raw| {
+                        bridge.apply_profile_mutation(&raw, "use", &json!({ "name": prof }))
+                    })
+                    .and_then(|(tmp_raw, _)| bridge.validate_toml(&tmp_raw))
+                {
+                    Ok(c) => c,
+                    Err(e) => return err_400(e),
+                };
+                let engine = state.hub.temporary_rule_engine_for(&cfg.proxy);
+                return HandleOutcome::ok(state.hub.evaluate_rule_for(
+                    &engine,
+                    dest,
+                    port,
+                    uid,
+                    Some(prof),
+                ));
+            }
+            HandleOutcome::ok(state.hub.evaluate_rule(dest, port, uid).await)
+        }
         "profile.list" => {
             if let Some(ref bridge) = state.bridge {
                 match bridge

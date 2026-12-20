@@ -28,7 +28,7 @@ use vnt_core::proxy::uri::{
 use vnt_core::proxy::{
     ProtocolConfig, ProxyNodeConfig, TransportConfig, TransportKind, check_node_compiled_features,
 };
-use vnt_core::rules::{RuleAction, RuleItem, RuleProviderDef, RulesMode};
+use vnt_core::rules::{RuleAction, RuleItem, RuleMatcher, RuleProviderDef, RulesMode};
 use vnt_core::utils::paths;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -241,12 +241,44 @@ pub struct RuleProviderSection {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct RuleSection {
+pub struct RuleConditionSection {
     #[serde(rename = "type")]
     pub rule_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSection {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub rule_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Vec<RuleConditionSection>>,
     pub action: String,
+}
+
+fn parse_rule_section(r: &RuleSection) -> anyhow::Result<RuleItem> {
+    match (&r.rule_type, &r.conditions) {
+        (Some(_), Some(_)) => bail!("[[rules]] 不能同时设置 'type' 和 'conditions'"),
+        (None, None) => bail!("[[rules]] 必须设置 'type' 或 'conditions'"),
+        (Some(rt), None) => RuleItem::from_config(rt, r.value.as_deref(), &r.action),
+        (None, Some(conds)) => {
+            if r.value.is_some() {
+                bail!("[[rules]] 使用 'conditions' 多条件组合时不能同时设置顶层 'value'");
+            }
+            if conds.is_empty() {
+                bail!("[[rules]].conditions 不能为空");
+            }
+            let mut matchers = Vec::with_capacity(conds.len());
+            for c in conds {
+                matchers.push(RuleMatcher::from_config(&c.rule_type, c.value.as_deref())?);
+            }
+            RuleItem::from_conditions(matchers, &r.action)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -291,24 +323,28 @@ pub fn preset_profile(name: impl Into<String>, preset: ProfilePreset) -> Profile
         ProfilePreset::Blank => Vec::new(),
         ProfilePreset::Default => vec![
             RuleSection {
-                rule_type: "rule-set".to_string(),
+                rule_type: Some("rule-set".to_string()),
                 value: Some("builtin:cn-core".to_string()),
+                conditions: None,
                 action: "DIRECT".to_string(),
             },
             RuleSection {
-                rule_type: "match".to_string(),
+                rule_type: Some("match".to_string()),
                 value: None,
+                conditions: None,
                 action: "PROXY".to_string(),
             },
         ],
         ProfilePreset::Direct => vec![RuleSection {
-            rule_type: "match".to_string(),
+            rule_type: Some("match".to_string()),
             value: None,
+            conditions: None,
             action: "DIRECT".to_string(),
         }],
         ProfilePreset::Global => vec![RuleSection {
-            rule_type: "match".to_string(),
+            rule_type: Some("match".to_string()),
             value: None,
+            conditions: None,
             action: "PROXY".to_string(),
         }],
     };
@@ -554,7 +590,7 @@ pub fn resolve_and_validate(
         all_networks.push(mat);
     }
 
-    let proxy = build_kernel_proxy_config(file, conf_dir, !active_configs.is_empty())?;
+    let proxy = build_kernel_proxy_config(file, conf_dir, !active_configs.is_empty(), None)?;
     let effective_file = materialize_file_config(&global, all_networks.clone(), file);
     Ok(ResolvedConfig {
         conf_path: conf_path.to_path_buf(),
@@ -705,10 +741,25 @@ pub fn node_section_to_config(s: &NodeSection) -> anyhow::Result<ProxyNodeConfig
     Ok(node)
 }
 
+/// 仅按指定 `profile_name` 解析代理与规则配置（不修改 `active_profile`，不写盘）。
+pub fn resolve_proxy_for_profile(
+    file: &GboxFileConfig,
+    conf_dir: &Path,
+    profile_name: &str,
+) -> anyhow::Result<KernelProxyConfig> {
+    build_kernel_proxy_config(
+        file,
+        conf_dir,
+        !file.networks.is_empty(),
+        Some(profile_name),
+    )
+}
+
 fn build_kernel_proxy_config(
     file: &GboxFileConfig,
     conf_dir: &Path,
     _has_networks: bool,
+    profile_override: Option<&str>,
 ) -> anyhow::Result<KernelProxyConfig> {
     if let Some(ref explicit_upstreams) = file.dns.direct.upstreams {
         validate_dns_upstreams_compiled(explicit_upstreams)?;
@@ -779,7 +830,7 @@ fn build_kernel_proxy_config(
         }
     }
 
-    let active_profile_name = match file.active_profile.as_deref() {
+    let active_profile_name = match profile_override.or(file.active_profile.as_deref()) {
         Some(active) => active.to_string(),
         None => file.profiles[0].name.clone(),
     };
@@ -787,18 +838,12 @@ fn build_kernel_proxy_config(
         .profiles
         .iter()
         .find(|p| p.name == active_profile_name)
-        .ok_or_else(|| {
-            anyhow!("active_profile '{active_profile_name}' 在 [[profiles]] 中不存在")
-        })?;
+        .ok_or_else(|| anyhow!("分流方案 '{active_profile_name}' 在 [[profiles]] 中不存在"))?;
 
     let rules_src = profile.rules.as_deref().unwrap_or(&file.rules);
     let mut parsed_rules = Vec::with_capacity(rules_src.len());
     for r in rules_src {
-        parsed_rules.push(RuleItem::from_config(
-            &r.rule_type,
-            r.value.as_deref(),
-            &r.action,
-        )?);
+        parsed_rules.push(parse_rule_section(r)?);
     }
 
     // 统一采用 Provider 模式 + 隐式 DIRECT 兜底，流量去向 100% 由规则列表决定
@@ -2458,5 +2503,111 @@ rules = [
         let listed = list_profiles_from_toml(&rerendered).unwrap();
         assert_eq!(listed["active_profile"], "global");
         assert_eq!(listed["profiles"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn uid_bypass_and_conditions_rules_and_tags_roundtrip() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-topic-d-rules-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+
+        let raw = r#"
+active_profile = "default"
+
+[[subscriptions]]
+name = "airport"
+url = "https://example.com/sub"
+tags = ["main", "backup"]
+
+[[nodes]]
+name = "ss-hk"
+type = "ss"
+server = "1.2.3.4"
+port = 8388
+cipher = "2022-blake3-aes-128-gcm"
+password = "aaaaaaaaaaaaaaaaaaaaaa=="
+tags = ["hk", "fast"]
+
+[[profiles]]
+name = "default"
+rules = [
+    { type = "domain", value = "example.com", action = "PROXY" },
+    { type = "uid", value = "1000", action = "DIRECT" },
+    { conditions = [{ type = "uid", value = "1001" }, { type = "domain-suffix", value = "internal.test" }], action = "BYPASS" },
+    { type = "match", action = "PROXY" },
+]
+
+[[profiles]]
+name = "direct"
+rules = [
+    { type = "match", action = "DIRECT" },
+]
+"#;
+        let resolved = validate_toml_str(raw, &conf_path, &temp, false).unwrap();
+        let p = &resolved.kernel_config.proxy;
+        assert_eq!(p.rules.len(), 4);
+        assert_eq!(p.nodes[0].tags, vec!["hk", "fast"]);
+        assert_eq!(p.subscriptions[0].default_tags, vec!["main", "backup"]);
+
+        // 序列化后再解析，tags 与 conditions/uid/BYPASS 必须完整保留
+        let roundtripped_str = toml::to_string_pretty(&resolved.effective_file).unwrap();
+        let resolved_rt = validate_toml_str(&roundtripped_str, &conf_path, &temp, false).unwrap();
+        assert_eq!(
+            resolved_rt.kernel_config.proxy.nodes[0].tags,
+            vec!["hk", "fast"]
+        );
+        assert_eq!(
+            resolved_rt.kernel_config.proxy.subscriptions[0].default_tags,
+            vec!["main", "backup"]
+        );
+
+        let engine = vnt_core::rules::RuleEngine::new(
+            p.rules_mode,
+            p.default_rule_action.clone(),
+            p.rules.clone(),
+        );
+        assert!(engine.has_uid_rules());
+        // BYPASS 即使排在后面也严格高于前面的 domain/uid 普通规则
+        let out_bypass = engine.evaluate_with_uid(Some("a.internal.test"), None, 443, Some(1001));
+        assert_eq!(out_bypass.action, RuleAction::Bypass);
+        assert_eq!(out_bypass.stage, vnt_core::rules::RuleStage::Bypass);
+        let out_uid = engine.evaluate_with_uid(Some("other.test"), None, 443, Some(1000));
+        assert_eq!(out_uid.action, RuleAction::Direct);
+        assert_eq!(out_uid.stage, vnt_core::rules::RuleStage::Normal);
+
+        // resolve_proxy_for_profile 读取 direct 方案不修改 active_profile
+        let direct_proxy =
+            resolve_proxy_for_profile(&resolved.effective_file, &temp, "direct").unwrap();
+        assert_eq!(direct_proxy.active_profile.as_deref(), Some("direct"));
+        assert_eq!(
+            resolved.effective_file.active_profile.as_deref(),
+            Some("default")
+        );
+        assert_eq!(direct_proxy.rules.len(), 1);
+
+        // 非法 conditions / 混用字段 / 未知字段均必须被拒绝
+        for bad_rule in [
+            r#"{ conditions = [], action = "DIRECT" }"#,
+            r#"{ type = "uid", value = "1000", conditions = [{ type = "domain", value = "a.com" }], action = "DIRECT" }"#,
+            r#"{ value = "1000", conditions = [{ type = "uid", value = "1000" }], action = "DIRECT" }"#,
+            r#"{ action = "DIRECT" }"#,
+            r#"{ type = "uid", value = "not-a-uid", action = "DIRECT" }"#,
+            r#"{ conditions = [{ type = "uid", value = "1", bogus = true }], action = "DIRECT" }"#,
+        ] {
+            let bad_toml =
+                format!("[[profiles]]\nname = \"default\"\nrules = [\n  {bad_rule}\n]\n");
+            assert!(
+                validate_toml_str(&bad_toml, &conf_path, &temp, false).is_err(),
+                "must reject invalid rule: {bad_rule}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

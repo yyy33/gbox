@@ -66,7 +66,7 @@ impl UnifiedDnsEngine {
         let outcome = self.rules.evaluate(Some(&qname), None, 53);
         match outcome.action {
             RuleAction::Reject => build_rcode_from_raw_query(raw, 3),
-            RuleAction::Direct => match self.direct.resolve(raw).await {
+            RuleAction::Direct | RuleAction::Bypass => match self.direct.resolve(raw).await {
                 Ok(mut resp) => {
                     if resp.len() >= 2 {
                         resp[0..2].copy_from_slice(&id.to_be_bytes());

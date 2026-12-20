@@ -22,6 +22,7 @@ use crate::proxy::prepend_stream::PrependStream;
 use crate::proxy::sniff::sniff_stream_head;
 use crate::proxy::{BoxedProxyUdpSession, TargetAddr, dial_node_tcp, dial_node_udp};
 use crate::rules::{RuleAction, RuleEngine};
+use crate::uid::{UidLookupQuery, UidProtocol};
 use crate::utils::task_control::{SubTask, TaskGroup};
 
 const UDP_NAT_IDLE_SECS: u32 = 120;
@@ -55,6 +56,9 @@ pub struct ConnRecord {
     pub src: String,
     pub dest: String,
     pub matched_rule: String,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
     pub action: String,
     pub resolved_via: String,
     pub timestamp_unix: u64,
@@ -381,8 +385,14 @@ async fn run_tcp_accept_loop(
                 return;
             }
 
-            // 3. 规则引擎二次精准匹配（已拿到完整域名或真实 IP）
-            let outcome = rules.evaluate(effective_domain.as_deref(), Some(dst.ip()), dst.port());
+            // 3. 规则引擎二次精准匹配（已拿到完整域名或真实 IP；仅含 uid 规则时惰性反查 UID）
+            let (outcome, resolved_uid) = rules.evaluate_for_flow(
+                effective_domain.as_deref(),
+                Some(dst.ip()),
+                dst.port(),
+                Some(UidLookupQuery::new(UidProtocol::Tcp, src, dst)),
+            );
+            let stage_str = outcome.stage.as_str().to_string();
             let target_addr = match effective_domain {
                 Some(ref dom) => TargetAddr::Domain(dom.clone(), dst.port()),
                 None => TargetAddr::Ip(dst),
@@ -403,13 +413,16 @@ async fn run_tcp_accept_loop(
                             src: src.to_string(),
                             dest: target_addr.to_string(),
                             matched_rule: outcome.matched_rule,
+                            stage: stage_str,
+                            uid: resolved_uid,
                             action: "REJECT".into(),
                             resolved_via: "reject".into(),
                             timestamp_unix: now_ts,
                         },
                     );
                 }
-                RuleAction::Direct => {
+                RuleAction::Direct | RuleAction::Bypass => {
+                    let is_bypass = outcome.action == RuleAction::Bypass;
                     push_conn_record(
                         &recent_conns,
                         ConnRecord {
@@ -417,8 +430,18 @@ async fn run_tcp_accept_loop(
                             src: src.to_string(),
                             dest: target_addr.to_string(),
                             matched_rule: outcome.matched_rule,
-                            action: "DIRECT".into(),
-                            resolved_via: "direct".into(),
+                            stage: stage_str,
+                            uid: resolved_uid,
+                            action: if is_bypass {
+                                "BYPASS".into()
+                            } else {
+                                "DIRECT".into()
+                            },
+                            resolved_via: if is_bypass {
+                                "bypass".into()
+                            } else {
+                                "direct".into()
+                            },
                             timestamp_unix: now_ts,
                         },
                     );
@@ -452,6 +475,8 @@ async fn run_tcp_accept_loop(
                                     src: src.to_string(),
                                     dest: target_addr.to_string(),
                                     matched_rule: outcome.matched_rule,
+                                    stage: stage_str,
+                                    uid: resolved_uid,
                                     action: target_name.clone(),
                                     resolved_via: format!("node:{}", node.name),
                                     timestamp_unix: now_ts,
@@ -609,11 +634,22 @@ async fn run_udp_loop(
             TargetAddr::Domain(d, _) => Some(d.as_str()),
             TargetAddr::Ip(_) => None,
         };
-        let outcome = rules.evaluate(domain_opt, Some(dst.ip()), dst.port());
+        let (outcome, resolved_uid) = rules.evaluate_for_flow(
+            domain_opt,
+            Some(dst.ip()),
+            dst.port(),
+            Some(UidLookupQuery::new(UidProtocol::Udp, src, dst)),
+        );
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let resolved_via = match &outcome.action {
+            RuleAction::Bypass => "bypass".to_string(),
+            RuleAction::Direct => "direct".to_string(),
+            RuleAction::Reject => "reject".to_string(),
+            RuleAction::Target(t) => t.clone(),
+        };
         push_conn_record(
             &recent_conns,
             ConnRecord {
@@ -621,14 +657,16 @@ async fn run_udp_loop(
                 src: src.to_string(),
                 dest: target_addr.to_string(),
                 matched_rule: outcome.matched_rule.clone(),
+                stage: outcome.stage.as_str().to_string(),
+                uid: resolved_uid,
                 action: outcome.action.as_str().to_string(),
-                resolved_via: outcome.action.as_str().to_string(),
+                resolved_via,
                 timestamp_unix: now_ts,
             },
         );
         match outcome.action {
             RuleAction::Reject => continue,
-            RuleAction::Direct => {
+            RuleAction::Direct | RuleAction::Bypass => {
                 let real_dst = match &target_addr {
                     TargetAddr::Ip(sa) => *sa,
                     TargetAddr::Domain(h, p) => {

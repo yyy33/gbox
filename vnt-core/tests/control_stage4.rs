@@ -582,26 +582,66 @@ async fn control_server_loopback_e2e_auth_push_confirm_rollback_and_auto_rollbac
         .unwrap();
     assert_eq!(nets_val["networks"][0]["name"], "labdown");
     assert_eq!(nets_val["networks"][0]["state"], "down");
-    let _: Value = ControlClient::call(ctrl_addr, &self_kp, "rule.list", json!({}))
+    let rule_list_val: Value = ControlClient::call(ctrl_addr, &self_kp, "rule.list", json!({}))
         .await
         .unwrap();
-    let _: Value = ControlClient::call(
+    assert_eq!(rule_list_val["has_uid_rules"], false);
+    assert_eq!(rule_list_val["bypass_rules_count"], 0);
+    assert!(rule_list_val["rules"].is_array());
+    let rule_list_prof: Value = ControlClient::call(
         ctrl_addr,
         &self_kp,
-        "rule.test",
-        json!({ "host_or_ip": "127.0.0.1", "port": 443 }),
+        "rule.list",
+        json!({ "profile": "direct" }),
     )
     .await
     .unwrap();
+    assert_eq!(rule_list_prof["profile"], "direct");
+    let rule_test_val: Value = ControlClient::call(
+        ctrl_addr,
+        &self_kp,
+        "rule.test",
+        json!({ "host_or_ip": "127.0.0.1", "port": 443, "uid": 1000, "profile": "direct" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rule_test_val["uid"], 1000);
+    assert_eq!(rule_test_val["profile"], "direct");
+    assert_eq!(rule_test_val["stage"], "layer0");
+    assert_eq!(rule_test_val["layer0"], true);
+    let rule_test_bad_uid = ControlClient::call(
+        ctrl_addr,
+        &self_kp,
+        "rule.test",
+        json!({ "host_or_ip": "127.0.0.1", "port": 443, "uid": -1 }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        rule_test_bad_uid
+            .downcast_ref::<ControlRpcError>()
+            .unwrap()
+            .status,
+        400
+    );
+    let st_after_rule_prof = ControlClient::call(ctrl_addr, &self_kp, "daemon.status", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        st_after_rule_prof["active_profile"].as_str() != Some("direct"),
+        "rule.list/rule.test --profile must not change active_profile"
+    );
     let _: Value = ControlClient::call(ctrl_addr, &self_kp, "dns.status", json!({}))
         .await
         .unwrap();
     let _: Value = ControlClient::call(ctrl_addr, &self_kp, "dns.flush", json!({}))
         .await
         .unwrap();
-    let _: Value = ControlClient::call(ctrl_addr, &self_kp, "daemon.conn", json!({ "limit": 10 }))
-        .await
-        .unwrap();
+    let conn_val: Value =
+        ControlClient::call(ctrl_addr, &self_kp, "daemon.conn", json!({ "limit": 10 }))
+            .await
+            .unwrap();
+    assert!(conn_val["connections"].is_array());
     let _: Value = ControlClient::call(ctrl_addr, &self_kp, "daemon.log", json!({ "limit": 10 }))
         .await
         .unwrap();

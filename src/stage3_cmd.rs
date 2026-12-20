@@ -7,7 +7,7 @@ use crate::cli::{DnsCommand, GroupCommand, NodeCommand, ProfileCommand, RuleComm
 use crate::config_file::{
     NodeSection, SubscriptionSection, apply_profile_mutation_to_config, list_profiles_value,
     load_editable_file_config, load_file_with_overrides, resolve_and_validate, resolve_config_path,
-    save_editable_file_config,
+    resolve_proxy_for_profile, save_editable_file_config,
 };
 use vnt_core::dns::direct::DirectDnsResolver;
 use vnt_core::dns::fakeip::FakeIpPool;
@@ -564,6 +564,7 @@ pub fn handle_sub(
 
 pub fn handle_rule(
     action: RuleCommand,
+    profile: Option<&str>,
     target: Option<&str>,
     cli_conf: Option<&Path>,
     overrides: &[String],
@@ -571,27 +572,68 @@ pub fn handle_rule(
 ) -> anyhow::Result<()> {
     match action {
         RuleCommand::List => {
+            let params = match profile {
+                Some(prof) => serde_json::json!({ "profile": prof }),
+                None => serde_json::json!({}),
+            };
             if let Some(val) = crate::control_cmd::try_daemon_rpc(
                 target,
                 cli_conf,
                 overrides,
                 "rule.list",
-                serde_json::json!({}),
+                params,
             )? {
                 print_rule_list(&val, json)?;
                 return Ok(());
             }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
-            let p = &resolved.kernel_config.proxy;
+            let p = match profile {
+                Some(prof) => {
+                    resolve_proxy_for_profile(&resolved.effective_file, &resolved.conf_dir, prof)?
+                }
+                None => resolved.kernel_config.proxy.clone(),
+            };
             let engine =
                 RuleEngine::new(p.rules_mode, p.default_rule_action.clone(), p.rules.clone());
             engine.load_cached_providers(&p.rule_providers, &cache_dir);
             let (mode, default_act, items, providers) = engine.snapshot();
+            let mut bypass_rules_count = 0usize;
+            let mut has_uid_rules = false;
             let rule_list: Vec<_> = items
                 .iter()
                 .map(|r| {
-                    let (kind, value, action) = r.spec();
-                    serde_json::json!({ "type": kind, "value": value, "action": action })
+                    let stage = if r.is_bypass() {
+                        bypass_rules_count += 1;
+                        "bypass"
+                    } else {
+                        "normal"
+                    };
+                    let has_uid = r.has_uid_matcher();
+                    if has_uid {
+                        has_uid_rules = true;
+                    }
+                    if r.is_multi_condition() {
+                        let conds: Vec<_> = r
+                            .conditions_spec()
+                            .into_iter()
+                            .map(|(k, v)| serde_json::json!({ "type": k, "value": v }))
+                            .collect();
+                        serde_json::json!({
+                            "conditions": conds,
+                            "action": r.action.as_str(),
+                            "stage": stage,
+                            "has_uid": has_uid,
+                        })
+                    } else {
+                        let (kind, value, action) = r.spec();
+                        serde_json::json!({
+                            "type": kind,
+                            "value": value,
+                            "action": action,
+                            "stage": stage,
+                            "has_uid": has_uid,
+                        })
+                    }
                 })
                 .collect();
             let prov_list: Vec<_> = providers
@@ -607,26 +649,50 @@ pub fn handle_rule(
                 })
                 .collect();
             let val = serde_json::json!({
+                "profile": p.active_profile,
                 "mode": format!("{mode:?}").to_ascii_lowercase(),
                 "default_action": default_act.as_str(),
+                "has_uid_rules": has_uid_rules,
+                "bypass_rules_count": bypass_rules_count,
                 "rules": rule_list,
                 "providers": prov_list,
             });
             print_rule_list(&val, json)?;
             Ok(())
         }
-        RuleCommand::Test { host_or_ip, port } => {
+        RuleCommand::Test {
+            host_or_ip,
+            port,
+            uid,
+        } => {
+            let mut params = serde_json::json!({ "host_or_ip": host_or_ip, "port": port });
+            if let Some(u) = uid {
+                params["uid"] = serde_json::json!(u);
+            }
+            if let Some(prof) = profile {
+                params["profile"] = serde_json::json!(prof);
+            }
             if let Some(val) = crate::control_cmd::try_daemon_rpc(
                 target,
                 cli_conf,
                 overrides,
                 "rule.test",
-                serde_json::json!({ "host_or_ip": host_or_ip, "port": port }),
+                params,
             )? {
                 if json {
                     crate::control_cmd::print_json(&val)?;
                 } else {
+                    if let Some(p) = val["profile"].as_str() {
+                        println!("profile      = {p}");
+                    }
+                    if let Some(u) = val["uid"].as_u64() {
+                        println!("uid          = {u}");
+                    }
                     println!("action       = {}", val["action"].as_str().unwrap_or(""));
+                    println!(
+                        "stage        = {}",
+                        val["stage"].as_str().unwrap_or("normal")
+                    );
                     println!(
                         "matched_rule = {}",
                         val["matched_rule"].as_str().unwrap_or("")
@@ -639,7 +705,12 @@ pub fn handle_rule(
                 return Ok(());
             }
             let (_conf, resolved, cache_dir) = load_effective_proxy(cli_conf, overrides)?;
-            let p = &resolved.kernel_config.proxy;
+            let p = match profile {
+                Some(prof) => {
+                    resolve_proxy_for_profile(&resolved.effective_file, &resolved.conf_dir, prof)?
+                }
+                None => resolved.kernel_config.proxy.clone(),
+            };
             let engine =
                 RuleEngine::new(p.rules_mode, p.default_rule_action.clone(), p.rules.clone());
             engine.load_cached_providers(&p.rule_providers, &cache_dir);
@@ -649,17 +720,27 @@ pub fn handle_rule(
             } else {
                 (Some(host_or_ip.as_str()), None)
             };
-            let outcome = engine.evaluate(domain, ip, port);
+            let outcome = engine.evaluate_with_uid(domain, ip, port, uid);
             if json {
                 crate::control_cmd::print_json(&serde_json::json!({
+                        "profile": p.active_profile,
                         "input": host_or_ip,
                         "port": port,
+                        "uid": uid,
                         "action": outcome.action.as_str(),
+                        "stage": outcome.stage.as_str(),
                         "matched_rule": outcome.matched_rule,
                         "is_layer0": outcome.is_layer0,
                 }))?;
             } else {
+                if let Some(prof) = p.active_profile.as_deref() {
+                    println!("profile      = {prof}");
+                }
+                if let Some(u) = uid {
+                    println!("uid          = {u}");
+                }
                 println!("action       = {}", outcome.action.as_str());
+                println!("stage        = {}", outcome.stage.as_str());
                 println!("matched_rule = {}", outcome.matched_rule);
                 println!("is_layer0    = {}", outcome.is_layer0);
             }
@@ -899,9 +980,12 @@ fn print_rule_list(val: &serde_json::Value, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     println!(
-        "mode={}, default_action={}",
+        "profile={}, mode={}, default_action={}, bypass={}, has_uid={}",
+        val["profile"].as_str().unwrap_or("-"),
         val["mode"].as_str().unwrap_or(""),
-        val["default_action"].as_str().unwrap_or("")
+        val["default_action"].as_str().unwrap_or(""),
+        val["bypass_rules_count"].as_u64().unwrap_or(0),
+        val["has_uid_rules"].as_bool().unwrap_or(false),
     );
     if let Some(provs) = val["providers"].as_array()
         && !provs.is_empty()
@@ -921,12 +1005,28 @@ fn print_rule_list(val: &serde_json::Value, json: bool) -> anyhow::Result<()> {
     if let Some(rules) = val["rules"].as_array() {
         println!("rules ({}):", rules.len());
         for r in rules {
-            println!(
-                "  {}, {}, {}",
-                r["type"].as_str().unwrap_or(""),
-                r["value"].as_str().unwrap_or(""),
-                r["action"].as_str().unwrap_or("")
-            );
+            let stage = r["stage"].as_str().unwrap_or("normal");
+            if let Some(conds) = r["conditions"].as_array() {
+                let expr = conds
+                    .iter()
+                    .map(|c| {
+                        let k = c["type"].as_str().unwrap_or("");
+                        match c["value"].as_str() {
+                            Some(v) if !v.is_empty() => format!("{k}:{v}"),
+                            _ => k.to_string(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                println!("  [{stage}] {expr}, {}", r["action"].as_str().unwrap_or(""));
+            } else {
+                println!(
+                    "  [{stage}] {}, {}, {}",
+                    r["type"].as_str().unwrap_or(""),
+                    r["value"].as_str().unwrap_or(""),
+                    r["action"].as_str().unwrap_or("")
+                );
+            }
         }
     }
     Ok(())
@@ -1005,17 +1105,17 @@ fn run_profile_mutation(
             resp["active_profile"].as_str().unwrap_or("-")
         ),
         "add" => println!(
-            "added profile '{}' (template={}{suffix})",
+            "added profile '{}' (template={}){suffix}",
             resp["added"].as_str().unwrap_or("-"),
             resp["template"].as_str().unwrap_or("default"),
         ),
         "remove" => println!(
-            "removed profile '{}' (active_profile = {}{suffix})",
+            "removed profile '{}' (active_profile = {}){suffix}",
             resp["removed"].as_str().unwrap_or("-"),
             resp["active_profile"].as_str().unwrap_or("-"),
         ),
         "reset" => println!(
-            "reset default profiles (active_profile = {}{suffix})",
+            "reset default profiles (active_profile = {}){suffix}",
             resp["active_profile"].as_str().unwrap_or("-"),
         ),
         _ => {}

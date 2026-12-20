@@ -544,20 +544,21 @@ pub fn handle_daemon_conn(
         return Ok(());
     }
     println!(
-        "{:<6} {:<32} {:<10} {:<16} {:<10} RULE",
-        "PROTO", "DEST", "ACTION", "OUTBOUND", "LATENCY"
+        "{:<6} {:<30} {:<8} {:<10} {:<16} {:<7} RULE",
+        "PROTO", "DEST", "STAGE", "ACTION", "OUTBOUND", "UID"
     );
     for c in &conns {
         let proto = c["proto"].as_str().unwrap_or("");
         let dest = c["dest"].as_str().unwrap_or("");
+        let stage = c["stage"].as_str().unwrap_or("-");
         let action = c["action"].as_str().unwrap_or("");
-        let outbound = c["outbound"].as_str().unwrap_or("");
-        let lat = c["latency_ms"]
+        let outbound = c["resolved_via"].as_str().unwrap_or("");
+        let uid = c["uid"]
             .as_u64()
-            .map(|ms| format!("{ms}ms"))
+            .map(|u| u.to_string())
             .unwrap_or_else(|| "-".into());
-        let rule = c["rule"].as_str().unwrap_or("");
-        println!("{proto:<6} {dest:<32} {action:<10} {outbound:<16} {lat:<10} {rule}");
+        let rule = c["matched_rule"].as_str().unwrap_or("");
+        println!("{proto:<6} {dest:<30} {stage:<8} {action:<10} {outbound:<16} {uid:<7} {rule}");
     }
     Ok(())
 }

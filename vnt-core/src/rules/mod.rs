@@ -12,11 +12,14 @@ use self::builtin_cn::{
     matches_cn_domain, matches_cn_ipv4, matches_private_domain, matches_private_ip,
 };
 use crate::proxy::dialer::{OutboundDialer, is_reserved_virtual_or_fake_ip};
+use crate::uid::{UidLookupQuery, UidResolver};
 
 const GRS_MAGIC: &[u8; 8] = b"GBOXGRS1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleAction {
+    /// 硬绕过 / 系统直连：优先级高于所有普通规则。
+    Bypass,
     Direct,
     Reject,
     Target(String),
@@ -25,7 +28,9 @@ pub enum RuleAction {
 impl RuleAction {
     pub fn parse(raw: &str) -> Self {
         let s = raw.trim();
-        if s.eq_ignore_ascii_case("DIRECT") {
+        if s.eq_ignore_ascii_case("BYPASS") {
+            Self::Bypass
+        } else if s.eq_ignore_ascii_case("DIRECT") {
             Self::Direct
         } else if s.eq_ignore_ascii_case("REJECT") || s.eq_ignore_ascii_case("BLOCK") {
             Self::Reject
@@ -36,6 +41,7 @@ impl RuleAction {
 
     pub fn as_str(&self) -> &str {
         match self {
+            Self::Bypass => "BYPASS",
             Self::Direct => "DIRECT",
             Self::Reject => "REJECT",
             Self::Target(t) => t.as_str(),
@@ -46,6 +52,26 @@ impl RuleAction {
         match self {
             Self::Target(s) => s.strip_prefix("net:"),
             _ => None,
+        }
+    }
+}
+
+/// 规则命中的执行阶段（供诊断透视与后续软卸载分层使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleStage {
+    Layer0,
+    Bypass,
+    Normal,
+    Default,
+}
+
+impl RuleStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Layer0 => "layer0",
+            Self::Bypass => "bypass",
+            Self::Normal => "normal",
+            Self::Default => "default",
         }
     }
 }
@@ -109,6 +135,7 @@ pub struct RuleProviderDef {
 
 #[derive(Debug, Clone)]
 pub enum RuleMatcher {
+    Uid(u32),
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
@@ -120,45 +147,42 @@ pub enum RuleMatcher {
     Final,
 }
 
-#[derive(Debug, Clone)]
-pub struct RuleItem {
-    pub matcher: RuleMatcher,
-    pub action: RuleAction,
-}
-
-impl RuleItem {
-    pub fn from_config(rule_type: &str, value: Option<&str>, action: &str) -> anyhow::Result<Self> {
-        let act = RuleAction::parse(action);
+impl RuleMatcher {
+    pub fn from_config(rule_type: &str, value: Option<&str>) -> anyhow::Result<Self> {
         let t = rule_type.trim().to_ascii_lowercase().replace('_', "-");
         let val = value.unwrap_or("").trim();
         let matcher = match t.as_str() {
-            "domain" => RuleMatcher::Domain(normalize_host(val)),
-            "domain-suffix" => RuleMatcher::DomainSuffix(normalize_host(val)),
-            "domain-keyword" => RuleMatcher::DomainKeyword(val.to_ascii_lowercase()),
-            "ip-cidr" | "ip-cidr6" => RuleMatcher::IpCidr(val.parse()?),
-            "rule-set" | "domain-set" | "ip-set" => RuleMatcher::RuleSet(val.to_string()),
-            "geoip" => RuleMatcher::GeoIp(val.to_ascii_lowercase()),
-            "geosite" => RuleMatcher::GeoSite(val.to_ascii_lowercase()),
-            "port" | "dst-port" => RuleMatcher::Port(PortRange::parse_list(val)?),
-            "final" | "match" => RuleMatcher::Final,
+            "uid" => {
+                let uid: u32 = val
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("无效 uid 规则值: '{val}'（须为非负整数）"))?;
+                Self::Uid(uid)
+            }
+            "domain" => Self::Domain(normalize_host(val)),
+            "domain-suffix" => Self::DomainSuffix(normalize_host(val)),
+            "domain-keyword" => Self::DomainKeyword(val.to_ascii_lowercase()),
+            "ip-cidr" | "ip-cidr6" => Self::IpCidr(val.parse()?),
+            "rule-set" | "domain-set" | "ip-set" => Self::RuleSet(val.to_string()),
+            "geoip" => Self::GeoIp(val.to_ascii_lowercase()),
+            "geosite" => Self::GeoSite(val.to_ascii_lowercase()),
+            "port" | "dst-port" => Self::Port(PortRange::parse_list(val)?),
+            "final" | "match" => Self::Final,
             other => anyhow::bail!("未知规则类型: {other}"),
         };
-        Ok(Self {
-            matcher,
-            action: act,
-        })
+        Ok(matcher)
     }
 
-    pub fn spec(&self) -> (&'static str, Option<String>, String) {
-        let (kind, val) = match &self.matcher {
-            RuleMatcher::Domain(v) => ("domain", Some(v.clone())),
-            RuleMatcher::DomainSuffix(v) => ("domain-suffix", Some(v.clone())),
-            RuleMatcher::DomainKeyword(v) => ("domain-keyword", Some(v.clone())),
-            RuleMatcher::IpCidr(v) => ("ip-cidr", Some(v.to_string())),
-            RuleMatcher::RuleSet(v) => ("rule-set", Some(v.clone())),
-            RuleMatcher::GeoIp(v) => ("geoip", Some(v.clone())),
-            RuleMatcher::GeoSite(v) => ("geosite", Some(v.clone())),
-            RuleMatcher::Port(ranges) => {
+    pub fn spec(&self) -> (&'static str, Option<String>) {
+        match self {
+            Self::Uid(u) => ("uid", Some(u.to_string())),
+            Self::Domain(v) => ("domain", Some(v.clone())),
+            Self::DomainSuffix(v) => ("domain-suffix", Some(v.clone())),
+            Self::DomainKeyword(v) => ("domain-keyword", Some(v.clone())),
+            Self::IpCidr(v) => ("ip-cidr", Some(v.to_string())),
+            Self::RuleSet(v) => ("rule-set", Some(v.clone())),
+            Self::GeoIp(v) => ("geoip", Some(v.clone())),
+            Self::GeoSite(v) => ("geosite", Some(v.clone())),
+            Self::Port(ranges) => {
                 let s = ranges
                     .iter()
                     .map(|r| {
@@ -172,9 +196,82 @@ impl RuleItem {
                     .join(",");
                 ("port", Some(s))
             }
-            RuleMatcher::Final => ("final", None),
+            Self::Final => ("final", None),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleItem {
+    pub matcher: RuleMatcher,
+    /// 可选附加 AND 条件（单条件规则为空，零额外分配）。
+    pub extra_conditions: Vec<RuleMatcher>,
+    pub action: RuleAction,
+}
+
+impl RuleItem {
+    pub fn from_config(rule_type: &str, value: Option<&str>, action: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            matcher: RuleMatcher::from_config(rule_type, value)?,
+            extra_conditions: Vec::new(),
+            action: RuleAction::parse(action),
+        })
+    }
+
+    pub fn from_conditions(matchers: Vec<RuleMatcher>, action: &str) -> anyhow::Result<Self> {
+        let mut iter = matchers.into_iter();
+        let Some(first) = iter.next() else {
+            anyhow::bail!("规则 conditions 不能为空");
         };
+        Ok(Self {
+            matcher: first,
+            extra_conditions: iter.collect(),
+            action: RuleAction::parse(action),
+        })
+    }
+
+    #[inline]
+    pub fn is_bypass(&self) -> bool {
+        self.action == RuleAction::Bypass
+    }
+
+    #[inline]
+    pub fn is_multi_condition(&self) -> bool {
+        !self.extra_conditions.is_empty()
+    }
+
+    pub fn has_uid_matcher(&self) -> bool {
+        matches!(self.matcher, RuleMatcher::Uid(_))
+            || self
+                .extra_conditions
+                .iter()
+                .any(|m| matches!(m, RuleMatcher::Uid(_)))
+    }
+
+    pub fn spec(&self) -> (&'static str, Option<String>, String) {
+        let (kind, val) = self.matcher.spec();
         (kind, val, self.action.as_str().to_string())
+    }
+
+    pub fn conditions_spec(&self) -> Vec<(&'static str, Option<String>)> {
+        let mut out = Vec::with_capacity(1 + self.extra_conditions.len());
+        out.push(self.matcher.spec());
+        for m in &self.extra_conditions {
+            out.push(m.spec());
+        }
+        out
+    }
+
+    fn describe(&self) -> String {
+        if self.extra_conditions.is_empty() {
+            return describe_matcher(&self.matcher);
+        }
+        let mut parts = Vec::with_capacity(1 + self.extra_conditions.len());
+        parts.push(describe_matcher(&self.matcher));
+        for m in &self.extra_conditions {
+            parts.push(describe_matcher(m));
+        }
+        parts.join(" && ")
     }
 }
 
@@ -446,17 +543,58 @@ pub struct MatchOutcome {
     pub action: RuleAction,
     pub matched_rule: String,
     pub is_layer0: bool,
+    pub stage: RuleStage,
 }
 
-#[derive(Debug, Default)]
+fn default_uid_resolver() -> std::sync::Arc<dyn UidResolver> {
+    #[cfg(target_os = "linux")]
+    {
+        std::sync::Arc::new(crate::uid::ProcfsUidResolver)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::sync::Arc::new(crate::uid::NoopUidResolver)
+    }
+}
+
 struct RuleEngineState {
     mode: RulesMode,
     default_action: RuleAction,
     rules: Vec<RuleItem>,
+    has_uid_rules: bool,
+    uid_resolver: std::sync::Arc<dyn UidResolver>,
     providers: HashMap<String, CompiledGrsProvider>,
     layer0_bypass_hosts: HashSet<String>,
     layer0_bypass_ips: HashSet<IpAddr>,
     layer0_bypass_nets: Vec<IpNet>,
+}
+
+impl Default for RuleEngineState {
+    fn default() -> Self {
+        Self {
+            mode: RulesMode::default(),
+            default_action: RuleAction::default(),
+            rules: Vec::new(),
+            has_uid_rules: false,
+            uid_resolver: default_uid_resolver(),
+            providers: HashMap::new(),
+            layer0_bypass_hosts: HashSet::new(),
+            layer0_bypass_ips: HashSet::new(),
+            layer0_bypass_nets: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RuleEngineState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuleEngineState")
+            .field("mode", &self.mode)
+            .field("default_action", &self.default_action)
+            .field("rules_len", &self.rules.len())
+            .field("has_uid_rules", &self.has_uid_rules)
+            .field("providers_len", &self.providers.len())
+            .finish()
+    }
 }
 
 impl Default for RuleAction {
@@ -465,7 +603,7 @@ impl Default for RuleAction {
     }
 }
 
-/// 统一四级层序规则引擎（第 0 层防环路铁律 > 用户/Profile 自定义规则 > 内置 25KB 规则集 > 默认兜底策略）。
+/// 统一四级层序规则引擎（第 0 层防环路铁律 > BYPASS 硬绕过 > 用户/Profile 自定义规则 > 内置 25KB 规则集 > 默认兜底策略）。
 #[derive(Clone, Debug)]
 pub struct RuleEngine {
     state: std::sync::Arc<RwLock<RuleEngineState>>,
@@ -489,21 +627,58 @@ pub type RuleSnapshot = (
 
 impl RuleEngine {
     pub fn new(mode: RulesMode, default_action: RuleAction, rules: Vec<RuleItem>) -> Self {
+        let has_uid_rules = rules.iter().any(RuleItem::has_uid_matcher);
         Self {
             state: std::sync::Arc::new(RwLock::new(RuleEngineState {
                 mode,
                 default_action,
                 rules,
+                has_uid_rules,
                 ..Default::default()
             })),
         }
     }
 
+    /// 注入自定义 `UidResolver`（供阶段 5 Android JNI 桥接或单测 Mock 使用）。
+    pub fn set_uid_resolver(&self, resolver: std::sync::Arc<dyn UidResolver>) {
+        self.state.write().uid_resolver = resolver;
+    }
+
+    /// 创建继承当前 provider、Layer-0 绕过集与 `UidResolver` 的只读临时规则引擎（供 `--profile` 查看/演练使用）。
+    pub fn clone_with_rules(
+        &self,
+        mode: RulesMode,
+        default_action: RuleAction,
+        rules: Vec<RuleItem>,
+    ) -> Self {
+        let g = self.state.read();
+        let has_uid_rules = rules.iter().any(RuleItem::has_uid_matcher);
+        Self {
+            state: std::sync::Arc::new(RwLock::new(RuleEngineState {
+                mode,
+                default_action,
+                rules,
+                has_uid_rules,
+                uid_resolver: g.uid_resolver.clone(),
+                providers: g.providers.clone(),
+                layer0_bypass_hosts: g.layer0_bypass_hosts.clone(),
+                layer0_bypass_ips: g.layer0_bypass_ips.clone(),
+                layer0_bypass_nets: g.layer0_bypass_nets.clone(),
+            })),
+        }
+    }
+
     pub fn update_rules(&self, mode: RulesMode, default_action: RuleAction, rules: Vec<RuleItem>) {
+        let has_uid_rules = rules.iter().any(RuleItem::has_uid_matcher);
         let mut g = self.state.write();
         g.mode = mode;
         g.default_action = default_action;
         g.rules = rules;
+        g.has_uid_rules = has_uid_rules;
+    }
+
+    pub fn has_uid_rules(&self) -> bool {
+        self.state.read().has_uid_rules
     }
 
     pub fn snapshot(&self) -> RuleSnapshot {
@@ -564,8 +739,41 @@ impl RuleEngine {
         }
     }
 
-    /// 核心分流判定入口：先查第 0 层铁律，再按当前生效 `RulesMode` 执行匹配。
+    /// 核心分流判定入口：无五元组上下文（如 DNS 阶段）时调用。
     pub fn evaluate(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> MatchOutcome {
+        self.evaluate_internal(domain, ip, port, None, None).0
+    }
+
+    /// 显式指定 UID 的分流判定（供 `gbox rule test --uid` 使用）。
+    pub fn evaluate_with_uid(
+        &self,
+        domain: Option<&str>,
+        ip: Option<IpAddr>,
+        port: u16,
+        uid: Option<u32>,
+    ) -> MatchOutcome {
+        self.evaluate_internal(domain, ip, port, uid, None).0
+    }
+
+    /// 面向连接流的判定入口：仅在规则表包含 `uid` 规则时才惰性调用 `UidResolver`。
+    pub fn evaluate_for_flow(
+        &self,
+        domain: Option<&str>,
+        ip: Option<IpAddr>,
+        port: u16,
+        lookup: Option<UidLookupQuery>,
+    ) -> (MatchOutcome, Option<u32>) {
+        self.evaluate_internal(domain, ip, port, None, lookup)
+    }
+
+    fn evaluate_internal(
+        &self,
+        domain: Option<&str>,
+        ip: Option<IpAddr>,
+        port: u16,
+        explicit_uid: Option<u32>,
+        lookup: Option<UidLookupQuery>,
+    ) -> (MatchOutcome, Option<u32>) {
         let g = self.state.read();
         let norm_domain = domain.map(normalize_host).filter(|s| !s.is_empty());
 
@@ -573,11 +781,15 @@ impl RuleEngine {
         if let Some(d) = norm_domain.as_deref()
             && (matches_private_domain(d) || g.layer0_bypass_hosts.contains(d))
         {
-            return MatchOutcome {
-                action: RuleAction::Direct,
-                matched_rule: "layer0:private_or_infra_domain".to_string(),
-                is_layer0: true,
-            };
+            return (
+                MatchOutcome {
+                    action: RuleAction::Direct,
+                    matched_rule: "layer0:private_or_infra_domain".to_string(),
+                    is_layer0: true,
+                    stage: RuleStage::Layer0,
+                },
+                explicit_uid,
+            );
         }
         if let Some(addr) = ip
             && (matches_private_ip(addr)
@@ -585,69 +797,121 @@ impl RuleEngine {
                 || g.layer0_bypass_ips.contains(&addr)
                 || g.layer0_bypass_nets.iter().any(|n| n.contains(&addr)))
         {
-            return MatchOutcome {
-                action: RuleAction::Direct,
-                matched_rule: "layer0:private_or_infra_ip".to_string(),
-                is_layer0: true,
-            };
+            return (
+                MatchOutcome {
+                    action: RuleAction::Direct,
+                    matched_rule: "layer0:private_or_infra_ip".to_string(),
+                    is_layer0: true,
+                    stage: RuleStage::Layer0,
+                },
+                explicit_uid,
+            );
         }
+
+        // --- 惰性 UID 反查：无 uid 规则时零性能开销 ---
+        let resolved_uid = match (explicit_uid, g.has_uid_rules, lookup) {
+            (Some(u), _, _) => Some(u),
+            (None, true, Some(query)) => g.uid_resolver.resolve_uid(query),
+            _ => None,
+        };
 
         // --- 内置模式 (builtin:private + builtin:cn-core) ---
         if matches!(g.mode, RulesMode::Builtin) && g.rules.is_empty() {
             if let Some(d) = norm_domain.as_deref()
                 && matches_cn_domain(d)
             {
-                return MatchOutcome {
-                    action: RuleAction::Direct,
-                    matched_rule: "builtin:cn-core(domain)".to_string(),
-                    is_layer0: false,
-                };
+                return (
+                    MatchOutcome {
+                        action: RuleAction::Direct,
+                        matched_rule: "builtin:cn-core(domain)".to_string(),
+                        is_layer0: false,
+                        stage: RuleStage::Normal,
+                    },
+                    resolved_uid,
+                );
             }
             if let Some(IpAddr::V4(v4)) = ip
                 && matches_cn_ipv4(v4)
             {
-                return MatchOutcome {
-                    action: RuleAction::Direct,
-                    matched_rule: "builtin:cn-core(ip)".to_string(),
-                    is_layer0: false,
-                };
+                return (
+                    MatchOutcome {
+                        action: RuleAction::Direct,
+                        matched_rule: "builtin:cn-core(ip)".to_string(),
+                        is_layer0: false,
+                        stage: RuleStage::Normal,
+                    },
+                    resolved_uid,
+                );
             }
-            return MatchOutcome {
-                action: g.default_action.clone(),
-                matched_rule: "default_action".to_string(),
-                is_layer0: false,
-            };
+            return (
+                MatchOutcome {
+                    action: g.default_action.clone(),
+                    matched_rule: "default_action".to_string(),
+                    is_layer0: false,
+                    stage: RuleStage::Default,
+                },
+                resolved_uid,
+            );
         }
 
-        // --- 规则列表 / Provider 模式 ---
+        // --- Pass 1: BYPASS 硬绕过层（严格高于所有普通规则）---
         for item in &g.rules {
-            if matches_item(&g, &item.matcher, norm_domain.as_deref(), ip, port) {
-                return MatchOutcome {
-                    action: item.action.clone(),
-                    matched_rule: describe_matcher(&item.matcher),
-                    is_layer0: false,
-                };
+            if item.is_bypass()
+                && matches_rule(&g, item, norm_domain.as_deref(), ip, port, resolved_uid)
+            {
+                return (
+                    MatchOutcome {
+                        action: RuleAction::Bypass,
+                        matched_rule: item.describe(),
+                        is_layer0: false,
+                        stage: RuleStage::Bypass,
+                    },
+                    resolved_uid,
+                );
             }
         }
 
-        // Provider 模式下依然保留内置 CN-core 作为可选兜底？若规则有 FINAL 会被上面截获，
-        // 否则若处于 Builtin 模式且额外加了几条规则，也走 builtin:cn-core 后落 default_action。
+        // --- Pass 2: 普通规则层（严格按配置顺序自上而下匹配）---
+        for item in &g.rules {
+            if !item.is_bypass()
+                && matches_rule(&g, item, norm_domain.as_deref(), ip, port, resolved_uid)
+            {
+                return (
+                    MatchOutcome {
+                        action: item.action.clone(),
+                        matched_rule: item.describe(),
+                        is_layer0: false,
+                        stage: RuleStage::Normal,
+                    },
+                    resolved_uid,
+                );
+            }
+        }
+
         if matches!(g.mode, RulesMode::Builtin)
             && (norm_domain.as_deref().is_some_and(matches_cn_domain)
                 || matches!(ip, Some(IpAddr::V4(v4)) if matches_cn_ipv4(v4)))
         {
-            return MatchOutcome {
-                action: RuleAction::Direct,
-                matched_rule: "builtin:cn-core".to_string(),
-                is_layer0: false,
-            };
+            return (
+                MatchOutcome {
+                    action: RuleAction::Direct,
+                    matched_rule: "builtin:cn-core".to_string(),
+                    is_layer0: false,
+                    stage: RuleStage::Normal,
+                },
+                resolved_uid,
+            );
         }
 
-        MatchOutcome {
-            action: g.default_action.clone(),
-            matched_rule: "default_action".to_string(),
-            is_layer0: false,
-        }
+        (
+            MatchOutcome {
+                action: g.default_action.clone(),
+                matched_rule: "default_action".to_string(),
+                is_layer0: false,
+                stage: RuleStage::Default,
+            },
+            resolved_uid,
+        )
     }
 
     pub fn provider_stats(&self) -> Vec<(String, (usize, usize, usize, usize))> {
@@ -660,14 +924,31 @@ impl RuleEngine {
     }
 }
 
+fn matches_rule(
+    g: &RuleEngineState,
+    item: &RuleItem,
+    domain: Option<&str>,
+    ip: Option<IpAddr>,
+    port: u16,
+    uid: Option<u32>,
+) -> bool {
+    matches_item(g, &item.matcher, domain, ip, port, uid)
+        && item
+            .extra_conditions
+            .iter()
+            .all(|m| matches_item(g, m, domain, ip, port, uid))
+}
+
 fn matches_item(
     g: &RuleEngineState,
     matcher: &RuleMatcher,
     domain: Option<&str>,
     ip: Option<IpAddr>,
     port: u16,
+    uid: Option<u32>,
 ) -> bool {
     match matcher {
+        RuleMatcher::Uid(expected) => uid == Some(*expected),
         RuleMatcher::Domain(exact) => domain.is_some_and(|d| d == exact),
         RuleMatcher::DomainSuffix(suf) => domain.is_some_and(|d| domain_suffix_match(d, suf)),
         RuleMatcher::DomainKeyword(kw) => domain.is_some_and(|d| d.contains(kw.as_str())),
@@ -711,6 +992,7 @@ fn matches_item(
 
 fn describe_matcher(m: &RuleMatcher) -> String {
     match m {
+        RuleMatcher::Uid(u) => format!("uid:{u}"),
         RuleMatcher::Domain(v) => format!("domain:{v}"),
         RuleMatcher::DomainSuffix(v) => format!("domain_suffix:{v}"),
         RuleMatcher::DomainKeyword(v) => format!("domain_keyword:{v}"),
@@ -933,5 +1215,104 @@ mod tests {
             engine.evaluate(Some("unknown.io"), None, 443).action,
             RuleAction::Direct
         );
+    }
+
+    struct CountingMockResolver {
+        calls: std::sync::atomic::AtomicU32,
+        ret: Option<u32>,
+    }
+
+    impl UidResolver for CountingMockResolver {
+        fn resolve_uid(&self, _query: UidLookupQuery) -> Option<u32> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ret
+        }
+    }
+
+    #[test]
+    fn uid_resolver_is_skipped_when_no_uid_rules_exist() {
+        let resolver = std::sync::Arc::new(CountingMockResolver {
+            calls: std::sync::atomic::AtomicU32::new(0),
+            ret: Some(10248),
+        });
+        let engine = RuleEngine::new(
+            RulesMode::Provider,
+            RuleAction::Direct,
+            vec![RuleItem::from_config("domain-suffix", Some("example.com"), "PROXY").unwrap()],
+        );
+        engine.set_uid_resolver(resolver.clone());
+
+        let q = UidLookupQuery::new(
+            crate::uid::UidProtocol::Tcp,
+            "127.0.0.1:40000".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+        );
+        let (out, uid) = engine.evaluate_for_flow(
+            Some("a.example.com"),
+            Some("1.1.1.1".parse().unwrap()),
+            443,
+            Some(q),
+        );
+        assert_eq!(out.action, RuleAction::Target("PROXY".to_string()));
+        assert_eq!(uid, None);
+        assert_eq!(
+            resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "must NOT invoke UidResolver when rule table has no uid matcher"
+        );
+    }
+
+    #[test]
+    fn bypass_beats_later_and_earlier_normal_rules_and_supports_and_conditions() {
+        let resolver = std::sync::Arc::new(CountingMockResolver {
+            calls: std::sync::atomic::AtomicU32::new(0),
+            ret: Some(10248),
+        });
+        let engine = RuleEngine::new(
+            RulesMode::Provider,
+            RuleAction::Direct,
+            vec![
+                // 普通规则排在前面
+                RuleItem::from_config("domain-suffix", Some("bank.example"), "PROXY").unwrap(),
+                RuleItem::from_config("uid", Some("10248"), "PROXY").unwrap(),
+                // BYPASS 排在普通规则之后，仍须严格优先命中
+                RuleItem::from_conditions(
+                    vec![
+                        RuleMatcher::from_config("uid", Some("10248")).unwrap(),
+                        RuleMatcher::from_config("domain-suffix", Some("bank.example")).unwrap(),
+                    ],
+                    "BYPASS",
+                )
+                .unwrap(),
+            ],
+        );
+        engine.set_uid_resolver(resolver.clone());
+
+        let q = UidLookupQuery::new(
+            crate::uid::UidProtocol::Tcp,
+            "10.0.0.2:41000".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+        );
+        let (out_bypass, uid_hit) = engine.evaluate_for_flow(
+            Some("api.bank.example"),
+            Some("1.1.1.1".parse().unwrap()),
+            443,
+            Some(q),
+        );
+        assert_eq!(out_bypass.action, RuleAction::Bypass);
+        assert_eq!(out_bypass.stage, RuleStage::Bypass);
+        assert_eq!(uid_hit, Some(10248));
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // 仅命中 uid=10248 但域名不匹配 bank.example -> BYPASS 的 AND 条件不成立，落入普通规则
+        let out_normal = engine.evaluate_with_uid(
+            Some("other.example"),
+            Some("1.1.1.1".parse().unwrap()),
+            443,
+            Some(10248),
+        );
+        assert_eq!(out_normal.action, RuleAction::Target("PROXY".to_string()));
+        assert_eq!(out_normal.stage, RuleStage::Normal);
     }
 }

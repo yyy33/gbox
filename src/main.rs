@@ -87,8 +87,9 @@ fn run_with_args(args: Args) -> anyhow::Result<()> {
             &args.overrides,
             args.json,
         ),
-        Command::Rule { action } => stage3_cmd::handle_rule(
+        Command::Rule { profile, action } => stage3_cmd::handle_rule(
             action,
+            profile.as_deref(),
             target,
             args.conf.as_deref(),
             &args.overrides,

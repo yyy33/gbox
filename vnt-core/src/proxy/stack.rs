@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
@@ -24,7 +24,9 @@ use crate::proxy::{BoxedProxyUdpSession, TargetAddr, dial_node_tcp, dial_node_ud
 use crate::rules::{RuleAction, RuleEngine};
 use crate::utils::task_control::{SubTask, TaskGroup};
 
-const UDP_NAT_IDLE: Duration = Duration::from_secs(120);
+const UDP_NAT_IDLE_SECS: u32 = 120;
+const UDP_NAT_GC_INTERVAL: Duration = Duration::from_secs(30);
+const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct SniffConfig {
@@ -99,8 +101,72 @@ impl ProxyStackHandle {
 struct UdpNatEntry {
     session: Option<Arc<AsyncMutex<BoxedProxyUdpSession>>>,
     direct_sock: Option<Arc<UdpSocket>>,
-    last_active: Instant,
-    _task: SubTask,
+    last_active_secs: Arc<AtomicU32>,
+    task: SubTask,
+}
+
+#[inline]
+fn elapsed_secs_u32(base: Instant) -> u32 {
+    base.elapsed().as_secs().min(u32::MAX as u64) as u32
+}
+
+#[inline]
+fn touch_udp_activity(last_active_secs: &AtomicU32, base: Instant) {
+    last_active_secs.store(elapsed_secs_u32(base), Ordering::Relaxed);
+}
+
+fn collect_expired_udp_nat(
+    nat_table: &Mutex<HashMap<(SocketAddr, SocketAddr), UdpNatEntry>>,
+    now_secs: u32,
+    idle_timeout_secs: u32,
+) -> Vec<SubTask> {
+    let mut g = nat_table.lock();
+    let expired_keys: Vec<(SocketAddr, SocketAddr)> = g
+        .iter()
+        .filter_map(|(&key, entry)| {
+            let last = entry.last_active_secs.load(Ordering::Relaxed);
+            (now_secs.saturating_sub(last) >= idle_timeout_secs).then_some(key)
+        })
+        .collect();
+    let mut tasks = Vec::with_capacity(expired_keys.len());
+    for key in expired_keys {
+        if let Some(entry) = g.remove(&key) {
+            tasks.push(entry.task);
+        }
+    }
+    tasks
+}
+
+async fn relay_tcp_bidirectional(
+    r1: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    w1: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    r2: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    w2: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    half_close_timeout: Duration,
+) {
+    let mut c1 = std::pin::pin!(async {
+        let res = tokio::io::copy(r1, w2).await;
+        let _ = w2.shutdown().await;
+        res
+    });
+    let mut c2 = std::pin::pin!(async {
+        let res = tokio::io::copy(r2, w1).await;
+        let _ = w1.shutdown().await;
+        res
+    });
+
+    tokio::select! {
+        res = &mut c1 => {
+            if res.is_ok() {
+                let _ = tokio::time::timeout(half_close_timeout, c2).await;
+            }
+        }
+        res = &mut c2 => {
+            if res.is_ok() {
+                let _ = tokio::time::timeout(half_close_timeout, c1).await;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,10 +428,14 @@ async fn run_tcp_accept_loop(
                     };
                     if let Ok(out) = dial_res {
                         let (mut out_r, mut out_w) = out.into_split();
-                        let _ = tokio::join!(
-                            tokio::io::copy(&mut tun_read_prepended, &mut out_w),
-                            tokio::io::copy(&mut out_r, &mut tun_write),
-                        );
+                        relay_tcp_bidirectional(
+                            &mut tun_read_prepended,
+                            &mut tun_write,
+                            &mut out_r,
+                            &mut out_w,
+                            TCP_HALF_CLOSE_TIMEOUT,
+                        )
+                        .await;
                     }
                 }
                 RuleAction::Target(ref target_name) => {
@@ -395,10 +465,14 @@ async fn run_tcp_accept_loop(
                                         start.elapsed().as_millis().max(1) as u32,
                                     );
                                     let (mut pr, mut pw) = tokio::io::split(proxy_stream);
-                                    let _ = tokio::join!(
-                                        tokio::io::copy(&mut tun_read_prepended, &mut pw),
-                                        tokio::io::copy(&mut pr, &mut tun_write),
-                                    );
+                                    relay_tcp_bidirectional(
+                                        &mut tun_read_prepended,
+                                        &mut tun_write,
+                                        &mut pr,
+                                        &mut pw,
+                                        TCP_HALF_CLOSE_TIMEOUT,
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     node_pool.record_failure(&node.name, err.to_string());
@@ -419,10 +493,14 @@ async fn run_tcp_accept_loop(
                                 && let Ok(out) = dialer.connect_tcp_host(host, *port).await
                             {
                                 let (mut out_r, mut out_w) = out.into_split();
-                                let _ = tokio::join!(
-                                    tokio::io::copy(&mut tun_read_prepended, &mut out_w),
-                                    tokio::io::copy(&mut out_r, &mut tun_write),
-                                );
+                                relay_tcp_bidirectional(
+                                    &mut tun_read_prepended,
+                                    &mut tun_write,
+                                    &mut out_r,
+                                    &mut out_w,
+                                    TCP_HALF_CLOSE_TIMEOUT,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -447,24 +525,37 @@ async fn run_udp_loop(
     let nat_table: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpNatEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65536];
-    let mut last_gc = Instant::now();
+    let base = Instant::now();
+    let mut gc_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + UDP_NAT_GC_INTERVAL,
+        UDP_NAT_GC_INTERVAL,
+    );
+    gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let (len, src, dst) = match udp_socket.recv_from_to(&mut buf).await {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("proxy udp recv error: {e:?}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let (len, src, dst) = tokio::select! {
+            _ = gc_interval.tick() => {
+                let expired = collect_expired_udp_nat(
+                    &nat_table,
+                    elapsed_secs_u32(base),
+                    UDP_NAT_IDLE_SECS,
+                );
+                for task in expired {
+                    task.stop().await;
+                }
                 continue;
             }
+            recv_res = udp_socket.recv_from_to(&mut buf) => {
+                match recv_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("proxy udp recv error: {e:?}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            }
         };
-
-        if last_gc.elapsed() >= Duration::from_secs(30) {
-            last_gc = Instant::now();
-            nat_table
-                .lock()
-                .retain(|_, entry| entry.last_active.elapsed() < UDP_NAT_IDLE);
-        }
 
         // 1. TUN UDP 53 端口劫持：直交三层 DNS 并立即原路写回
         if hijack_dns_53.load(Ordering::Relaxed) && dst.port() == 53 {
@@ -482,9 +573,9 @@ async fn run_udp_loop(
         let payload = buf[..len].to_vec();
         let key = (src, dst);
         let existing = {
-            let mut g = nat_table.lock();
-            if let Some(entry) = g.get_mut(&key) {
-                entry.last_active = Instant::now();
+            let g = nat_table.lock();
+            if let Some(entry) = g.get(&key) {
+                touch_udp_activity(&entry.last_active_secs, base);
                 Some((entry.session.clone(), entry.direct_sock.clone()))
             } else {
                 None
@@ -557,9 +648,12 @@ async fn run_udp_loop(
                 let _ = sock.send(&payload).await;
                 let r_sock = sock.clone();
                 let stack_sock = udp_socket.clone();
+                let last_active_secs = Arc::new(AtomicU32::new(elapsed_secs_u32(base)));
+                let pump_active = last_active_secs.clone();
                 let pump = task_group.spawn_restartable(async move {
                     let mut rbuf = vec![0u8; 65535];
                     while let Ok(n) = r_sock.recv(&mut rbuf).await {
+                        touch_udp_activity(&pump_active, base);
                         if stack_sock.send_from_to(&rbuf[..n], dst, src).await.is_err() {
                             break;
                         }
@@ -570,8 +664,8 @@ async fn run_udp_loop(
                     UdpNatEntry {
                         session: None,
                         direct_sock: Some(sock),
-                        last_active: Instant::now(),
-                        _task: pump,
+                        last_active_secs,
+                        task: pump,
                     },
                 );
             }
@@ -593,12 +687,15 @@ async fn run_udp_loop(
                 let sess = Arc::new(AsyncMutex::new(sess));
                 let r_sess = sess.clone();
                 let stack_sock = udp_socket.clone();
+                let last_active_secs = Arc::new(AtomicU32::new(elapsed_secs_u32(base)));
+                let pump_active = last_active_secs.clone();
                 let pump = task_group.spawn_restartable(async move {
                     let mut rbuf = vec![0u8; 65535];
                     loop {
                         let res = r_sess.lock().await.recv_from(&mut rbuf).await;
                         match res {
                             Ok((n, _from)) => {
+                                touch_udp_activity(&pump_active, base);
                                 if stack_sock.send_from_to(&rbuf[..n], dst, src).await.is_err() {
                                     break;
                                 }
@@ -612,8 +709,8 @@ async fn run_udp_loop(
                     UdpNatEntry {
                         session: Some(sess),
                         direct_sock: None,
-                        last_active: Instant::now(),
-                        _task: pump,
+                        last_active_secs,
+                        task: pump,
                     },
                 );
             }
@@ -624,4 +721,142 @@ async fn run_udp_loop(
 #[allow(dead_code)]
 fn _is_ipv4(ip: IpAddr) -> bool {
     ip.is_ipv4()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn tcp_relay_propagates_half_close_and_drains_reply() {
+        let (client_end, relay_left) = tokio::io::duplex(4096);
+        let (relay_right, server_end) = tokio::io::duplex(4096);
+
+        let (mut cr, mut cw) = tokio::io::split(client_end);
+        let (mut rl_r, mut rl_w) = tokio::io::split(relay_left);
+        let (mut rr_r, mut rr_w) = tokio::io::split(relay_right);
+        let (mut sr, mut sw) = tokio::io::split(server_end);
+
+        let relay_handle = tokio::spawn(async move {
+            relay_tcp_bidirectional(
+                &mut rl_r,
+                &mut rl_w,
+                &mut rr_r,
+                &mut rr_w,
+                Duration::from_secs(5),
+            )
+            .await;
+        });
+
+        // Client sends request and half-closes its write side
+        cw.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        cw.shutdown().await.unwrap();
+
+        // Server reads until it observes EOF propagated by relay's shutdown()
+        let mut req = Vec::new();
+        sr.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"GET / HTTP/1.0\r\n\r\n");
+
+        // Server writes full response AFTER observing client EOF, then closes
+        sw.write_all(b"HTTP/1.0 200 OK\r\n\r\nhello").await.unwrap();
+        sw.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        cr.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"HTTP/1.0 200 OK\r\n\r\nhello");
+
+        tokio::time::timeout(Duration::from_secs(2), relay_handle)
+            .await
+            .expect("relay task must finish promptly after bidirectional EOF")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_half_close_timeout_prevents_hanging() {
+        let (client_end, relay_left) = tokio::io::duplex(1024);
+        let (relay_right, server_end) = tokio::io::duplex(1024);
+
+        let (_cr, mut cw) = tokio::io::split(client_end);
+        let (mut rl_r, mut rl_w) = tokio::io::split(relay_left);
+        let (mut rr_r, mut rr_w) = tokio::io::split(relay_right);
+        let (mut sr, _sw_keep_open) = tokio::io::split(server_end);
+
+        let relay_handle = tokio::spawn(async move {
+            relay_tcp_bidirectional(
+                &mut rl_r,
+                &mut rl_w,
+                &mut rr_r,
+                &mut rr_w,
+                Duration::from_millis(80),
+            )
+            .await;
+        });
+
+        cw.write_all(b"ping").await.unwrap();
+        cw.shutdown().await.unwrap();
+
+        let mut req = Vec::new();
+        sr.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"ping");
+
+        // _sw_keep_open never writes EOF; relay must exit cleanly after half-close timeout
+        tokio::time::timeout(Duration::from_secs(1), relay_handle)
+            .await
+            .expect("relay task must exit on half-close timeout instead of hanging")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_nat_bidirectional_refresh_prevents_eviction_and_gc_stops_idle_tasks() {
+        let manager = crate::utils::task_control::TaskGroupManager::new();
+        let (group, _guard) = manager.create_task().unwrap();
+        let nat_table: Mutex<HashMap<(SocketAddr, SocketAddr), UdpNatEntry>> =
+            Mutex::new(HashMap::new());
+
+        let src = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 50000));
+        let dst = SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 53));
+        let last_active_secs = Arc::new(AtomicU32::new(10));
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let pump = group.spawn_restartable(async move {
+            let _hold = drop_tx;
+            pending::<()>().await;
+        });
+        assert!(pump.is_running());
+
+        nat_table.lock().insert(
+            (src, dst),
+            UdpNatEntry {
+                session: None,
+                direct_sock: None,
+                last_active_secs: last_active_secs.clone(),
+                task: pump,
+            },
+        );
+
+        // Simulate inbound reply packet refreshing last_active_secs at t=110s
+        last_active_secs.store(110, Ordering::Relaxed);
+        let expired_at_150 = collect_expired_udp_nat(&nat_table, 150, UDP_NAT_IDLE_SECS);
+        assert!(
+            expired_at_150.is_empty(),
+            "active inbound-refreshed flow must not be evicted at 150s"
+        );
+        assert_eq!(nat_table.lock().len(), 1);
+
+        // Advance to t=230s (120s since t=110s reply) -> active GC evicts entry and stops task
+        let expired_at_230 = collect_expired_udp_nat(&nat_table, 230, UDP_NAT_IDLE_SECS);
+        assert_eq!(expired_at_230.len(), 1);
+        assert!(nat_table.lock().is_empty());
+        for task in expired_at_230 {
+            assert!(task.is_running());
+            task.stop().await;
+            assert!(!task.is_running());
+        }
+        drop_rx
+            .await
+            .expect_err("stopped pump task must drop captured resources");
+        group.stop();
+    }
 }

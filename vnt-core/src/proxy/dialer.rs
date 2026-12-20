@@ -6,12 +6,32 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use parking_lot::RwLock;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::utils::socket::{
     CONNECT_TIMEOUT, ResolvedInterface, bind_socket_to_interface, resolve_interface,
 };
+
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(45);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+fn configure_tcp_keepalive(socket: &Socket) {
+    if let Err(err) = socket.set_keepalive(true) {
+        log::debug!("failed to enable SO_KEEPALIVE on outbound socket: {err}");
+        return;
+    }
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    #[cfg(unix)]
+    let keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
+    if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+        log::debug!("failed to set TCP keepalive parameters: {err}");
+    }
+}
 
 /// Layer-0 保留地址判断：禁止任何出口/引导流量回环进入虚拟网或 FakeIP 空间。
 pub fn is_reserved_virtual_or_fake_ip(ip: IpAddr) -> bool {
@@ -270,6 +290,7 @@ impl OutboundDialer {
         self.bind_socket_bypass_tun(&socket, addr)?;
         socket.set_nonblocking(true)?;
         socket.set_tcp_nodelay(true)?;
+        configure_tcp_keepalive(&socket);
 
         match socket.connect(&addr.into()) {
             Ok(()) => {}
@@ -519,7 +540,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let dialer = OutboundDialer::default();
-        let _stream = dialer.connect_tcp_addr(addr).await.unwrap();
+        let stream = dialer.connect_tcp_addr(addr).await.unwrap();
+        let sock_ref = socket2::SockRef::from(&stream);
+        assert!(
+            sock_ref.keepalive().unwrap(),
+            "SO_KEEPALIVE must be enabled on dialed TCP stream"
+        );
     }
 
     #[test]

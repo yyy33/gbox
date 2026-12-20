@@ -125,7 +125,7 @@ impl UnifiedRouter {
                         return Some(PacketRouteTarget::ProxyStack);
                     }
                 }
-                RuleAction::Direct => {
+                RuleAction::Direct | RuleAction::Bypass => {
                     if !is_private_or_local_v4(dst) && outcome.is_layer0 {
                         return None;
                     }

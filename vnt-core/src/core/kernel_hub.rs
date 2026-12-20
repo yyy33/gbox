@@ -1029,13 +1029,50 @@ impl KernelHub {
         Ok(results)
     }
 
-    pub fn list_rules_json(&self) -> Value {
-        let (mode, default_act, items, providers) = self.rule_engine.snapshot();
+    pub async fn list_rules_json(&self) -> Value {
+        let profile = self.active_config.lock().await.proxy.active_profile.clone();
+        self.list_rules_json_for(&self.rule_engine, profile.as_deref())
+    }
+
+    pub fn list_rules_json_for(&self, engine: &RuleEngine, profile: Option<&str>) -> Value {
+        let (mode, default_act, items, providers) = engine.snapshot();
+        let mut bypass_rules_count = 0usize;
+        let mut has_uid_rules = false;
         let rule_list: Vec<Value> = items
             .iter()
             .map(|r| {
-                let (kind, value, action) = r.spec();
-                json!({ "type": kind, "value": value, "action": action })
+                let stage = if r.is_bypass() {
+                    bypass_rules_count += 1;
+                    "bypass"
+                } else {
+                    "normal"
+                };
+                let has_uid = r.has_uid_matcher();
+                if has_uid {
+                    has_uid_rules = true;
+                }
+                if r.is_multi_condition() {
+                    let conds: Vec<Value> = r
+                        .conditions_spec()
+                        .into_iter()
+                        .map(|(k, v)| json!({ "type": k, "value": v }))
+                        .collect();
+                    json!({
+                        "conditions": conds,
+                        "action": r.action.as_str(),
+                        "stage": stage,
+                        "has_uid": has_uid,
+                    })
+                } else {
+                    let (kind, value, action) = r.spec();
+                    json!({
+                        "type": kind,
+                        "value": value,
+                        "action": action,
+                        "stage": stage,
+                        "has_uid": has_uid,
+                    })
+                }
             })
             .collect();
         let prov_list: Vec<Value> = providers
@@ -1051,23 +1088,52 @@ impl KernelHub {
             })
             .collect();
         json!({
+            "profile": profile,
             "mode": format!("{mode:?}").to_ascii_lowercase(),
             "default_action": default_act.as_str(),
+            "has_uid_rules": has_uid_rules,
+            "bypass_rules_count": bypass_rules_count,
             "rules": rule_list,
             "providers": prov_list,
         })
     }
 
-    pub fn evaluate_rule(&self, dest: &str, port: u16) -> Value {
+    pub fn temporary_rule_engine_for(
+        &self,
+        proxy: &crate::context::config::KernelProxyConfig,
+    ) -> RuleEngine {
+        self.rule_engine.clone_with_rules(
+            proxy.rules_mode,
+            proxy.default_rule_action.clone(),
+            proxy.rules.clone(),
+        )
+    }
+
+    pub async fn evaluate_rule(&self, dest: &str, port: u16, uid: Option<u32>) -> Value {
+        let profile = self.active_config.lock().await.proxy.active_profile.clone();
+        self.evaluate_rule_for(&self.rule_engine, dest, port, uid, profile.as_deref())
+    }
+
+    pub fn evaluate_rule_for(
+        &self,
+        engine: &RuleEngine,
+        dest: &str,
+        port: u16,
+        uid: Option<u32>,
+        profile: Option<&str>,
+    ) -> Value {
         let outcome = if let Ok(ip) = dest.parse::<IpAddr>() {
-            self.rule_engine.evaluate(None, Some(ip), port)
+            engine.evaluate_with_uid(None, Some(ip), port, uid)
         } else {
-            self.rule_engine.evaluate(Some(dest), None, port)
+            engine.evaluate_with_uid(Some(dest), None, port, uid)
         };
         json!({
+            "profile": profile,
             "target": dest,
             "port": port,
+            "uid": uid,
             "action": outcome.action.as_str(),
+            "stage": outcome.stage.as_str(),
             "matched_rule": outcome.matched_rule,
             "layer0": outcome.is_layer0,
         })

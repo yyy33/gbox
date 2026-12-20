@@ -72,6 +72,9 @@ pub enum Command {
     },
     /// 规则列表、命中测试与 .grs 外置规则集更新（list / test / update）
     Rule {
+        /// 指定目标分流方案（仅查看/测试，不改变 active_profile）
+        #[arg(long = "profile", global = true, value_name = "NAME")]
+        profile: Option<String>,
         #[command(subcommand)]
         action: RuleCommand,
     },
@@ -132,12 +135,15 @@ pub enum SubCommand {
 pub enum RuleCommand {
     /// 查看当前生效规则模式、规则明细与已加载 .grs 规则库统计
     List,
-    /// 对域名或 IP 执行四级层序规则判定演练
+    /// 对域名或 IP 执行规则判定演练
     Test {
         #[arg(value_name = "HOST_OR_IP")]
         host_or_ip: String,
         #[arg(default_value_t = 443)]
         port: u16,
+        /// 可选进程 UID（用于演练 uid 规则命中）
+        #[arg(long = "uid", value_name = "UID")]
+        uid: Option<u32>,
     },
     /// 下载并编译全部或指定 [[rule_providers]] 为紧凑 .grs 缓存
     Update { name: Option<String> },
@@ -491,14 +497,66 @@ mod tests {
                 assert!(a.target.is_none());
                 match &a.command {
                     Some(Command::Rule {
-                        action: RuleCommand::Test { host_or_ip, port },
+                        profile,
+                        action:
+                            RuleCommand::Test {
+                                host_or_ip,
+                                port,
+                                uid,
+                            },
                     }) => {
+                        assert!(profile.is_none());
                         assert_eq!(host_or_ip, "example.com");
                         assert_eq!(*port, 443);
+                        assert!(uid.is_none());
                     }
                     other => panic!("unexpected command: {other:?}"),
                 }
             }),
+            (&["gbox", "rule", "--profile", "direct", "list"], |a| {
+                assert!(a.target.is_none());
+                match &a.command {
+                    Some(Command::Rule {
+                        profile,
+                        action: RuleCommand::List,
+                    }) => {
+                        assert_eq!(profile.as_deref(), Some("direct"));
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }),
+            (
+                &[
+                    "gbox",
+                    "rule",
+                    "--profile",
+                    "direct",
+                    "test",
+                    "example.com",
+                    "--uid",
+                    "1000",
+                ],
+                |a| {
+                    assert!(a.target.is_none());
+                    match &a.command {
+                        Some(Command::Rule {
+                            profile,
+                            action:
+                                RuleCommand::Test {
+                                    host_or_ip,
+                                    port,
+                                    uid,
+                                },
+                        }) => {
+                            assert_eq!(profile.as_deref(), Some("direct"));
+                            assert_eq!(host_or_ip, "example.com");
+                            assert_eq!(*port, 443);
+                            assert_eq!(*uid, Some(1000));
+                        }
+                        other => panic!("unexpected command: {other:?}"),
+                    }
+                },
+            ),
             (&["gbox", "dns", "resolve", "example.com", "HTTPS"], |a| {
                 assert!(matches!(
                     a.command,

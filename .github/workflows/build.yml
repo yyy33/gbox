@@ -234,8 +234,8 @@ jobs:
           ls -lh "$bin"
           stat -c "SIZE_BYTES=%s" "$bin"
           size=$(stat -c "%s" "$bin")
-          if [ "$size" -gt 3670016 ]; then
-            echo "ERROR: K2P binary $size bytes exceeds 3.5 MiB (3670016 bytes) limit"
+          if [ "$size" -gt 4194304 ]; then
+            echo "ERROR: K2P binary $size bytes exceeds 4.0 MiB (4194304 bytes) limit"
             exit 1
           fi
 

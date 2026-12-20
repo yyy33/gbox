@@ -449,16 +449,21 @@ async fn run_tcp_accept_loop(
                         TargetAddr::Domain(host, port) => dialer.connect_tcp_host(host, *port).await,
                         TargetAddr::Ip(sa) => dialer.connect_tcp_addr(*sa).await,
                     };
-                    if let Ok(out) = dial_res {
-                        let (mut out_r, mut out_w) = out.into_split();
-                        relay_tcp_bidirectional(
-                            &mut tun_read_prepended,
-                            &mut tun_write,
-                            &mut out_r,
-                            &mut out_w,
-                            TCP_HALF_CLOSE_TIMEOUT,
-                        )
-                        .await;
+                    match dial_res {
+                        Ok(out) => {
+                            let (mut out_r, mut out_w) = out.into_split();
+                            relay_tcp_bidirectional(
+                                &mut tun_read_prepended,
+                                &mut tun_write,
+                                &mut out_r,
+                                &mut out_w,
+                                TCP_HALF_CLOSE_TIMEOUT,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            log::debug!("direct/bypass TCP dial to {target_addr} failed: {err}");
+                        }
                     }
                 }
                 RuleAction::Target(ref target_name) => {

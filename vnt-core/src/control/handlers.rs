@@ -229,23 +229,31 @@ async fn handle_proxy_async_rpc(
             }
             Err(e) => e,
         },
-        "profile.list" => HandleOutcome::ok(state.hub.list_profiles_json().await),
-        "profile.use" => {
-            let name = match require_str(params, "name") {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
+        "profile.list" => {
+            if let Some(ref bridge) = state.bridge {
+                match bridge
+                    .read_disk_toml()
+                    .and_then(|raw| bridge.list_profiles_from_toml(&raw))
+                {
+                    Ok(val) => return HandleOutcome::ok(val),
+                    Err(e) => return err_400(e),
+                }
+            }
+            HandleOutcome::ok(state.hub.list_profiles_json().await)
+        }
+        "profile.use" | "profile.add" | "profile.remove" | "profile.reset" => {
+            let op = method.strip_prefix("profile.").unwrap_or("");
             let Some(ref bridge) = state.bridge else {
                 return HandleOutcome::err(
                     501,
-                    "当前宿主未注册 ConfigBridge，不支持远程 profile.use",
+                    format!("当前宿主未注册 ConfigBridge，不支持远程 {method}"),
                 );
             };
-            let updated_raw = match bridge
+            let (updated_raw, resp) = match bridge
                 .read_disk_toml()
-                .and_then(|raw| bridge.render_with_active_profile(&raw, name))
+                .and_then(|raw| bridge.apply_profile_mutation(&raw, op, params))
             {
-                Ok(s) => s,
+                Ok(v) => v,
                 Err(e) => return err_400(e),
             };
             let new_cfg = match bridge.validate_toml(&updated_raw) {
@@ -258,7 +266,7 @@ async fn handle_proxy_async_rpc(
             if let Err(e) = bridge.commit_toml_atomic(&updated_raw) {
                 return HandleOutcome::err(500, format!("{e:#}"));
             }
-            HandleOutcome::ok(json!({ "active_profile": name }))
+            HandleOutcome::ok(resp)
         }
         _ => HandleOutcome::err(404, format!("未知控制面方法: {method}")),
     }

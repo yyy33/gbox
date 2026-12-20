@@ -12,8 +12,8 @@ use vnt_core::identity::NodeKeypair;
 use vnt_core::proxy::dialer::build_simple_dns_query;
 
 use crate::config_file::{
-    render_toml_with_active_profile, resolve_local_control_endpoint, validate_toml_str,
-    write_toml_atomic,
+    list_profiles_from_toml, render_toml_with_profile_mutation, resolve_local_control_endpoint,
+    validate_toml_str, write_toml_atomic,
 };
 
 /// 宿主配置桥接实现：向 `vnt-core` 控制面暴露配置文件原子落盘、校验与 Profile 切换能力。
@@ -47,8 +47,17 @@ impl ControlConfigBridge for GboxControlConfigBridge {
         write_toml_atomic(&self.conf_path, raw_toml)
     }
 
-    fn render_with_active_profile(&self, raw_toml: &str, profile: &str) -> anyhow::Result<String> {
-        render_toml_with_active_profile(raw_toml, profile)
+    fn list_profiles_from_toml(&self, raw_toml: &str) -> anyhow::Result<Value> {
+        list_profiles_from_toml(raw_toml)
+    }
+
+    fn apply_profile_mutation(
+        &self,
+        raw_toml: &str,
+        op: &str,
+        params: &Value,
+    ) -> anyhow::Result<(String, Value)> {
+        render_toml_with_profile_mutation(raw_toml, op, params)
     }
 
     fn config_path_display(&self) -> String {

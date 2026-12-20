@@ -703,8 +703,8 @@ impl Default for KernelProxyConfig {
             groups: Vec::new(),
             subscriptions: Vec::new(),
             rule_providers: Vec::new(),
-            rules_mode: Default::default(),
-            default_rule_action: Default::default(),
+            rules_mode: crate::rules::RulesMode::Provider,
+            default_rule_action: crate::rules::RuleAction::Direct,
             rules: Vec::new(),
         }
     }

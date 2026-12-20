@@ -5,8 +5,9 @@ use anyhow::{Context, anyhow, bail};
 
 use crate::cli::{DnsCommand, GroupCommand, NodeCommand, ProfileCommand, RuleCommand, SubCommand};
 use crate::config_file::{
-    NodeSection, SubscriptionSection, load_editable_file_config, load_file_with_overrides,
-    resolve_and_validate, resolve_config_path, save_editable_file_config,
+    NodeSection, SubscriptionSection, apply_profile_mutation_to_config, list_profiles_value,
+    load_editable_file_config, load_file_with_overrides, resolve_and_validate, resolve_config_path,
+    save_editable_file_config,
 };
 use vnt_core::dns::direct::DirectDnsResolver;
 use vnt_core::dns::fakeip::FakeIpPool;
@@ -931,6 +932,97 @@ fn print_rule_list(val: &serde_json::Value, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn print_profile_list(val: &serde_json::Value, json: bool) -> anyhow::Result<()> {
+    if json {
+        crate::control_cmd::print_json(val)?;
+        return Ok(());
+    }
+    let Some(list) = val["profiles"].as_array() else {
+        println!(
+            "active_profile = {}",
+            val["active_profile"].as_str().unwrap_or("-")
+        );
+        return Ok(());
+    };
+    if list.is_empty() {
+        println!(
+            "(暂无 [[profiles]]，active_profile = {})",
+            val["active_profile"].as_str().unwrap_or("-")
+        );
+        return Ok(());
+    }
+    for p in list {
+        let marker = if p["active"].as_bool() == Some(true) {
+            "*"
+        } else {
+            " "
+        };
+        let rules_info = if p["inherits_global_rules"].as_bool() == Some(true) {
+            format!("rules=global({})", p["rules_count"].as_u64().unwrap_or(0))
+        } else {
+            format!("rules={}", p["rules_count"].as_u64().unwrap_or(0))
+        };
+        println!(
+            "{} {} ({rules_info})",
+            marker,
+            p["name"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn run_profile_mutation(
+    op: &str,
+    params: serde_json::Value,
+    target: Option<&str>,
+    cli_conf: Option<&Path>,
+    overrides: &[String],
+    json: bool,
+) -> anyhow::Result<()> {
+    let method = format!("profile.{op}");
+    let (resp, via_rpc) = if let Some(val) =
+        crate::control_cmd::try_daemon_rpc(target, cli_conf, overrides, &method, params.clone())?
+    {
+        (val, true)
+    } else {
+        let conf_path = resolve_config_path(cli_conf)?;
+        let mut doc = load_editable_file_config(&conf_path)?;
+        let val = apply_profile_mutation_to_config(&mut doc, op, &params)?;
+        save_editable_file_config(&conf_path, &doc)?;
+        (val, false)
+    };
+    if json {
+        return crate::control_cmd::print_json(&resp);
+    }
+    let suffix = if via_rpc {
+        " (applied & committed)"
+    } else {
+        ""
+    };
+    match op {
+        "use" => println!(
+            "active_profile = {}{suffix}",
+            resp["active_profile"].as_str().unwrap_or("-")
+        ),
+        "add" => println!(
+            "added profile '{}' (template={}{suffix})",
+            resp["added"].as_str().unwrap_or("-"),
+            resp["template"].as_str().unwrap_or("default"),
+        ),
+        "remove" => println!(
+            "removed profile '{}' (active_profile = {}{suffix})",
+            resp["removed"].as_str().unwrap_or("-"),
+            resp["active_profile"].as_str().unwrap_or("-"),
+        ),
+        "reset" => println!(
+            "reset default profiles (active_profile = {}{suffix})",
+            resp["active_profile"].as_str().unwrap_or("-"),
+        ),
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn handle_profile(
     action: ProfileCommand,
     target: Option<&str>,
@@ -940,93 +1032,50 @@ pub fn handle_profile(
 ) -> anyhow::Result<()> {
     match action {
         ProfileCommand::List => {
-            if target.is_some() {
-                let val = crate::control_cmd::rpc_call(
-                    target,
-                    cli_conf,
-                    overrides,
-                    "profile.list",
-                    serde_json::json!({}),
-                )?;
-                if json {
-                    crate::control_cmd::print_json(&val)?;
-                } else {
-                    println!(
-                        "active_profile = {}",
-                        val["active_profile"].as_str().unwrap_or("-")
-                    );
-                }
-                return Ok(());
-            }
-            let conf_path = resolve_config_path(cli_conf)?;
-            let (file_cfg, _) = load_file_with_overrides(&conf_path, overrides)?;
-            let list: Vec<_> = file_cfg
-                .profiles
-                .iter()
-                .map(|p| {
-                    serde_json::json!({
-                        "name": p.name,
-                        "active": file_cfg.active_profile.as_deref() == Some(&p.name),
-                        "rules_mode": p.rules_mode.as_deref().unwrap_or("builtin"),
-                        "default_group": p.default_group.as_deref().unwrap_or("PROXY"),
-                    })
-                })
-                .collect();
-            if json {
-                crate::control_cmd::print_json(&serde_json::Value::Array(list))?;
-            } else if list.is_empty() {
-                println!(
-                    "(暂无 [[profiles]]，active_profile = {:?})",
-                    file_cfg.active_profile
-                );
-            } else {
-                for p in &list {
-                    let marker = if p["active"].as_bool() == Some(true) {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    println!(
-                        "{} {} (rules_mode={}, default_group={})",
-                        marker,
-                        p["name"].as_str().unwrap_or(""),
-                        p["rules_mode"].as_str().unwrap_or("builtin"),
-                        p["default_group"].as_str().unwrap_or("PROXY"),
-                    );
-                }
-            }
-            Ok(())
-        }
-        ProfileCommand::Use { name } => {
             if let Some(val) = crate::control_cmd::try_daemon_rpc(
                 target,
                 cli_conf,
                 overrides,
-                "profile.use",
-                serde_json::json!({ "name": name }),
+                "profile.list",
+                serde_json::json!({}),
             )? {
-                if json {
-                    crate::control_cmd::print_json(&val)?;
-                } else {
-                    println!("active_profile = {name} (applied & committed)");
-                }
-                return Ok(());
+                return print_profile_list(&val, json);
             }
             let conf_path = resolve_config_path(cli_conf)?;
-            let mut doc = load_editable_file_config(&conf_path)?;
-            if !doc.profiles.iter().any(|p| p.name == name) {
-                bail!("配置文件中未找到 [[profiles]] '{name}'");
-            }
-            doc.active_profile = Some(name.clone());
-            save_editable_file_config(&conf_path, &doc)?;
-            if json {
-                crate::control_cmd::print_json(&serde_json::json!({
-                        "active_profile": name,
-                }))?;
-            } else {
-                println!("active_profile = {name}");
-            }
-            Ok(())
+            let (file_cfg, _) = load_file_with_overrides(&conf_path, overrides)?;
+            print_profile_list(&list_profiles_value(&file_cfg), json)
         }
+        ProfileCommand::Use { name } => run_profile_mutation(
+            "use",
+            serde_json::json!({ "name": name }),
+            target,
+            cli_conf,
+            overrides,
+            json,
+        ),
+        ProfileCommand::Add { name, template } => run_profile_mutation(
+            "add",
+            serde_json::json!({ "name": name, "template": template.as_str() }),
+            target,
+            cli_conf,
+            overrides,
+            json,
+        ),
+        ProfileCommand::Remove { name } => run_profile_mutation(
+            "remove",
+            serde_json::json!({ "name": name }),
+            target,
+            cli_conf,
+            overrides,
+            json,
+        ),
+        ProfileCommand::Reset => run_profile_mutation(
+            "reset",
+            serde_json::json!({}),
+            target,
+            cli_conf,
+            overrides,
+            json,
+        ),
     }
 }

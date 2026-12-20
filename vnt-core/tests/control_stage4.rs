@@ -233,8 +233,41 @@ impl ControlConfigBridge for MockDiskBridge {
         Ok(())
     }
 
-    fn render_with_active_profile(&self, raw_toml: &str, profile: &str) -> anyhow::Result<String> {
-        Ok(format!("{raw_toml}\n# active_profile={profile}\n"))
+    fn list_profiles_from_toml(&self, raw_toml: &str) -> anyhow::Result<Value> {
+        Ok(json!({
+            "active_profile": raw_toml
+                .lines()
+                .find_map(|l| l.strip_prefix("active_profile = "))
+                .unwrap_or("default"),
+            "profiles": [
+                { "name": "default", "active": true, "rules_count": 2, "inherits_global_rules": false }
+            ],
+        }))
+    }
+
+    fn apply_profile_mutation(
+        &self,
+        raw_toml: &str,
+        op: &str,
+        params: &Value,
+    ) -> anyhow::Result<(String, Value)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let updated = format!("{raw_toml}\n# profile.{op}={name}\n");
+        let resp = match op {
+            "use" => json!({ "active_profile": name }),
+            "add" => {
+                json!({ "added": name, "template": params["template"].as_str().unwrap_or("default") })
+            }
+            "remove" => json!({ "removed": name, "active_profile": "default" }),
+            "reset" => {
+                json!({ "reset": ["default", "direct", "global"], "active_profile": "default" })
+            }
+            other => anyhow::bail!("unexpected profile op: {other}"),
+        };
+        Ok((updated, resp))
     }
 
     fn config_path_display(&self) -> String {
@@ -572,6 +605,43 @@ async fn control_server_loopback_e2e_auth_push_confirm_rollback_and_auto_rollbac
     let _: Value = ControlClient::call(ctrl_addr, &self_kp, "daemon.log", json!({ "limit": 10 }))
         .await
         .unwrap();
+
+    // 7b. profile.list / add / use / remove / reset RPC 闭环
+    let prof_list = ControlClient::call(ctrl_addr, &admin_kp, "profile.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(prof_list["profiles"].as_array().unwrap().len(), 1);
+    let prof_add = ControlClient::call(
+        ctrl_addr,
+        &admin_kp,
+        "profile.add",
+        json!({ "name": "work", "template": "blank" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prof_add["added"], "work");
+    let prof_use = ControlClient::call(
+        ctrl_addr,
+        &admin_kp,
+        "profile.use",
+        json!({ "name": "work" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prof_use["active_profile"], "work");
+    let prof_rm = ControlClient::call(
+        ctrl_addr,
+        &admin_kp,
+        "profile.remove",
+        json!({ "name": "work" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prof_rm["removed"], "work");
+    let prof_reset = ControlClient::call(ctrl_addr, &admin_kp, "profile.reset", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(prof_reset["active_profile"], "default");
 
     // 8. ISS-008：验证在线网络修改 device.name / capabilities / subnet.export 原地热更新零停网重建且秒级回执
     let live_initial = "device_name = live-init\nrollback_timeout_sec = 30\nlive_active = true\nlive_offer = l3_mesh\nlive_accept = all\nlive_export =\n";

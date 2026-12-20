@@ -95,8 +95,15 @@ pub trait ControlConfigBridge: Send + Sync {
     fn read_disk_toml(&self) -> anyhow::Result<String>;
     /// 仅在收到 `config confirm` 后将配置原子落盘（同目录临时文件 + rename）。
     fn commit_toml_atomic(&self, raw_toml: &str) -> anyhow::Result<()>;
-    /// 在既有的 `gbox.toml` 原文中更新 `active_profile` 字段（由宿主 `toml` 引擎完成，不重复引入依赖）。
-    fn render_with_active_profile(&self, raw_toml: &str, profile: &str) -> anyhow::Result<String>;
+    /// 从 `gbox.toml` 原文读取完整分流方案列表（由宿主 `toml` 引擎完成）。
+    fn list_profiles_from_toml(&self, raw_toml: &str) -> anyhow::Result<serde_json::Value>;
+    /// 在既有的 `gbox.toml` 原文中执行分流方案变更（use / add / remove / reset）。
+    fn apply_profile_mutation(
+        &self,
+        raw_toml: &str,
+        op: &str,
+        params: &serde_json::Value,
+    ) -> anyhow::Result<(String, serde_json::Value)>;
     /// 读取配置路径显示名。
     fn config_path_display(&self) -> String;
 }

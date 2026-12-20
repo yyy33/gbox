@@ -239,22 +239,91 @@ pub struct RuleProviderSection {
     pub interval_sec: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSection {
     #[serde(rename = "type")]
     pub rule_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub action: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileSection {
     pub name: String,
-    pub rules_mode: Option<String>,
-    pub default_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<RuleSection>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfilePreset {
+    Blank,
+    Default,
+    Direct,
+    Global,
+}
+
+impl ProfilePreset {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "blank" => Ok(Self::Blank),
+            "default" | "" => Ok(Self::Default),
+            "direct" => Ok(Self::Direct),
+            "global" => Ok(Self::Global),
+            other => bail!("未知分流方案模板: {other}（支持 blank / default / direct / global）"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blank => "blank",
+            Self::Default => "default",
+            Self::Direct => "direct",
+            Self::Global => "global",
+        }
+    }
+}
+
+pub fn preset_profile(name: impl Into<String>, preset: ProfilePreset) -> ProfileSection {
+    let rules = match preset {
+        ProfilePreset::Blank => Vec::new(),
+        ProfilePreset::Default => vec![
+            RuleSection {
+                rule_type: "rule-set".to_string(),
+                value: Some("builtin:cn-core".to_string()),
+                action: "DIRECT".to_string(),
+            },
+            RuleSection {
+                rule_type: "match".to_string(),
+                value: None,
+                action: "PROXY".to_string(),
+            },
+        ],
+        ProfilePreset::Direct => vec![RuleSection {
+            rule_type: "match".to_string(),
+            value: None,
+            action: "DIRECT".to_string(),
+        }],
+        ProfilePreset::Global => vec![RuleSection {
+            rule_type: "match".to_string(),
+            value: None,
+            action: "PROXY".to_string(),
+        }],
+    };
+    ProfileSection {
+        name: name.into(),
+        rules: Some(rules),
+    }
+}
+
+pub fn default_preset_profiles() -> Vec<ProfileSection> {
+    vec![
+        preset_profile("default", ProfilePreset::Default),
+        preset_profile("direct", ProfilePreset::Direct),
+        preset_profile("global", ProfilePreset::Global),
+    ]
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -696,27 +765,33 @@ fn build_kernel_proxy_config(
         })
         .collect();
 
-    let mut rules_mode = RulesMode::Builtin;
-    let mut default_rule_action = RuleAction::Target("PROXY".to_string());
-    let mut rules_src = &file.rules;
-
-    if let Some(ref active) = file.active_profile {
-        let profile = file
-            .profiles
-            .iter()
-            .find(|p| p.name == *active)
-            .ok_or_else(|| anyhow!("active_profile '{active}' 在 [[profiles]] 中不存在"))?;
-        if let Some(ref rm) = profile.rules_mode {
-            rules_mode = RulesMode::parse(rm)?;
+    if file.profiles.is_empty() {
+        bail!("[[profiles]] 不能为空，至少需要保留 1 个分流方案");
+    }
+    let mut seen_profiles = HashSet::new();
+    for p in &file.profiles {
+        let pname = p.name.trim();
+        if pname.is_empty() {
+            bail!("[[profiles]].name 不能为空");
         }
-        if let Some(ref dg) = profile.default_group {
-            default_rule_action = RuleAction::parse(dg);
-        }
-        if let Some(ref prules) = profile.rules {
-            rules_src = prules;
+        if !seen_profiles.insert(pname) {
+            bail!("duplicate profile name '{pname}' in [[profiles]]");
         }
     }
 
+    let active_profile_name = match file.active_profile.as_deref() {
+        Some(active) => active.to_string(),
+        None => file.profiles[0].name.clone(),
+    };
+    let profile = file
+        .profiles
+        .iter()
+        .find(|p| p.name == active_profile_name)
+        .ok_or_else(|| {
+            anyhow!("active_profile '{active_profile_name}' 在 [[profiles]] 中不存在")
+        })?;
+
+    let rules_src = profile.rules.as_deref().unwrap_or(&file.rules);
     let mut parsed_rules = Vec::with_capacity(rules_src.len());
     for r in rules_src {
         parsed_rules.push(RuleItem::from_config(
@@ -725,6 +800,10 @@ fn build_kernel_proxy_config(
             &r.action,
         )?);
     }
+
+    // 统一采用 Provider 模式 + 隐式 DIRECT 兜底，流量去向 100% 由规则列表决定
+    let rules_mode = RulesMode::Provider;
+    let default_rule_action = RuleAction::Direct;
 
     let mut dns_direct = DirectDnsConfig::default();
     if let Some(ref u) = file.dns.direct.upstreams {
@@ -783,12 +862,11 @@ fn build_kernel_proxy_config(
     let proxy_enabled = !nodes.is_empty()
         || !file.subscriptions.is_empty()
         || !groups.is_empty()
-        || !parsed_rules.is_empty()
-        || file.active_profile.is_some();
+        || !file.rules.is_empty();
 
     Ok(KernelProxyConfig {
         proxy_enabled,
-        active_profile: file.active_profile.clone(),
+        active_profile: Some(active_profile_name),
         cache_dir: Some(paths::default_cache_dir()?),
         dns_hijack_tun_53: file.dns.hijack_tun_53.unwrap_or(true),
         dns_direct,
@@ -1314,6 +1392,8 @@ pub fn default_template_toml() -> String {
 # - 创建/加入网络请使用：gbox net create <name> 或 gbox net join <uri>
 # ==========================================================
 
+active_profile = "default"
+
 [device]
 # name = "my-node"                # 默认取系统 hostname
 # id = ""                         # 可选设备去重 ID
@@ -1340,6 +1420,25 @@ mtu = {mtu}
 
 [dns]
 listen = "{dns_listen}"
+
+[[profiles]]
+name = "default"
+rules = [
+    {{ type = "rule-set", value = "builtin:cn-core", action = "DIRECT" }},
+    {{ type = "match", action = "PROXY" }},
+]
+
+[[profiles]]
+name = "direct"
+rules = [
+    {{ type = "match", action = "DIRECT" }},
+]
+
+[[profiles]]
+name = "global"
+rules = [
+    {{ type = "match", action = "PROXY" }},
+]
 
 # 使用 `gbox net create <name>` 或 `gbox net join <uri>` 自动写入 [[networks]]，
 # 也可参考下方结构手动配置：
@@ -1383,6 +1482,7 @@ listen = "{dns_listen}"
 /// 生成供 `net create` / `net join` 新建配置文件使用的最小骨架（不含空子表噪音）。
 fn minimal_base_file_config() -> GboxFileConfig {
     GboxFileConfig {
+        active_profile: Some("default".to_string()),
         device: DeviceSection {
             log_level: Some(LogLevel::Info),
             ..DeviceSection::default()
@@ -1397,6 +1497,7 @@ fn minimal_base_file_config() -> GboxFileConfig {
             listen: Some(DEFAULT_DNS_LISTEN.to_string()),
             ..DnsSection::default()
         },
+        profiles: default_preset_profiles(),
         ..GboxFileConfig::default()
     }
 }
@@ -1450,15 +1551,145 @@ pub fn write_toml_atomic(conf_path: &Path, raw_toml: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// 在 TOML 原文中更新 `active_profile`（验证目标 profile 存在并以标准结构重新渲染）。
-pub fn render_toml_with_active_profile(raw_toml: &str, profile: &str) -> anyhow::Result<String> {
+pub fn list_profiles_value(cfg: &GboxFileConfig) -> serde_json::Value {
+    let active = cfg
+        .active_profile
+        .as_deref()
+        .or_else(|| cfg.profiles.first().map(|p| p.name.as_str()));
+    let profiles: Vec<serde_json::Value> = cfg
+        .profiles
+        .iter()
+        .map(|p| {
+            let inherits_global = p.rules.is_none();
+            let rules_count = p.rules.as_ref().map_or(cfg.rules.len(), Vec::len);
+            serde_json::json!({
+                "name": p.name,
+                "active": active == Some(p.name.as_str()),
+                "rules_count": rules_count,
+                "inherits_global_rules": inherits_global,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "active_profile": active,
+        "profiles": profiles,
+    })
+}
+
+pub fn list_profiles_from_toml(raw_toml: &str) -> anyhow::Result<serde_json::Value> {
+    let val: toml::Value = toml::from_str(raw_toml)?;
+    let cfg: GboxFileConfig = val.try_into()?;
+    Ok(list_profiles_value(&cfg))
+}
+
+pub fn apply_profile_mutation_to_config(
+    cfg: &mut GboxFileConfig,
+    op: &str,
+    params: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    match op {
+        "use" => {
+            let name = params
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("缺少参数 'name'"))?;
+            if !cfg.profiles.iter().any(|p| p.name == name) {
+                bail!("[[profiles]] 中不存在名为 '{name}' 的分流方案");
+            }
+            cfg.active_profile = Some(name.to_string());
+            Ok(serde_json::json!({ "active_profile": name }))
+        }
+        "add" => {
+            let name = params
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("缺少参数 'name'"))?;
+            if cfg.profiles.iter().any(|p| p.name == name) {
+                bail!("分流方案 '{name}' 已存在");
+            }
+            let template_raw = params
+                .get("template")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("default");
+            let preset = ProfilePreset::parse(template_raw)?;
+            cfg.profiles.push(preset_profile(name, preset));
+            if cfg.active_profile.is_none() {
+                cfg.active_profile = Some(cfg.profiles[0].name.clone());
+            }
+            Ok(serde_json::json!({
+                "added": name,
+                "template": preset.as_str(),
+                "active_profile": cfg.active_profile,
+            }))
+        }
+        "remove" => {
+            let name = params
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("缺少参数 'name'"))?;
+            let Some(pos) = cfg.profiles.iter().position(|p| p.name == name) else {
+                bail!("[[profiles]] 中不存在名为 '{name}' 的分流方案");
+            };
+            if cfg.profiles.len() <= 1 {
+                bail!("至少需要保留 1 个分流方案，不能删除最后一个方案 '{name}'");
+            }
+            cfg.profiles.remove(pos);
+            let active_missing = cfg
+                .active_profile
+                .as_deref()
+                .is_none_or(|a| !cfg.profiles.iter().any(|p| p.name == a));
+            if active_missing {
+                cfg.active_profile = Some(cfg.profiles[0].name.clone());
+            }
+            Ok(serde_json::json!({
+                "removed": name,
+                "active_profile": cfg.active_profile,
+            }))
+        }
+        "reset" => {
+            let custom: Vec<ProfileSection> = cfg
+                .profiles
+                .iter()
+                .filter(|p| !matches!(p.name.as_str(), "default" | "direct" | "global"))
+                .cloned()
+                .collect();
+            let preserved_custom: Vec<String> = custom.iter().map(|p| p.name.clone()).collect();
+            let mut next = default_preset_profiles();
+            next.extend(custom);
+            cfg.profiles = next;
+            let active_missing = cfg
+                .active_profile
+                .as_deref()
+                .is_none_or(|a| !cfg.profiles.iter().any(|p| p.name == a));
+            if active_missing {
+                cfg.active_profile = Some("default".to_string());
+            }
+            Ok(serde_json::json!({
+                "reset": ["default", "direct", "global"],
+                "preserved_custom": preserved_custom,
+                "active_profile": cfg.active_profile,
+            }))
+        }
+        other => bail!("未知 profile 操作: {other}"),
+    }
+}
+
+/// 在 TOML 原文中执行分流方案变更（use / add / remove / reset）并返回重新渲染的 TOML 与响应 JSON。
+pub fn render_toml_with_profile_mutation(
+    raw_toml: &str,
+    op: &str,
+    params: &serde_json::Value,
+) -> anyhow::Result<(String, serde_json::Value)> {
     let val: toml::Value = toml::from_str(raw_toml)?;
     let mut cfg: GboxFileConfig = val.try_into()?;
-    if !cfg.profiles.iter().any(|p| p.name == profile) {
-        bail!("[[profiles]] 中不存在名为 '{profile}' 的配置档");
-    }
-    cfg.active_profile = Some(profile.to_string());
-    Ok(toml::to_string_pretty(&cfg)?)
+    let resp = apply_profile_mutation_to_config(&mut cfg, op, params)?;
+    Ok((toml::to_string_pretty(&cfg)?, resp))
 }
 
 /// 解析本地控制接口监听地址、配置中 `dns_listen` 与本地 `node.key` 路径（冷启动或无 `gbox.toml` 时自动退化为默认端口）。
@@ -1596,6 +1827,10 @@ mod tests {
         assert_eq!(parsed.tun.mtu, Some(1380));
         assert_eq!(parsed.dns.listen.as_deref(), Some("127.0.0.1:53530"));
         assert_eq!(parsed.device.log_level, Some(LogLevel::Info));
+        assert_eq!(parsed.active_profile.as_deref(), Some("default"));
+        assert_eq!(parsed.profiles.len(), 3);
+        let names: Vec<&str> = parsed.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["default", "direct", "global"]);
     }
 
     #[test]
@@ -1702,6 +1937,10 @@ auto_sync = true
 [networks.dns]
 private_suffixes = ["home.lan"]
 lan_hosts = { NAS = "192.168.1.50" }
+
+[[profiles]]
+name = "default"
+rules = [{ type = "match", action = "DIRECT" }]
 "#;
         std::fs::write(&conf_path, original_toml).unwrap();
 
@@ -1864,8 +2103,6 @@ action = "DIRECT"
 
 [[profiles]]
 name = "rule"
-rules_mode = "builtin"
-default_group = "PROXY"
 "#;
         std::fs::write(&conf_path, toml_body).unwrap();
         let (file_cfg, conf_dir) = load_file_with_overrides(&conf_path, &[]).unwrap();
@@ -1874,6 +2111,22 @@ default_group = "PROXY"
         assert_eq!(resolved.kernel_config.proxy.nodes.len(), 1);
         assert_eq!(resolved.kernel_config.proxy.groups.len(), 1);
         assert_eq!(resolved.kernel_config.proxy.subscriptions.len(), 1);
+        assert_eq!(resolved.kernel_config.proxy.rules.len(), 1);
+        assert_eq!(
+            resolved.kernel_config.proxy.default_rule_action,
+            RuleAction::Direct
+        );
+
+        // 旧字段 rules_mode / default_group 必须被 deny_unknown_fields 拒绝
+        for bad_profile in [
+            "[[profiles]]\nname = \"rule\"\nrules_mode = \"builtin\"\n",
+            "[[profiles]]\nname = \"rule\"\ndefault_group = \"PROXY\"\n",
+        ] {
+            assert!(
+                toml::from_str::<GboxFileConfig>(bad_profile).is_err(),
+                "must reject legacy profile field: {bad_profile}"
+            );
+        }
 
         // deny_unknown_fields on Stage 3 section
         let bad_conf = temp.join("bad.toml");
@@ -1938,6 +2191,13 @@ rollback_timeout_sec = 30
 name = "lab"
 enabled = false
 invite = "{invite_uri}"
+
+[[profiles]]
+name = "default"
+rules = [
+    {{ type = "rule-set", value = "builtin:cn-core", action = "DIRECT" }},
+    {{ type = "match", action = "PROXY" }},
+]
 "#,
             admin1.public_id().to_b64()
         );
@@ -1993,5 +2253,210 @@ invite = "{invite_uri}"
         }
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn profiles_empty_rejected_and_implicit_direct_without_match_rule() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-topic-c-implicit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+
+        let net_root = NetworkRootFile::generate("home", None).unwrap();
+        let inv = net_root.to_invite(vec![]).unwrap().to_uri().unwrap();
+
+        // profiles 为空必须校验失败
+        let empty_profiles = format!(
+            r#"
+[[networks]]
+name = "home"
+invite = "{inv}"
+"#
+        );
+        let err = validate_toml_str(&empty_profiles, &conf_path, &temp, false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("profiles"),
+            "unexpected error: {err:#}"
+        );
+
+        // 纯 L3 冷启动预设（含 match -> PROXY 但无 node_groups/nodes）校验通过且不拉起 ProxyStack
+        let pure_l3 = format!(
+            r#"
+active_profile = "default"
+
+[[networks]]
+name = "home"
+invite = "{inv}"
+
+[[profiles]]
+name = "default"
+rules = [
+    {{ type = "rule-set", value = "builtin:cn-core", action = "DIRECT" }},
+    {{ type = "match", action = "PROXY" }},
+]
+"#
+        );
+        let l3_resolved = validate_toml_str(&pure_l3, &conf_path, &temp, false).unwrap();
+        assert!(!l3_resolved.kernel_config.proxy.proxy_enabled);
+
+        // 无命中且无末尾 match 规则时，内核必须隐式放行 DIRECT（即使命中海外域名/IP）
+        let no_match_toml = r#"
+active_profile = "custom"
+
+[[nodes]]
+name = "hk1"
+type = "ss"
+server = "1.2.3.4"
+port = 8388
+cipher = "2022-blake3-aes-128-gcm"
+password = "aaaaaaaaaaaaaaaaaaaaaa=="
+
+[[profiles]]
+name = "custom"
+rules = [
+    { type = "domain", value = "only-proxy.example", action = "PROXY" },
+]
+"#;
+        let resolved = validate_toml_str(no_match_toml, &conf_path, &temp, false).unwrap();
+        let p = &resolved.kernel_config.proxy;
+        assert!(p.proxy_enabled);
+        let engine = vnt_core::rules::RuleEngine::new(
+            p.rules_mode,
+            p.default_rule_action.clone(),
+            p.rules.clone(),
+        );
+        assert_eq!(
+            engine
+                .evaluate(Some("only-proxy.example"), None, 443)
+                .action,
+            RuleAction::Target("PROXY".to_string())
+        );
+        assert_eq!(
+            engine.evaluate(Some("www.google.com"), None, 443).action,
+            RuleAction::Direct
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    None,
+                    Some(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+                    443
+                )
+                .action,
+            RuleAction::Direct
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn profile_add_remove_reset_treat_all_profiles_equally() {
+        let mut cfg = minimal_base_file_config();
+        assert_eq!(cfg.profiles.len(), 3);
+        assert_eq!(cfg.active_profile.as_deref(), Some("default"));
+
+        // add 4 种模板
+        for (name, tpl, expected_len) in [
+            ("p-blank", "blank", 0usize),
+            ("p-default", "default", 2usize),
+            ("p-direct", "direct", 1usize),
+            ("p-global", "global", 1usize),
+        ] {
+            let res = apply_profile_mutation_to_config(
+                &mut cfg,
+                "add",
+                &serde_json::json!({ "name": name, "template": tpl }),
+            )
+            .unwrap();
+            assert_eq!(res["added"], name);
+            assert_eq!(res["template"], tpl);
+            let added = cfg.profiles.iter().find(|p| p.name == name).unwrap();
+            assert_eq!(added.rules.as_ref().unwrap().len(), expected_len);
+        }
+        // 重名拒绝
+        assert!(
+            apply_profile_mutation_to_config(
+                &mut cfg,
+                "add",
+                &serde_json::json!({ "name": "p-blank", "template": "blank" })
+            )
+            .is_err()
+        );
+
+        // 可修改并删除 default / direct / global；删掉当前激活 default 后自动切换为剩余首个
+        let rm_def = apply_profile_mutation_to_config(
+            &mut cfg,
+            "remove",
+            &serde_json::json!({ "name": "default" }),
+        )
+        .unwrap();
+        assert_eq!(rm_def["removed"], "default");
+        assert_eq!(rm_def["active_profile"], "direct");
+        assert_eq!(cfg.active_profile.as_deref(), Some("direct"));
+
+        apply_profile_mutation_to_config(
+            &mut cfg,
+            "remove",
+            &serde_json::json!({ "name": "direct" }),
+        )
+        .unwrap();
+        apply_profile_mutation_to_config(
+            &mut cfg,
+            "remove",
+            &serde_json::json!({ "name": "global" }),
+        )
+        .unwrap();
+        assert_eq!(cfg.active_profile.as_deref(), Some("p-blank"));
+
+        // 依次删至只剩 1 个，最后一个必须被拦截
+        for name in ["p-default", "p-direct", "p-global"] {
+            apply_profile_mutation_to_config(
+                &mut cfg,
+                "remove",
+                &serde_json::json!({ "name": name }),
+            )
+            .unwrap();
+        }
+        assert_eq!(cfg.profiles.len(), 1);
+        assert!(
+            apply_profile_mutation_to_config(
+                &mut cfg,
+                "remove",
+                &serde_json::json!({ "name": "p-blank" })
+            )
+            .is_err()
+        );
+
+        // reset 恢复 default/direct/global 3 个预设并保留自定义 p-blank（及原激活状态）
+        let reset_res =
+            apply_profile_mutation_to_config(&mut cfg, "reset", &serde_json::json!({})).unwrap();
+        assert_eq!(
+            reset_res["reset"],
+            serde_json::json!(["default", "direct", "global"])
+        );
+        assert_eq!(
+            reset_res["preserved_custom"],
+            serde_json::json!(["p-blank"])
+        );
+        assert_eq!(cfg.active_profile.as_deref(), Some("p-blank"));
+        let names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["default", "direct", "global", "p-blank"]);
+
+        // rendered TOML 严格满足 deny_unknown_fields 且可重解析
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let (rerendered, _) = render_toml_with_profile_mutation(
+            &raw,
+            "use",
+            &serde_json::json!({ "name": "global" }),
+        )
+        .unwrap();
+        let listed = list_profiles_from_toml(&rerendered).unwrap();
+        assert_eq!(listed["active_profile"], "global");
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 4);
     }
 }

@@ -80,7 +80,7 @@ pub enum Command {
         #[command(subcommand)]
         action: DnsCommand,
     },
-    /// 场景分流预设管理与切换（list / use）
+    /// 分流方案管理与切换（list / use / add / remove / reset）
     Profile {
         #[command(subcommand)]
         action: ProfileCommand,
@@ -157,12 +157,41 @@ pub enum DnsCommand {
     Flush,
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileTemplate {
+    Blank,
+    Default,
+    Direct,
+    Global,
+}
+
+impl ProfileTemplate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blank => "blank",
+            Self::Default => "default",
+            Self::Direct => "direct",
+            Self::Global => "global",
+        }
+    }
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum ProfileCommand {
-    /// 列出所有配置预设及当前 active_profile
+    /// 列出所有分流方案及当前 active_profile
     List,
     /// 切换 active_profile（写入 gbox.toml）
     Use { name: String },
+    /// 按模板新建普通分流方案（blank / default / direct / global）
+    Add {
+        name: String,
+        #[arg(long, value_enum, default_value_t = ProfileTemplate::Default)]
+        template: ProfileTemplate,
+    },
+    /// 删除指定分流方案（不可删除最后一个方案）
+    Remove { name: String },
+    /// 恢复默认 3 个预设方案（default / direct / global），保留自定义方案
+    Reset,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -483,6 +512,34 @@ mod tests {
                     a.command,
                     Some(Command::Profile {
                         action: ProfileCommand::Use { .. }
+                    })
+                ));
+            }),
+            (
+                &["gbox", "profile", "add", "work", "--template", "blank"],
+                |a| match &a.command {
+                    Some(Command::Profile {
+                        action: ProfileCommand::Add { name, template },
+                    }) => {
+                        assert_eq!(name, "work");
+                        assert_eq!(*template, ProfileTemplate::Blank);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                },
+            ),
+            (&["gbox", "profile", "remove", "direct"], |a| {
+                assert!(matches!(
+                    a.command,
+                    Some(Command::Profile {
+                        action: ProfileCommand::Remove { .. }
+                    })
+                ));
+            }),
+            (&["gbox", "profile", "reset"], |a| {
+                assert!(matches!(
+                    a.command,
+                    Some(Command::Profile {
+                        action: ProfileCommand::Reset
                     })
                 ));
             }),

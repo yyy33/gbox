@@ -25,6 +25,7 @@ mod system_subnet_routes;
 pub(crate) mod tls;
 pub(crate) mod tun;
 pub mod tunnel_core;
+pub mod uid;
 pub mod utils;
 pub mod virtual_ipv6;
 

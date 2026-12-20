@@ -402,6 +402,45 @@ pub fn check_node_compiled_features(node: &ProxyNodeConfig) -> anyhow::Result<()
     Ok(())
 }
 
+/// 返回当前二进制编译启用的代理/传输特性清单（供 `daemon.capabilities` / Android 端远程选节点防呆）。
+pub fn compiled_proxy_features() -> Vec<&'static str> {
+    let mut feats = Vec::new();
+    if cfg!(feature = "proxy-ss") {
+        feats.push("proxy-ss");
+    }
+    if cfg!(feature = "proxy-vless") {
+        feats.push("proxy-vless");
+    }
+    if cfg!(feature = "proxy-trojan") {
+        feats.push("proxy-trojan");
+    }
+    if cfg!(feature = "proxy-hy2") {
+        feats.push("proxy-hy2");
+    }
+    if cfg!(feature = "transport-tls") {
+        feats.push("transport-tls");
+    }
+    if cfg!(feature = "transport-ws") {
+        feats.push("transport-ws");
+    }
+    if cfg!(feature = "transport-reality") {
+        feats.push("transport-reality");
+    }
+    if cfg!(feature = "transport-quic") {
+        feats.push("transport-quic");
+    }
+    if cfg!(feature = "quic") {
+        feats.push("quic");
+    }
+    if cfg!(feature = "dynamic-http") {
+        feats.push("dynamic-http");
+    }
+    if cfg!(feature = "fec") {
+        feats.push("fec");
+    }
+    feats
+}
+
 /// 统一连接指定节点的 TCP 目标流（正交组合 Transport + Protocol）。
 pub async fn dial_node_tcp(
     node: &ProxyNodeConfig,

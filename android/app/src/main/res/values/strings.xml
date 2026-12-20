@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Gbox</string>
+    <string name="tile_label">Gbox</string>
+    <string name="shortcut_toggle_vpn">连接 / 断开</string>
+    <string name="shortcut_profile_default">默认方案</string>
+    <string name="shortcut_profile_direct">仅直连</string>
+    <string name="shortcut_profile_global">全局代理</string>
+    <string name="vpn_channel_name">Gbox 后台运行服务</string>
+    <string name="vpn_notification_title">Gbox 运行中</string>
+</resources>

@@ -1,5 +1,6 @@
 pub mod capabilities;
 pub(crate) mod compression;
+pub mod config_toml;
 pub mod context;
 pub mod control;
 pub mod core;

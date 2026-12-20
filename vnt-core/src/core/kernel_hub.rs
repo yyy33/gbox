@@ -1,15 +1,15 @@
 use crate::context::config::{
-    Config, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig, KernelGlobalConfig, MAX_MTU,
-    MIN_MTU, validate_control_listen_addr,
+    Config, DEFAULT_CONTROL_LISTEN, DEFAULT_MTU, DEFAULT_TUN_NAME, DeviceMode, KernelConfig,
+    KernelGlobalConfig, MAX_MTU, MIN_MTU, validate_control_listen_addr,
 };
-use crate::control::ControlConfigBridge;
 use crate::control::rollback::{ControlRollbackManager, RollbackStatus};
 use crate::control::server::ControlServer;
+use crate::control::{ControlClient, ControlConfigBridge};
 use crate::core::{HubSessionContext, NetworkManager};
 use crate::dns::UnifiedDnsEngine;
 use crate::dns::direct::DirectDnsResolver;
 use crate::dns::fakeip::FakeIpPool;
-use crate::identity::{NetworkId, NodeKeypair, normalize_network_name};
+use crate::identity::{NetworkId, NetworkRootFile, NodeKeypair, normalize_network_name};
 use crate::local_dns::{LocalDnsResolver, run_local_dns_server};
 use crate::log_manager::{InstanceLog, LogManager};
 use crate::nat::conflict_governor::{collect_physical_ipv4_subnets, compute_conflict_plans};
@@ -19,8 +19,9 @@ use crate::proxy::health::NodePool;
 use crate::proxy::stack::{ConnRecord, ProxyStackHandle, start_proxy_stack};
 use crate::proxy::subscription::{load_cached_subscription, update_subscription};
 use crate::rules::{RuleEngine, refresh_rule_provider};
-use crate::tun::shared_tun::{NetworkTunBinding, SharedTunHost};
+use crate::tun::shared_tun::{NetworkTunBinding, SharedTunHost, VirtualControlIntercept};
 use crate::tunnel_core::p2p::transport::p2p_mux::P2pTransportHub;
+use crate::uid::UidResolver;
 use crate::utils::instance_lock::InstanceLock;
 use crate::utils::paths;
 use crate::utils::task_control::{SubTask, TaskGroup};
@@ -78,29 +79,63 @@ pub struct KernelHub {
     instance_lock: Arc<InstanceLock>,
 }
 
+/// `KernelHub` 启动参数（供 CLI 与 `vnt-jni` Android 宿主共享）。
+#[derive(Default)]
+pub struct KernelStartOptions {
+    pub bridge: Option<Arc<dyn ControlConfigBridge>>,
+    pub uid_resolver: Option<Arc<dyn UidResolver>>,
+    #[cfg(unix)]
+    pub tun_fd: Option<std::os::fd::OwnedFd>,
+    pub id_path_override: Option<PathBuf>,
+    pub gov_dir_override: Option<PathBuf>,
+    pub cache_dir_override: Option<PathBuf>,
+}
+
 impl KernelHub {
     pub async fn start(
         config: KernelConfig,
         log_manager: Arc<LogManager>,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::start_with_control_bridge(config, log_manager, None).await
+        Self::start_with_options(config, log_manager, KernelStartOptions::default()).await
     }
 
     pub async fn start_with_control_bridge(
-        mut config: KernelConfig,
+        config: KernelConfig,
         log_manager: Arc<LogManager>,
         bridge: Option<Arc<dyn ControlConfigBridge>>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::start_with_options(
+            config,
+            log_manager,
+            KernelStartOptions {
+                bridge,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn start_with_options(
+        mut config: KernelConfig,
+        log_manager: Arc<LogManager>,
+        mut options: KernelStartOptions,
+    ) -> anyhow::Result<Arc<Self>> {
         let instance_lock = InstanceLock::acquire_daemon().map_err(anyhow::Error::new)?;
 
-        let id_path = match config.global.identity_file.clone() {
+        let id_path = match options.id_path_override.take() {
             Some(path) => path,
-            None => paths::default_config_dir()?.join("node.key"),
+            None => match config.global.identity_file.clone() {
+                Some(path) => path,
+                None => paths::default_config_dir()?.join("node.key"),
+            },
         };
         let node_keypair = NodeKeypair::load_or_generate(&id_path)?;
-        let gov_dir = match config.global.governance_dir.clone() {
+        let gov_dir = match options.gov_dir_override.take() {
             Some(path) => path,
-            None => paths::default_config_dir()?.join("governance"),
+            None => match config.global.governance_dir.clone() {
+                Some(path) => path,
+                None => paths::default_config_dir()?.join("governance"),
+            },
         };
 
         validate_kernel_config_static(&mut config, &id_path, &gov_dir, &node_keypair)?;
@@ -141,7 +176,7 @@ impl KernelHub {
                     tun_name,
                     config.global.mtu.or(Some(DEFAULT_MTU)),
                     #[cfg(unix)]
-                    None,
+                    options.tun_fd.take(),
                 )
                 .await?;
         }
@@ -160,9 +195,12 @@ impl KernelHub {
         let dialer =
             OutboundDialer::new(config.global.outbound_interface.clone(), bootstrap_addrs)?;
 
-        let cache_dir = match config.proxy.cache_dir.clone() {
+        let cache_dir = match options.cache_dir_override.take() {
             Some(d) => d,
-            None => paths::default_cache_dir()?,
+            None => match config.proxy.cache_dir.clone() {
+                Some(d) => d,
+                None => paths::default_cache_dir()?,
+            },
         };
 
         let rule_engine = RuleEngine::new(
@@ -170,6 +208,9 @@ impl KernelHub {
             config.proxy.default_rule_action.clone(),
             config.proxy.rules.clone(),
         );
+        if let Some(uid_resolver) = options.uid_resolver.take() {
+            rule_engine.set_uid_resolver(uid_resolver);
+        }
         let node_pool = NodePool::default();
         apply_proxy_materials(&config, &cache_dir, &rule_engine, &node_pool);
 
@@ -219,7 +260,7 @@ impl KernelHub {
             node_keypair.public_id(),
             &config.global.control,
         ));
-        if let Some(b) = bridge {
+        if let Some(b) = options.bridge {
             control_server.set_config_bridge(b);
         }
 
@@ -302,6 +343,240 @@ impl KernelHub {
 
     pub fn resolve_node_control_ip(&self, target: &str) -> anyhow::Result<IpAddr> {
         self.dns_resolver.resolve_node_control_ip(target)
+    }
+
+    #[cfg(unix)]
+    pub async fn rebind_tun_fd(&self, new_fd: std::os::fd::OwnedFd) -> anyhow::Result<()> {
+        self.shared_tun.rebind_tun_fd(new_fd).await?;
+        self.shared_tun.reconcile_os_state().await
+    }
+
+    pub async fn trigger_network_change(&self) {
+        self.node_pool.reset_circuits();
+        self.unified_dns.direct.flush_cache();
+        self.refresh_dialer_virtual_guard().await;
+        self.conflict_notify.notify_waiters();
+        self.kernel_log
+            .info("physical network changed: cleared circuit breakers & refreshed route guard");
+    }
+
+    pub fn compiled_capabilities_json(&self) -> Value {
+        json!({
+            "features": crate::proxy::compiled_proxy_features(),
+        })
+    }
+
+    pub async fn vpn_geometry_json(&self) -> Value {
+        let cfg = self.active_config.lock().await.clone();
+        let mut nets = Vec::new();
+        {
+            let guard = self.networks.lock().await;
+            for manager in guard.iter() {
+                if let Some(net) = manager.app_state.network.get() {
+                    let binding = self.shared_tun.find_binding_for_target(IpAddr::V4(net.ip));
+                    let remote_subnets: Vec<String> = binding
+                        .map(|b| b.remote_subnets.iter().map(|r| r.net.to_string()).collect())
+                        .unwrap_or_default();
+                    nets.push(json!({
+                        "name": manager.config.network_name,
+                        "local_v4": net.ip.to_string(),
+                        "prefix_len": net.prefix_len,
+                        "net_v4": net.network().to_string(),
+                        "local_v6": net.ipv6.map(|v| v.to_string()),
+                        "net_v6": net.ipv6_network().map(|v| v.to_string()),
+                        "remote_subnets": remote_subnets,
+                    }));
+                }
+            }
+        }
+        let fake_cfg = self.unified_dns.fakeip.config();
+        json!({
+            "mtu": cfg.global.mtu.unwrap_or(DEFAULT_MTU),
+            "dns_listen": cfg.global.dns_listen.map(|a| a.to_string()),
+            "hijack_tun_53": cfg.proxy.dns_hijack_tun_53,
+            "proxy_enabled": cfg.proxy.proxy_enabled,
+            "fakeip_enabled": fake_cfg.enabled,
+            "fakeip_v4": fake_cfg.ipv4_cidr.to_string(),
+            "fakeip_v6": fake_cfg.ipv6_cidr.map(|v| v.to_string()),
+            "networks": nets,
+        })
+    }
+
+    pub async fn create_network_invite(
+        &self,
+        name: &str,
+        bridge: Option<&dyn ControlConfigBridge>,
+    ) -> anyhow::Result<String> {
+        let normalized = normalize_network_name(name)?;
+        let cfg_opt = {
+            let guard = self.networks.lock().await;
+            guard
+                .iter()
+                .find(|m| m.config.network_name.eq_ignore_ascii_case(&normalized))
+                .map(|m| (*m.config).clone())
+        };
+        let cfg = match cfg_opt {
+            Some(c) => c,
+            None => {
+                let active = self.active_config.lock().await;
+                active
+                    .disabled_networks
+                    .iter()
+                    .find(|c| c.network_name.eq_ignore_ascii_case(&normalized))
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("未找到虚拟网络 '{normalized}'"))?
+            }
+        };
+        let root_path = match cfg.root_key_file.clone() {
+            Some(p) => p,
+            None => {
+                let fallback = bridge.and_then(|b| {
+                    std::path::Path::new(&b.config_path_display())
+                        .parent()
+                        .map(|d| d.join(format!("{normalized}.root.json")))
+                });
+                match fallback {
+                    Some(p) if p.exists() => p,
+                    _ => bail!("本节点未持有网络 '{normalized}' 的根密钥文件，无法签发新邀请"),
+                }
+            }
+        };
+        let root = NetworkRootFile::load(&root_path)?;
+        let peers: Vec<String> = cfg.peer_address.iter().map(ToString::to_string).collect();
+        let invite = root.to_invite(peers)?;
+        invite.to_uri()
+    }
+
+    /// 经由 `SharedTunHost` + `EnhancedOutbound` 的用户态 `tcp_ip` 虚拟通道向同网远端节点发起控制面 RPC
+    /// （供 Android 将本机 App 纳入 `addDisallowedApplication` 绕过系统 TUN 后仍能跨虚网操控路由器）。
+    pub async fn call_remote_control(
+        &self,
+        target: &str,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Value> {
+        let default_port = DEFAULT_CONTROL_LISTEN
+            .parse::<SocketAddr>()
+            .map(|a| a.port())
+            .unwrap_or(53531);
+        let cfg_port = self
+            .active_config
+            .lock()
+            .await
+            .global
+            .control
+            .listen
+            .first()
+            .map(|a| a.port())
+            .unwrap_or(default_port);
+
+        let remote_addr: SocketAddr = if let Ok(sa) = target.trim().parse::<SocketAddr>() {
+            sa
+        } else if let Ok(ip) = target.trim().parse::<IpAddr>() {
+            SocketAddr::new(ip, cfg_port)
+        } else {
+            let ip = self.resolve_node_control_ip(target)?;
+            SocketAddr::new(ip, cfg_port)
+        };
+
+        let binding = self
+            .shared_tun
+            .find_binding_for_target(remote_addr.ip())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "未找到通往远端控制地址 {} 的活跃虚拟网络路由",
+                    remote_addr.ip()
+                )
+            })?;
+
+        let local_vip: IpAddr = match remote_addr {
+            SocketAddr::V4(_) => IpAddr::V4(binding.local_v4),
+            SocketAddr::V6(_) => IpAddr::V6(
+                binding
+                    .local_v6
+                    .ok_or_else(|| anyhow::anyhow!("目标虚拟网络未启用 IPv6 ULA"))?,
+            ),
+        };
+
+        let mtu = self
+            .active_config
+            .lock()
+            .await
+            .global
+            .mtu
+            .unwrap_or(DEFAULT_MTU);
+        let stack_cfg = tcp_ip::IpStackConfig::builder().mtu(mtu).build();
+        let (ip_stack, ip_send, mut ip_recv) = tcp_ip::ip_stack(stack_cfg)?;
+
+        let tcp_stream = tcp_ip::tcp::TcpStream::bind(ip_stack, SocketAddr::new(local_vip, 0))?;
+        let local_port = tcp_stream.local_addr()?.port();
+
+        let (in_tx, mut in_rx) =
+            tokio::sync::mpsc::channel::<crate::protocol::transmission::TransmissionBytes>(128);
+        let intercept_id =
+            self.shared_tun
+                .register_virtual_control_intercept(VirtualControlIntercept {
+                    network_id: binding.network_id,
+                    remote_ip: remote_addr.ip(),
+                    remote_port: remote_addr.port(),
+                    local_port,
+                    tx: in_tx,
+                });
+
+        struct InterceptGuard {
+            tun: SharedTunHost,
+            id: u64,
+            out_handle: tokio::task::JoinHandle<()>,
+            in_handle: tokio::task::JoinHandle<()>,
+        }
+        impl Drop for InterceptGuard {
+            fn drop(&mut self) {
+                self.tun.unregister_virtual_control_intercept(self.id);
+                self.out_handle.abort();
+                self.in_handle.abort();
+            }
+        }
+
+        let tun_out = self.shared_tun.clone();
+        let net_id = binding.network_id;
+        let out_handle = tokio::spawn(async move {
+            loop {
+                let mut buf =
+                    crate::protocol::transmission::TransmissionBytes::new_offset_zeroed(0);
+                match ip_recv.recv(&mut buf).await {
+                    Ok(len) => {
+                        if buf.set_len(len).is_ok() {
+                            let _ = tun_out.send_virtual_packet(net_id, buf);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let in_handle = tokio::spawn(async move {
+            while let Some(pkt) = in_rx.recv().await {
+                if ip_send.send_ip_packet(pkt.as_ref()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let _guard = InterceptGuard {
+            tun: self.shared_tun.clone(),
+            id: intercept_id,
+            out_handle,
+            in_handle,
+        };
+
+        let connected = tokio::time::timeout(
+            crate::utils::socket::CONNECT_TIMEOUT,
+            tcp_stream.connect_to(remote_addr),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("通过虚拟网络直连控制端 {remote_addr} 超时"))??;
+
+        ControlClient::call_with_stream(connected, &self.node_keypair, method, params).await
     }
 
     pub async fn current_kernel_config(&self) -> KernelConfig {
@@ -876,6 +1151,13 @@ impl KernelHub {
             .iter()
             .filter(|n| n.get("state").and_then(Value::as_str) == Some("up"))
             .count();
+        let (up_bytes, down_bytes) = self.shared_tun.traffic_bytes();
+        let active_connections = self
+            .proxy_stack
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|ps| ps.active_connections_count()))
+            .unwrap_or(0);
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "node_pub": self.node_keypair.public_id().to_b64(),
@@ -888,6 +1170,12 @@ impl KernelHub {
             "p2p_listen_addrs": self.p2p_hub.listen_addrs().iter().map(|a| a.addr.to_string()).collect::<Vec<_>>(),
             "control_listen_addrs": bound_ctrl.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "dns_listen": cfg.global.dns_listen.map(|a| a.to_string()),
+            "traffic": {
+                "up_bytes": up_bytes,
+                "down_bytes": down_bytes,
+                "active_connections": active_connections,
+            },
+            "capabilities": crate::proxy::compiled_proxy_features(),
             "rollback": rb,
         })
     }
@@ -1048,6 +1336,7 @@ impl KernelHub {
                     "normal"
                 };
                 let has_uid = r.has_uid_matcher();
+                let android_only = r.has_package_matcher();
                 if has_uid {
                     has_uid_rules = true;
                 }
@@ -1057,21 +1346,29 @@ impl KernelHub {
                         .into_iter()
                         .map(|(k, v)| json!({ "type": k, "value": v }))
                         .collect();
-                    json!({
+                    let mut item = json!({
                         "conditions": conds,
                         "action": r.action.as_str(),
                         "stage": stage,
                         "has_uid": has_uid,
-                    })
+                    });
+                    if android_only {
+                        item["android_only"] = json!(true);
+                    }
+                    item
                 } else {
                     let (kind, value, action) = r.spec();
-                    json!({
+                    let mut item = json!({
                         "type": kind,
                         "value": value,
                         "action": action,
                         "stage": stage,
                         "has_uid": has_uid,
-                    })
+                    });
+                    if android_only {
+                        item["android_only"] = json!(true);
+                    }
+                    item
                 }
             })
             .collect();

@@ -1,10 +1,10 @@
 ---
 项目名称: gbox
-版本: V0.4.5（阶段 4.5：统一规则模型 uid/BYPASS、分流方案平等化、跨平台 UID 反查与连接生命周期稳健性）
+版本: V0.5.0（阶段 5：Android 12+ 单 VPN 客户端、`vnt-jni` 全面切向 `KernelHub` 与 `GboxNative`、共享 `config_toml` 与远程图形化闭环）
 状态: 现行
 ---
 
-# Gbox 当前版本暴露面清单（阶段 4.5）
+# Gbox 当前版本暴露面清单（阶段 5）
 
 > 本文档完整记录 `gbox` 在阶段 4.5 交付后的真实外部暴露面：固定配置与缓存路径、按需编译特性与预设、两级 CLI 子命令与 `-t/--target` 跨网寻址、TOML 配置契约（`gbox.toml`），以及进程级控制/数据/DNS 监听与本地缓存暴露面。
 
@@ -203,7 +203,23 @@ invite = "gbox://join?..."
   * TCP 转发（`DIRECT`/`BYPASS`、`L4` 代理、`L3` 转发）传递半关闭 `shutdown()` 并受 5s 超时保护；出站 TCP 开启 `SO_KEEPALIVE` + `TcpKeepalive`；UDP NAT 由独立定时器（30s 周期）主动清理并基于 32 位单调秒数 `AtomicU32` 双向刷新活跃时间。
   * 新增 `vnt-core::uid::UidResolver` 抽象 trait（默认 Linux `ProcfsUidResolver` 读 `/proc/net/{tcp,tcp6,udp,udp6}`，非 Linux `NoopUidResolver`）；规则表不含任何 `uid` 规则时完全跳过反查，零运行时开销。
 
+* **控制面 RPC 阶段 5 增补**：
+  * `config.pull`：受 `admin_peers` 与 Ed25519 鉴权保护，返回当前磁盘 `gbox.toml` 原文与路径，供 Android 图形化读取修改后衔接 `config.push` → `config.confirm` 30 秒防变砖闭环。
+  * `daemon.capabilities`：返回当前二进制编译启用的代理协议/传输层特性列表（`daemon.status` 同步返回 `capabilities` 与共享 TUN 无锁流量统计 `traffic: { up_bytes, down_bytes, active_connections }`）。
+  * `net.invite`：若本机持有目标网络的根密钥文件，签发并返回最新 `gbox://join?...` 邀请链接。
+  * `rule.list` 对 Android 包名规则（`type = "uid", value = "pkg:<packageName>"`）附加 `android_only: true`；非 Android 宿主演练与匹配时自动忽略并输出一次 `warn` 日志。
+
 ---
 
-## 5. Android JNI (`vnt-jni`) 暴露面保持不变
-* 阶段 4.5 保持 `vnt-core::Config` 与 `vnt-jni` 全部导出符号与契约兼容；新增 `UidResolver` trait 供阶段 5 `vnt-jni` 桥接 Android `ConnectivityManager.getConnectionOwnerUid()`。
+## 5. Android 客户端与 `vnt-jni` 暴露面（阶段 5）
+* **包名与 SDK**：`com.gbox.android`，`minSdk = 31`（Android 12），`compileSdk = 35`，`targetSdk = 35`。
+* **统一 `vnt-jni` 导出符号**（彻底移除旧 `Java_com_vnt_*`，统一为 `Java_com_gbox_android_nativebridge_GboxNative_*`，开启 `vnt-core` `full` 特性并启用 16KB ELF 页对齐 `-z max-page-size=16384`）：
+  * `nativeInit(deConfigDir, cacheDir, callback)` / `nativeDestroy()`
+  * `nativeStartKernel(tomlStr, tunFd)` / `nativeRebindTunFd(tunFd)` / `nativeStopKernel()`
+  * `nativeOnNetworkChanged()`
+  * `nativeLocalRpc(method, paramsJson)` / `nativeRemoteRpc(target, method, paramsJson)`（远端通过 `SharedTunHost` + `tcp_ip` 用户态虚拟通道直连）
+  * `nativeConfigAction(actionJson)`（`key_show`、`default_toml`、`toml_to_json`、`json_to_toml`、`extract_vpn_plan`、`apply_local_toml`、`net_create`、`net_join`、`net_invite`、`net_grant`、`net_revoke`、`profile_mutate`）
+* **Android 系统回调与存储隔离**：
+  * `GboxCallback` 桥接 `ConnectivityManager.getConnectionOwnerUid()` 与 `PackageManager.getApplicationInfo().uid`；
+  * Direct Boot 设备加密存储（DE）仅存放冷启动必需的 `gbox.toml`、`node.key`、`*.root.json`、`governance/` 与本地偏好（`auto_start`、`keep_alive_reachable`、`theme_mode`）；订阅与 `.grs` 缓存置于 `cacheDir`。
+  * `GboxVpnService` 将自身包名与所有单条件 `uid(pkg) + BYPASS` 应用传入 `VpnService.Builder.addDisallowedApplication()`，兼容系统 Always-on VPN、Quick Settings Tile 与 `ACTION_LOCKED_BOOT_COMPLETED`。

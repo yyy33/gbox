@@ -1,0 +1,3 @@
+-keep class com.gbox.android.nativebridge.GboxNative { *; }
+-keep class com.gbox.android.nativebridge.GboxCallback { *; }
+-keep interface com.gbox.android.nativebridge.GboxCallback { *; }

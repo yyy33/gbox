@@ -136,6 +136,9 @@ pub struct RuleProviderDef {
 #[derive(Debug, Clone)]
 pub enum RuleMatcher {
     Uid(u32),
+    /// Android 应用包名规则（`type = "uid", value = "pkg:<packageName>"`）。
+    /// 非 Android 平台运行时不生效（仅输出一次 warn 并安全跳过）；Android 端启动时解析为 `Uid(u32)` 或映射 `VpnService` 硬绕过。
+    Package(String),
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
@@ -153,10 +156,16 @@ impl RuleMatcher {
         let val = value.unwrap_or("").trim();
         let matcher = match t.as_str() {
             "uid" => {
-                let uid: u32 = val
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("无效 uid 规则值: '{val}'（须为非负整数）"))?;
-                Self::Uid(uid)
+                if let Some(raw_pkg) = val.strip_prefix("pkg:") {
+                    let pkg = raw_pkg.trim();
+                    anyhow::ensure!(!pkg.is_empty(), "无效 uid pkg 规则值: 包名不能为空");
+                    Self::Package(pkg.to_string())
+                } else {
+                    let uid: u32 = val.parse().map_err(|_| {
+                        anyhow::anyhow!("无效 uid 规则值: '{val}'（须为非负整数或 pkg:<包名>）")
+                    })?;
+                    Self::Uid(uid)
+                }
             }
             "domain" => Self::Domain(normalize_host(val)),
             "domain-suffix" => Self::DomainSuffix(normalize_host(val)),
@@ -175,6 +184,7 @@ impl RuleMatcher {
     pub fn spec(&self) -> (&'static str, Option<String>) {
         match self {
             Self::Uid(u) => ("uid", Some(u.to_string())),
+            Self::Package(pkg) => ("uid", Some(format!("pkg:{pkg}"))),
             Self::Domain(v) => ("domain", Some(v.clone())),
             Self::DomainSuffix(v) => ("domain-suffix", Some(v.clone())),
             Self::DomainKeyword(v) => ("domain-keyword", Some(v.clone())),
@@ -246,6 +256,32 @@ impl RuleItem {
                 .extra_conditions
                 .iter()
                 .any(|m| matches!(m, RuleMatcher::Uid(_)))
+    }
+
+    pub fn has_package_matcher(&self) -> bool {
+        matches!(self.matcher, RuleMatcher::Package(_))
+            || self
+                .extra_conditions
+                .iter()
+                .any(|m| matches!(m, RuleMatcher::Package(_)))
+    }
+
+    /// 将规则中含有的 `Package(pkg)` 解析为 `Uid(u32)`；未安装的应用返回原 `Package` 占位（不参与匹配）。
+    pub fn resolve_packages(&self, resolver: &dyn Fn(&str) -> Option<u32>) -> Self {
+        let resolve_m = |m: &RuleMatcher| -> RuleMatcher {
+            match m {
+                RuleMatcher::Package(pkg) => match resolver(pkg) {
+                    Some(uid) => RuleMatcher::Uid(uid),
+                    None => RuleMatcher::Package(pkg.clone()),
+                },
+                other => other.clone(),
+            }
+        };
+        Self {
+            matcher: resolve_m(&self.matcher),
+            extra_conditions: self.extra_conditions.iter().map(resolve_m).collect(),
+            action: self.action.clone(),
+        }
     }
 
     pub fn spec(&self) -> (&'static str, Option<String>, String) {
@@ -949,6 +985,21 @@ fn matches_item(
 ) -> bool {
     match matcher {
         RuleMatcher::Uid(expected) => uid == Some(*expected),
+        RuleMatcher::Package(pkg) => {
+            #[cfg(not(target_os = "android"))]
+            {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!(
+                        "ignoring Android package rule 'pkg:{pkg}' on non-Android host (no-op)"
+                    );
+                }
+            }
+            #[cfg(target_os = "android")]
+            let _ = pkg;
+            false
+        }
         RuleMatcher::Domain(exact) => domain.is_some_and(|d| d == exact),
         RuleMatcher::DomainSuffix(suf) => domain.is_some_and(|d| domain_suffix_match(d, suf)),
         RuleMatcher::DomainKeyword(kw) => domain.is_some_and(|d| d.contains(kw.as_str())),
@@ -993,6 +1044,7 @@ fn matches_item(
 fn describe_matcher(m: &RuleMatcher) -> String {
     match m {
         RuleMatcher::Uid(u) => format!("uid:{u}"),
+        RuleMatcher::Package(pkg) => format!("uid:pkg:{pkg}"),
         RuleMatcher::Domain(v) => format!("domain:{v}"),
         RuleMatcher::DomainSuffix(v) => format!("domain_suffix:{v}"),
         RuleMatcher::DomainKeyword(v) => format!("domain_keyword:{v}"),
@@ -1120,6 +1172,29 @@ pub async fn fetch_url_bytes_bypass_tun(
     }
 
     anyhow::bail!("不支持的 URL 协议: {url}")
+}
+
+/// 提取所有适合映射为 Android `VpnService.Builder.addDisallowedApplication(packageName)` 的单条件 `BYPASS` 包名。
+pub fn extract_android_vpn_bypass_packages(rules: &[RuleItem]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in rules {
+        if r.is_bypass()
+            && !r.is_multi_condition()
+            && let RuleMatcher::Package(ref pkg) = r.matcher
+            && !out.contains(pkg)
+        {
+            out.push(pkg.clone());
+        }
+    }
+    out
+}
+
+/// 将规则列表中的 `Package(pkg)` 批量解析为本机 `Uid(u32)` 规则供 `RuleEngine` 匹配。
+pub fn resolve_android_rules(
+    rules: &[RuleItem],
+    resolver: &dyn Fn(&str) -> Option<u32>,
+) -> Vec<RuleItem> {
+    rules.iter().map(|r| r.resolve_packages(resolver)).collect()
 }
 
 #[cfg(test)]
@@ -1314,5 +1389,58 @@ mod tests {
         );
         assert_eq!(out_normal.action, RuleAction::Target("PROXY".to_string()));
         assert_eq!(out_normal.stage, RuleStage::Normal);
+    }
+
+    #[test]
+    fn android_package_rules_degrade_safely_and_extract_bypass_and_resolve_uids() {
+        let rules = vec![
+            RuleItem::from_config("uid", Some("pkg:com.eg.android.AlipayGphone"), "BYPASS")
+                .unwrap(),
+            RuleItem::from_conditions(
+                vec![
+                    RuleMatcher::from_config("uid", Some("pkg:com.android.chrome")).unwrap(),
+                    RuleMatcher::from_config("domain-suffix", Some("internal.test")).unwrap(),
+                ],
+                "BYPASS",
+            )
+            .unwrap(),
+            RuleItem::from_config("uid", Some("pkg:org.telegram.messenger"), "PROXY").unwrap(),
+            RuleItem::from_config("uid", Some("pkg:com.missing.app"), "DIRECT").unwrap(),
+            RuleItem::from_config("match", None, "PROXY").unwrap(),
+        ];
+
+        assert!(rules[0].has_package_matcher());
+        assert!(!rules[0].has_uid_matcher());
+
+        // 仅单条件 uid(pkg) + BYPASS 提取给 VpnService.addDisallowedApplication
+        let bypass_pkgs = extract_android_vpn_bypass_packages(&rules);
+        assert_eq!(bypass_pkgs, vec!["com.eg.android.AlipayGphone".to_string()]);
+
+        // 未解析包名时（非 Android 宿主）安全跳过，落入后续兜底规则，不触发 UidResolver
+        let noop_engine = RuleEngine::new(RulesMode::Provider, RuleAction::Direct, rules.clone());
+        assert!(!noop_engine.has_uid_rules());
+        let out_non_android =
+            noop_engine.evaluate_with_uid(Some("example.com"), None, 443, Some(10200));
+        assert_eq!(
+            out_non_android.action,
+            RuleAction::Target("PROXY".to_string())
+        );
+
+        // Android 运行时解析 pkg -> uid（未安装应用保留 Package 占位并安全跳过）
+        let resolved = resolve_android_rules(&rules, &|pkg| match pkg {
+            "com.eg.android.AlipayGphone" => Some(10101),
+            "com.android.chrome" => Some(10102),
+            "org.telegram.messenger" => Some(10103),
+            _ => None,
+        });
+        let android_engine = RuleEngine::new(RulesMode::Provider, RuleAction::Direct, resolved);
+        assert!(android_engine.has_uid_rules());
+
+        let out_tg =
+            android_engine.evaluate_with_uid(Some("api.telegram.org"), None, 443, Some(10103));
+        assert_eq!(out_tg.action, RuleAction::Target("PROXY".to_string()));
+        let out_chrome_internal =
+            android_engine.evaluate_with_uid(Some("app.internal.test"), None, 443, Some(10102));
+        assert_eq!(out_chrome_internal.action, RuleAction::Bypass);
     }
 }

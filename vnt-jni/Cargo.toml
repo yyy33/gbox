@@ -8,10 +8,22 @@ license = "Apache-2.0"
 crate-type = ["cdylib"]
 
 [dependencies]
-vnt-core = { workspace = true, features = ["quic", "dynamic-http", "fec"] }
+vnt-core = { workspace = true, features = [
+    "quic",
+    "dynamic-http",
+    "fec",
+    "proxy-ss",
+    "proxy-vless",
+    "proxy-trojan",
+    "proxy-hy2",
+    "transport-tls",
+    "transport-ws",
+    "transport-reality",
+    "transport-quic",
+] }
 
 jni = "0.21"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 tokio-util.workspace = true
 parking_lot.workspace = true
 log.workspace = true
@@ -19,7 +31,5 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-hex = "0.4"
 ipnet.workspace = true
-lazy_static = "1.5"
 hostname.workspace = true

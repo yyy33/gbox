@@ -89,6 +89,7 @@ socket2 = { version = "0.6.1", features = ["all"] }
 prost.workspace = true
 uuid = { version = "1.18.1", features = ["v4"] }
 ipnet.workspace = true
+hostname.workspace = true
 getifaddrs = "0.6.0"
 dns-parser = "0.8"
 

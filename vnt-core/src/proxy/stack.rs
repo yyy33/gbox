@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
@@ -78,6 +78,8 @@ pub(crate) struct ProxyStackHandle {
     sniff: Arc<RwLock<SniffConfig>>,
     hijack_dns_53: Arc<AtomicBool>,
     recent_conns: Arc<Mutex<VecDeque<ConnRecord>>>,
+    active_tcp: Arc<AtomicUsize>,
+    active_udp: Arc<AtomicUsize>,
     _tasks: Arc<AsyncMutex<Vec<SubTask>>>,
 }
 
@@ -91,6 +93,10 @@ impl ProxyStackHandle {
         self.hijack_dns_53.store(hijack_dns_53, Ordering::Relaxed);
     }
 
+    pub fn active_connections_count(&self) -> usize {
+        self.active_tcp.load(Ordering::Relaxed) + self.active_udp.load(Ordering::Relaxed)
+    }
+
     pub fn recent_connections(&self, limit: usize) -> Vec<ConnRecord> {
         let g = self.recent_conns.lock();
         let skip = if limit > 0 && g.len() > limit {
@@ -99,6 +105,21 @@ impl ProxyStackHandle {
             0
         };
         g.iter().skip(skip).cloned().collect()
+    }
+}
+
+struct ActiveTcpGuard(Arc<AtomicUsize>);
+
+impl ActiveTcpGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveTcpGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -229,6 +250,8 @@ pub(crate) async fn start_proxy_stack(
     let sniff = Arc::new(RwLock::new(sniff_cfg));
     let hijack = Arc::new(AtomicBool::new(hijack_dns_53));
     let recent_conns = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_CONNS)));
+    let active_tcp = Arc::new(AtomicUsize::new(0));
+    let active_udp = Arc::new(AtomicUsize::new(0));
 
     // Task 3: TCP handler
     let tcp_task = task_group.spawn_restartable({
@@ -241,6 +264,7 @@ pub(crate) async fn start_proxy_stack(
         let sniff = sniff.clone();
         let hijack = hijack.clone();
         let recent_conns = recent_conns.clone();
+        let active_tcp = active_tcp.clone();
         async move {
             run_tcp_accept_loop(
                 group,
@@ -253,6 +277,7 @@ pub(crate) async fn start_proxy_stack(
                 sniff,
                 hijack,
                 recent_conns,
+                active_tcp,
             )
             .await;
         }
@@ -263,6 +288,7 @@ pub(crate) async fn start_proxy_stack(
         let group = task_group.clone();
         let hijack = hijack.clone();
         let recent_conns = recent_conns.clone();
+        let active_udp = active_udp.clone();
         async move {
             run_udp_loop(
                 group,
@@ -274,6 +300,7 @@ pub(crate) async fn start_proxy_stack(
                 dialer,
                 hijack,
                 recent_conns,
+                active_udp,
             )
             .await;
         }
@@ -284,6 +311,8 @@ pub(crate) async fn start_proxy_stack(
         sniff,
         hijack_dns_53: hijack,
         recent_conns,
+        active_tcp,
+        active_udp,
         _tasks: Arc::new(AsyncMutex::new(vec![
             feed_task, recv_task, tcp_task, udp_task,
         ])),
@@ -302,6 +331,7 @@ async fn run_tcp_accept_loop(
     sniff_cfg_lock: Arc<RwLock<SniffConfig>>,
     hijack_dns_53: Arc<AtomicBool>,
     recent_conns: Arc<Mutex<VecDeque<ConnRecord>>>,
+    active_tcp: Arc<AtomicUsize>,
 ) {
     loop {
         let (stream, _) = match listener.accept().await {
@@ -324,8 +354,10 @@ async fn run_tcp_accept_loop(
         let sniff_cfg = sniff_cfg_lock.read().clone();
         let hijack = hijack_dns_53.load(Ordering::Relaxed);
         let recent_conns = recent_conns.clone();
+        let active_tcp = active_tcp.clone();
 
         task_group.spawn(async move {
+            let _active_guard = ActiveTcpGuard::enter(active_tcp);
             let Ok((mut tun_write, mut tun_read)) = stream.split() else {
                 return;
             };
@@ -551,6 +583,7 @@ async fn run_udp_loop(
     dialer: OutboundDialer,
     hijack_dns_53: Arc<AtomicBool>,
     recent_conns: Arc<Mutex<VecDeque<ConnRecord>>>,
+    active_udp: Arc<AtomicUsize>,
 ) {
     let nat_table: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpNatEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -563,6 +596,7 @@ async fn run_udp_loop(
     gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        active_udp.store(nat_table.lock().len(), Ordering::Relaxed);
         let (len, src, dst) = tokio::select! {
             _ = gc_interval.tick() => {
                 let expired = collect_expired_udp_nat(
@@ -570,6 +604,7 @@ async fn run_udp_loop(
                     elapsed_secs_u32(base),
                     UDP_NAT_IDLE_SECS,
                 );
+                active_udp.store(nat_table.lock().len(), Ordering::Relaxed);
                 for task in expired {
                     task.stop().await;
                 }

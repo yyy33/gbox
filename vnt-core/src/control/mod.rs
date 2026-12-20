@@ -296,11 +296,19 @@ impl ControlClient {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| anyhow::anyhow!("连接控制端口 {addr} 超时"))?
             .with_context(|| format!("连接控制端口 {addr} 失败（请确认目标节点正在运行）"))?;
+        Self::call_with_stream(stream, caller_key, method, params).await
+    }
 
+    pub async fn call_with_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        caller_key: &NodeKeypair,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Value> {
         let mut nonce = [0u8; 16];
         SystemRandom::new()
             .fill(&mut nonce)

@@ -18,3 +18,13 @@
 *.pem
 config.local.toml
 subscriptions.local.*
+
+# Android build artifacts & local SDK/signing files
+android/.gradle/
+android/**/build/
+android/local.properties
+android/app/src/main/jniLibs/**/*.so
+*.apk
+*.aab
+*.keystore
+*.jks

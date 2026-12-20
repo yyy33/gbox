@@ -8,6 +8,7 @@ use crate::proxy::stack::ProxyStackHandle;
 use crate::router::{PacketRouteTarget, UnifiedRouter};
 use crate::tun::general::{BytesCodec, DeviceConfig, create_device};
 use crate::utils::task_control::{SubTask, TaskGroup};
+#[cfg(not(target_os = "android"))]
 use anyhow::Context;
 use futures::{SinkExt, StreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -16,7 +17,7 @@ use pnet_packet::ipv4::Ipv4Packet;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tun_rs::AsyncDevice;
 use tun_rs::async_framed::{DeviceFramedRead, DeviceFramedWrite};
@@ -186,6 +187,57 @@ impl TunDispatchTable {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct VirtualControlIntercept {
+    pub network_id: NetworkId,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub tx: Sender<TransmissionBytes>,
+}
+
+impl VirtualControlIntercept {
+    fn matches_inbound(&self, network_id: NetworkId, data: &[u8]) -> bool {
+        if self.network_id != network_id {
+            return false;
+        }
+        let Some(first) = data.first() else {
+            return false;
+        };
+        match (first >> 4, self.remote_ip) {
+            (4, IpAddr::V4(expected_src)) => {
+                let Some(ipv4) = Ipv4Packet::new(data) else {
+                    return false;
+                };
+                if ipv4.get_source() != expected_src
+                    || ipv4.get_next_level_protocol() != pnet_packet::ip::IpNextHeaderProtocols::Tcp
+                {
+                    return false;
+                }
+                let ihl = (ipv4.get_header_length() as usize) * 4;
+                if data.len() < ihl + 4 {
+                    return false;
+                }
+                let sport = u16::from_be_bytes([data[ihl], data[ihl + 1]]);
+                let dport = u16::from_be_bytes([data[ihl + 2], data[ihl + 3]]);
+                sport == self.remote_port && dport == self.local_port
+            }
+            (6, IpAddr::V6(expected_src)) => {
+                let Some(ip6) = crate::virtual_ipv6::packet(data) else {
+                    return false;
+                };
+                if ip6.get_source() != expected_src || data.len() < 44 || data[6] != 6 {
+                    return false;
+                }
+                let sport = u16::from_be_bytes([data[40], data[41]]);
+                let dport = u16::from_be_bytes([data[42], data[43]]);
+                sport == self.remote_port && dport == self.local_port
+            }
+            _ => false,
+        }
+    }
+}
+
 /// 全局唯一共享 TUN 网卡宿主（多虚拟网络共用单一三层 TUN 接口 + 按网络独立有界非阻塞队列）。
 #[derive(Clone)]
 pub(crate) struct SharedTunHost {
@@ -196,8 +248,14 @@ pub(crate) struct SharedTunHost {
     proxy_handle: Arc<RwLock<Option<ProxyStackHandle>>>,
     device: Arc<tokio::sync::Mutex<Option<Arc<AsyncDevice>>>>,
     sender: Sender<TransmissionBytes>,
-    receiver: Arc<tokio::sync::Mutex<Option<Receiver<TransmissionBytes>>>>,
+    receiver: Arc<tokio::sync::Mutex<Receiver<TransmissionBytes>>>,
+    up_bytes: Arc<AtomicU64>,
+    down_bytes: Arc<AtomicU64>,
+    virtual_control_intercepts: Arc<RwLock<HashMap<u64, VirtualControlIntercept>>>,
+    next_intercept_id: Arc<AtomicU64>,
+    #[cfg(not(target_os = "android"))]
     applied_v4: Arc<tokio::sync::Mutex<Vec<(Ipv4Addr, u8)>>>,
+    #[cfg(not(target_os = "android"))]
     applied_v6: Arc<tokio::sync::Mutex<Vec<(Ipv6Addr, u8)>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     ipv6_routes: Arc<tokio::sync::Mutex<Option<crate::system_subnet_routes::VirtualIpv6Routes>>>,
@@ -220,14 +278,60 @@ impl SharedTunHost {
             proxy_handle: Arc::new(RwLock::new(None)),
             device: Arc::new(tokio::sync::Mutex::new(None)),
             sender,
-            receiver: Arc::new(tokio::sync::Mutex::new(Some(receiver))),
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            up_bytes: Arc::new(AtomicU64::new(0)),
+            down_bytes: Arc::new(AtomicU64::new(0)),
+            virtual_control_intercepts: Arc::new(RwLock::new(HashMap::new())),
+            next_intercept_id: Arc::new(AtomicU64::new(1)),
+            #[cfg(not(target_os = "android"))]
             applied_v4: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            #[cfg(not(target_os = "android"))]
             applied_v6: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
             ipv6_routes: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
             system_routes: Arc::new(tokio::sync::Mutex::new(None)),
             io_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn traffic_bytes(&self) -> (u64, u64) {
+        (
+            self.up_bytes.load(Ordering::Relaxed),
+            self.down_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn register_virtual_control_intercept(&self, entry: VirtualControlIntercept) -> u64 {
+        let id = self.next_intercept_id.fetch_add(1, Ordering::Relaxed);
+        self.virtual_control_intercepts.write().insert(id, entry);
+        id
+    }
+
+    pub fn unregister_virtual_control_intercept(&self, id: u64) {
+        self.virtual_control_intercepts.write().remove(&id);
+    }
+
+    pub fn send_virtual_packet(&self, network_id: NetworkId, pkt: TransmissionBytes) -> bool {
+        if let Some(q) = self.queues.read().get(&network_id) {
+            return q.tx.try_send(QueuedTunAction::Virtual(pkt)).is_ok();
+        }
+        false
+    }
+
+    pub fn find_binding_for_target(&self, target_ip: IpAddr) -> Option<NetworkTunBinding> {
+        let guard = self.dispatch.inner.read();
+        match target_ip {
+            IpAddr::V4(v4) => guard
+                .values()
+                .find(|b| {
+                    b.net_v4.contains(&v4) || b.remote_subnets.iter().any(|r| r.net.contains(&v4))
+                })
+                .cloned(),
+            IpAddr::V6(v6) => guard
+                .values()
+                .find(|b| b.net_v6.is_some_and(|n| n.contains(&v6)))
+                .cloned(),
         }
     }
 
@@ -345,12 +449,58 @@ impl SharedTunHost {
                 {
                     continue;
                 }
+                let matched_tx = {
+                    let intercepts = host.virtual_control_intercepts.read();
+                    intercepts
+                        .values()
+                        .find(|entry| entry.matches_inbound(network_id, data.as_ref()))
+                        .map(|entry| entry.tx.clone())
+                };
+                if let Some(ctrl_tx) = matched_tx {
+                    let _ = ctrl_tx.try_send(data);
+                    continue;
+                }
                 if host.sender.send(data).await.is_err() {
                     break;
                 }
             }
         });
         (tx, proxy_task)
+    }
+
+    fn spawn_tun_io_tasks(&self, device: Arc<AsyncDevice>) -> Vec<SubTask> {
+        let read_dev = device.clone();
+        let host_reader = self.clone();
+        let up_counter = self.up_bytes.clone();
+        let out_task = self.task_group.spawn_restartable(async move {
+            let mut framed = DeviceFramedRead::new(read_dev, BytesCodec::new());
+            framed.set_read_buffer_size(2048);
+            while let Some(res) = framed.next().await {
+                let Ok(pkt) = res else {
+                    break;
+                };
+                up_counter.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                // 全链路无阻塞非阻塞分流（try_send 满队即丢，彻底消除共享 TUN 跨网队头阻塞）
+                host_reader.route_packet_nonblocking(pkt);
+            }
+        });
+
+        let receiver_arc = self.receiver.clone();
+        let down_counter = self.down_bytes.clone();
+        let in_task = self.task_group.spawn_restartable(async move {
+            let mut framed = DeviceFramedWrite::new(device, BytesCodec::new());
+            let mut rx = receiver_arc.lock().await;
+            while let Some(pkt) = rx.recv().await {
+                let pkt_len = pkt.len() as u64;
+                if let Err(err) = framed.send(pkt).await {
+                    log::error!("shared TUN write error: {err:?}");
+                    break;
+                }
+                down_counter.fetch_add(pkt_len, Ordering::Relaxed);
+            }
+        });
+
+        vec![in_task, out_task]
     }
 
     pub async fn ensure_started(
@@ -375,40 +525,27 @@ impl SharedTunHost {
             cfg = cfg.set_tun_fd(fd);
         }
         let device = Arc::new(create_device(cfg)?);
-        let receiver = self
-            .receiver
-            .lock()
-            .await
-            .take()
-            .context("shared TUN receiver already consumed")?;
+        let tasks = self.spawn_tun_io_tasks(device.clone());
+        self.io_tasks.lock().await.extend(tasks);
+        *dev_guard = Some(device);
+        Ok(())
+    }
 
-        let read_dev = device.clone();
-        let host_reader = self.clone();
-        let out_task = self.task_group.spawn_restartable(async move {
-            let mut framed = DeviceFramedRead::new(read_dev, BytesCodec::new());
-            framed.set_read_buffer_size(2048);
-            while let Some(res) = framed.next().await {
-                let Ok(pkt) = res else {
-                    break;
-                };
-                // 全链路无阻塞非阻塞分流（try_send 满队即丢，彻底消除共享 TUN 跨网队头阻塞）
-                host_reader.route_packet_nonblocking(pkt);
-            }
-        });
-
-        let write_dev = device.clone();
-        let in_task = self.task_group.spawn_restartable(async move {
-            let mut framed = DeviceFramedWrite::new(write_dev, BytesCodec::new());
-            let mut rx = receiver;
-            while let Some(pkt) = rx.recv().await {
-                if let Err(err) = framed.send(pkt).await {
-                    log::error!("shared TUN write error: {err:?}");
-                    break;
-                }
-            }
-        });
-
-        self.io_tasks.lock().await.extend([in_task, out_task]);
+    /// 运行期热替换底层 TUN `OwnedFd`（供 Android `VpnService` 重建后无缝接管新通道）。
+    #[cfg(unix)]
+    pub async fn rebind_tun_fd(&self, new_fd: std::os::fd::OwnedFd) -> anyhow::Result<()> {
+        let mut dev_guard = self.device.lock().await;
+        let old_tasks = std::mem::take(&mut *self.io_tasks.lock().await);
+        for task in old_tasks {
+            task.stop().await;
+        }
+        *dev_guard = None;
+        let cfg = DeviceConfig::default()
+            .set_device_mode(DeviceMode::Tun)
+            .set_tun_fd(new_fd);
+        let device = Arc::new(create_device(cfg)?);
+        let tasks = self.spawn_tun_io_tasks(device.clone());
+        self.io_tasks.lock().await.extend(tasks);
         *dev_guard = Some(device);
         Ok(())
     }
@@ -764,5 +901,30 @@ mod tests {
             Ipv4Addr::new(100, 64, 20, 9),
         ));
         assert!(rx_b.try_recv().is_ok());
+    }
+
+    #[test]
+    fn virtual_control_intercept_matches_only_expected_tuple() {
+        let net_a = NetworkId([0xaa; 32]);
+        let net_b = NetworkId([0xbb; 32]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let intercept = VirtualControlIntercept {
+            network_id: net_a,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 10, 1)),
+            remote_port: 53531,
+            local_port: 41234,
+            tx,
+        };
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&[100, 64, 10, 1]);
+        pkt[16..20].copy_from_slice(&[100, 64, 10, 2]);
+        pkt[20..22].copy_from_slice(&53531u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&41234u16.to_be_bytes());
+        assert!(intercept.matches_inbound(net_a, &pkt));
+        assert!(!intercept.matches_inbound(net_b, &pkt));
+        pkt[20..22].copy_from_slice(&53532u16.to_be_bytes());
+        assert!(!intercept.matches_inbound(net_a, &pkt));
     }
 }

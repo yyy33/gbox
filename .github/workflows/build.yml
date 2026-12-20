@@ -263,11 +263,22 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Setup Android NDK
+      - name: Setup Android NDK & SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install NDK r27d
-        run: sdkmanager "ndk;27.3.13750724"
+      - name: Install NDK r27d & Android 15 SDK
+        run: sdkmanager "ndk;27.3.13750724" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -278,18 +289,30 @@ jobs:
         run: |
           toolchain="$ANDROID_SDK_ROOT/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export PATH="$toolchain:$PATH"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android31-clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android31-clang"
           export AR_aarch64_linux_android="$toolchain/llvm-ar"
           cargo build --locked --release -p vnt-jni --target aarch64-linux-android
-          "$toolchain/llvm-nm" -D --defined-only target/aarch64-linux-android/release/libvnt_jni.so | grep -q Java_com_vnt_VntManager_nativeInit
+          "$toolchain/llvm-nm" -D --defined-only target/aarch64-linux-android/release/libvnt_jni.so | grep -q Java_com_gbox_android_nativebridge_GboxNative_nativeInit
           "$toolchain/llvm-readelf" -l target/aarch64-linux-android/release/libvnt_jni.so | awk '/ LOAD / { found=1; if ($NF != "0x4000") bad=1 } END { exit (!found || bad) }'
           ls -lh target/aarch64-linux-android/release/libvnt_jni.so
           stat -c "SIZE_BYTES=%s" target/aarch64-linux-android/release/libvnt_jni.so
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libvnt_jni.so android/app/src/main/jniLibs/arm64-v8a/libvnt_jni.so
+
+      - name: Run Android unit tests & build Debug APK
+        working-directory: android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 
       - name: Upload Android JNI artifact
         uses: actions/upload-artifact@v4
         with:
           name: gbox-android-aarch64-jni
           path: target/aarch64-linux-android/release/libvnt_jni.so
+
+      - name: Upload Android Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gbox-android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk

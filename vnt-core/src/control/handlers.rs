@@ -93,6 +93,7 @@ fn handle_sync_request(
             state.hub.flush_dns();
             HandleOutcome::ok(json!({ "flushed": true }))
         }
+        "daemon.capabilities" => HandleOutcome::ok(state.hub.compiled_capabilities_json()),
         _ => return None,
     };
     Some(out)
@@ -105,6 +106,18 @@ async fn handle_config_rpc(
     params: &Value,
 ) -> HandleOutcome {
     match method {
+        "config.pull" => {
+            let Some(ref bridge) = state.bridge else {
+                return HandleOutcome::err(501, "当前宿主未注册 ConfigBridge，不支持 config.pull");
+            };
+            match bridge.read_disk_toml() {
+                Ok(raw) => HandleOutcome::ok(json!({
+                    "toml": raw,
+                    "path": bridge.config_path_display(),
+                })),
+                Err(e) => err_400(e),
+            }
+        }
         "config.push" => {
             let Some(ref bridge) = state.bridge else {
                 return HandleOutcome::err(501, "当前宿主未注册 ConfigBridge，不支持 config.push");
@@ -172,6 +185,17 @@ async fn handle_net_rpc(state: &ControlServerState, method: &str, params: &Value
             Ok(name) => match state.hub.peers_of(name).await {
                 Ok(peers) => HandleOutcome::ok(json!({ "network": name, "peers": peers })),
                 Err(e) => HandleOutcome::err(404, format!("{e:#}")),
+            },
+            Err(e) => e,
+        },
+        "net.invite" => match require_str(params, "name") {
+            Ok(name) => match state
+                .hub
+                .create_network_invite(name, state.bridge.as_deref())
+                .await
+            {
+                Ok(uri) => HandleOutcome::ok(json!({ "network": name, "invite": uri })),
+                Err(e) => err_400(e),
             },
             Err(e) => e,
         },

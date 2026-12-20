@@ -1,0 +1,39 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="toggle_vpn"
+        android:enabled="true"
+        android:icon="@drawable/ic_gbox_tile"
+        android:shortcutShortLabel="@string/shortcut_toggle_vpn"
+        android:shortcutLongLabel="@string/shortcut_toggle_vpn">
+        <intent
+            android:action="com.gbox.android.ACTION_TOGGLE_VPN"
+            android:targetPackage="com.gbox.android"
+            android:targetClass="com.gbox.android.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="profile_default"
+        android:enabled="true"
+        android:icon="@drawable/ic_gbox_tile"
+        android:shortcutShortLabel="@string/shortcut_profile_default"
+        android:shortcutLongLabel="@string/shortcut_profile_default">
+        <intent
+            android:action="com.gbox.android.ACTION_SWITCH_PROFILE"
+            android:targetPackage="com.gbox.android"
+            android:targetClass="com.gbox.android.MainActivity">
+            <extra android:name="profile_name" android:value="default" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="profile_direct"
+        android:enabled="true"
+        android:icon="@drawable/ic_gbox_tile"
+        android:shortcutShortLabel="@string/shortcut_profile_direct"
+        android:shortcutLongLabel="@string/shortcut_profile_direct">
+        <intent
+            android:action="com.gbox.android.ACTION_SWITCH_PROFILE"
+            android:targetPackage="com.gbox.android"
+            android:targetClass="com.gbox.android.MainActivity">
+            <extra android:name="profile_name" android:value="direct" />
+        </intent>
+    </shortcut>
+</shortcuts>

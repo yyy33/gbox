@@ -225,6 +225,16 @@ impl NodePool {
             .unwrap_or_default()
     }
 
+    /// 切网（Wi-Fi ↔ 5G）时清除旧网络下的节点熔断冷却期，便于新网络立即恢复可用选路。
+    pub fn reset_circuits(&self) {
+        let mut st = self.inner.write();
+        for m in st.health.values_mut() {
+            m.circuit_open_until = None;
+            m.consecutive_failures = 0;
+            m.trip_count = 0;
+        }
+    }
+
     /// 解析规则目标（node 名 / group 名 / `net:<name>`）为当前最佳候选与待切状态（无抖动、不断流切换）。
     pub fn select_target(&self, target: &str) -> Option<ResolvedCandidate> {
         let effective_target = {

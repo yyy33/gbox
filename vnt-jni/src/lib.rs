@@ -1,80 +1,173 @@
-use anyhow::Context;
-use jni::JNIEnv;
-use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jint, jlong, jstring};
-use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
-use tokio::runtime::Runtime;
-use tokio_util::sync::CancellationToken;
-use vnt_core::api::VntApi;
-use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
-use vnt_core::log_manager::LogManager;
-use vnt_core::nat::{NetInput, SubnetMapping};
-use vnt_core::network_info::{ChangeOutcome, RuntimeChange, RuntimeChangeManager, RuntimeEvent};
-use vnt_core::port_mapping::PortMapping;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-/// 全局状态管理
-struct GlobalState {
-    /// Tokio运行时（Arc包装以便多线程访问）
+use anyhow::{Context, bail};
+use ipnet::Ipv4Net;
+use jni::JNIEnv;
+use jni::JavaVM;
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::sys::{jboolean, jint, jstring};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+use vnt_core::capabilities::CapabilitySet;
+use vnt_core::config_toml::{
+    GboxFileConfig, NetworkSection, append_network_to_file, apply_profile_mutation_to_config,
+    default_template_toml, load_editable_file_config, render_toml_with_profile_mutation,
+    save_editable_file_config, validate_toml_str, write_toml_atomic,
+};
+use vnt_core::context::config::KernelConfig;
+use vnt_core::control::handlers::{ControlServerState, handle_request};
+use vnt_core::control::{ControlConfigBridge, ControlResponse, now_unix_ms};
+use vnt_core::core::kernel_hub::{KernelHub, KernelStartOptions};
+use vnt_core::governance::{
+    CapabilityGrantRecord, GovernanceSnapshot, GovernanceState, RevocationRecord,
+    default_governance_file_path,
+};
+use vnt_core::identity::{
+    InvitePayload, NetworkRootFile, NodeKeypair, NodePublicId, normalize_network_name,
+};
+use vnt_core::log_manager::LogManager;
+use vnt_core::rules::{extract_android_vpn_bypass_packages, resolve_android_rules};
+use vnt_core::uid::{UidLookupQuery, UidProtocol, UidResolver};
+
+struct JniContext {
     runtime: Arc<Runtime>,
-    /// 配置管理器：组网实例的生命周期持有者
-    managers: HashMap<i64, Arc<tokio::sync::Mutex<RuntimeChangeManager>>>,
-    /// 创建中的实例也登记令牌，使销毁可以取消启动。
-    shutdown_tokens: HashMap<i64, CancellationToken>,
-    /// API实例
-    vnt_apis: HashMap<i64, VntApi>,
-    /// 按 handle 管理的实例日志（每个实例保留最近 50 条）
-    logs: Arc<LogManager>,
-    /// nextEvent 收到的最新快照，等待 applyRuntimeChange 消费
-    pending_changes: HashMap<i64, RuntimeChange>,
+    de_config_dir: PathBuf,
+    cache_dir: PathBuf,
+    callback: Arc<AndroidCallbackBridge>,
+    log_manager: Arc<LogManager>,
+    hub: tokio::sync::Mutex<Option<Arc<KernelHub>>>,
+    op_lock: tokio::sync::Mutex<()>,
 }
 
-impl GlobalState {
-    fn new() -> anyhow::Result<Self> {
-        Ok(Self {
-            runtime: Arc::new(Runtime::new()?),
-            managers: HashMap::new(),
-            shutdown_tokens: HashMap::new(),
-            vnt_apis: HashMap::new(),
-            logs: Arc::new(LogManager::new()),
-            pending_changes: HashMap::new(),
-        })
-    }
+static JNI_CTX: OnceLock<Mutex<Option<Arc<JniContext>>>> = OnceLock::new();
 
-    fn stop(self) {
-        self.runtime.block_on(async {
-            for manager in self.managers.into_values() {
-                manager.lock().await.stop().await;
-            }
+fn ctx_slot() -> &'static Mutex<Option<Arc<JniContext>>> {
+    JNI_CTX.get_or_init(|| Mutex::new(None))
+}
+
+fn current_ctx() -> anyhow::Result<Arc<JniContext>> {
+    ctx_slot()
+        .lock()
+        .clone()
+        .context("GboxNative not initialized; call nativeInit first")
+}
+
+struct AndroidCallbackBridge {
+    jvm: JavaVM,
+    callback: GlobalRef,
+}
+
+impl AndroidCallbackBridge {
+    fn resolve_package_uid(&self, package_name: &str) -> Option<u32> {
+        let mut env = self.jvm.attach_current_thread_as_daemon().ok()?;
+        let pkg_jstr = env.new_string(package_name).ok()?;
+        let ret = env
+            .call_method(
+                self.callback.as_obj(),
+                "resolvePackageUid",
+                "(Ljava/lang/String;)I",
+                &[JValue::Object(&pkg_jstr)],
+            )
+            .ok()?
+            .i()
+            .ok()?;
+        if ret >= 0 { Some(ret as u32) } else { None }
+    }
+}
+
+impl UidResolver for AndroidCallbackBridge {
+    fn resolve_uid(&self, query: UidLookupQuery) -> Option<u32> {
+        let mut env = self.jvm.attach_current_thread_as_daemon().ok()?;
+        let proto_code: jint = match query.protocol {
+            UidProtocol::Tcp => 6,
+            UidProtocol::Udp => 17,
+        };
+        let src_ip = env.new_string(query.src.ip().to_string()).ok()?;
+        let dst_ip = env.new_string(query.dst.ip().to_string()).ok()?;
+        let ret = env
+            .call_method(
+                self.callback.as_obj(),
+                "resolveUid",
+                "(ILjava/lang/String;ILjava/lang/String;I)I",
+                &[
+                    JValue::Int(proto_code),
+                    JValue::Object(&src_ip),
+                    JValue::Int(query.src.port() as jint),
+                    JValue::Object(&dst_ip),
+                    JValue::Int(query.dst.port() as jint),
+                ],
+            )
+            .ok()?
+            .i()
+            .ok()?;
+        if ret >= 0 { Some(ret as u32) } else { None }
+    }
+}
+
+struct AndroidConfigBridge {
+    conf_path: PathBuf,
+    conf_dir: PathBuf,
+    cache_dir: PathBuf,
+    callback: Arc<AndroidCallbackBridge>,
+}
+
+impl AndroidConfigBridge {
+    fn resolve_pkg_rules(&self, cfg: &mut KernelConfig) {
+        cfg.proxy.cache_dir = Some(self.cache_dir.clone());
+        cfg.proxy.rules = resolve_android_rules(&cfg.proxy.rules, &|pkg| {
+            self.callback.resolve_package_uid(pkg)
         });
     }
 }
 
-lazy_static::lazy_static! {
-    static ref GLOBAL_STATE: Mutex<Option<GlobalState>> = Mutex::new(None);
+impl ControlConfigBridge for AndroidConfigBridge {
+    fn validate_toml(&self, raw_toml: &str) -> anyhow::Result<KernelConfig> {
+        let mut resolved = validate_toml_str(raw_toml, &self.conf_path, &self.conf_dir, true)?;
+        self.resolve_pkg_rules(&mut resolved.kernel_config);
+        Ok(resolved.kernel_config)
+    }
+
+    fn read_disk_toml(&self) -> anyhow::Result<String> {
+        std::fs::read_to_string(&self.conf_path)
+            .with_context(|| format!("读取磁盘配置文件失败: {}", self.conf_path.display()))
+    }
+
+    fn commit_toml_atomic(&self, raw_toml: &str) -> anyhow::Result<()> {
+        write_toml_atomic(&self.conf_path, raw_toml)
+    }
+
+    fn list_profiles_from_toml(&self, raw_toml: &str) -> anyhow::Result<Value> {
+        vnt_core::config_toml::list_profiles_from_toml(raw_toml)
+    }
+
+    fn apply_profile_mutation(
+        &self,
+        raw_toml: &str,
+        op: &str,
+        params: &Value,
+    ) -> anyhow::Result<(String, Value)> {
+        render_toml_with_profile_mutation(raw_toml, op, params)
+    }
+
+    fn config_path_display(&self) -> String {
+        self.conf_path.display().to_string()
+    }
 }
 
-// 旧 Java 对象可能在重新初始化后继续调用 JNI，句柄在进程内不重复使用。
-static NEXT_NETWORK_ID: AtomicI64 = AtomicI64::new(1);
-
-/// 从 panic payload 中提取错误消息
 fn panic_message(e: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = e.downcast_ref::<&str>() {
         s.to_string()
     } else if let Some(s) = e.downcast_ref::<String>() {
         s.clone()
     } else {
-        "unknown panic".to_string()
+        "unknown native panic".to_string()
     }
 }
 
-/// 捕获闭包内的 panic，转为 Err(消息)，防止 panic 跨 FFI unwind 导致宿主 abort
 fn catch_jni_panic<F, T>(f: F) -> Result<T, String>
 where
     F: FnOnce() -> T,
@@ -82,1338 +175,669 @@ where
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(panic_message)
 }
 
-/// JNI 导出函数的 panic 防护：panic 时向 JVM 抛出异常并返回默认值
-macro_rules! jni_guard {
-    ($env:ident, $default_ret:expr, { $($body:tt)* }) => {{
-        match catch_jni_panic(|| {
-            $($body)*
-        }) {
-            Ok(v) => v,
-            Err(msg) => {
-                let _ = $env.throw(format!("VNT native panic: {}", msg));
-                $default_ret
-            }
-        }
-    }};
+fn to_jstring(env: &mut JNIEnv<'_>, s: &str) -> jstring {
+    env.new_string(s)
+        .unwrap_or_else(|_| JObject::null().into())
+        .into_raw()
 }
 
-/// 初始化JNI模块
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntManager_nativeInit(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jboolean {
-    jni_guard!(env, 0, {
-        let mut state = GLOBAL_STATE.lock();
-        if state.is_some() {
-            return 1; // 已经初始化
-        }
-        vnt_core::ensure_rustls_crypto_provider();
-
-        match GlobalState::new() {
-            Ok(global_state) => {
-                *state = Some(global_state);
-                1
-            }
-            Err(e) => {
-                let _ = env.throw(format!("Failed to initialize VNT: {:?}", e));
-                0
-            }
-        }
-    })
+fn json_ok(data: Value) -> String {
+    json!({ "ok": true, "data": data }).to_string()
 }
 
-/// 销毁JNI模块
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntManager_nativeDestroy(_env: JNIEnv, _class: JClass) {
-    let _ = catch_jni_panic(destroy);
+fn json_err(err: impl std::fmt::Display) -> String {
+    json!({ "ok": false, "error": format!("{err:#}") }).to_string()
 }
 
-fn destroy() {
-    let state = GLOBAL_STATE.lock().take();
-    let Some(state) = state else {
-        return;
+fn wrap_json_result(env: &mut JNIEnv<'_>, res: anyhow::Result<Value>) -> jstring {
+    let text = match res {
+        Ok(data) => json_ok(data),
+        Err(err) => json_err(err),
     };
-    for shutdown in state.shutdown_tokens.values() {
-        shutdown.cancel();
-    }
-
-    // 停止实例和销毁 Tokio runtime 都可能等待，由后台线程处理。
-    if let Err(error) = std::thread::Builder::new()
-        .name("vnt-jni-destroy".into())
-        .spawn(move || state.stop())
-    {
-        log::error!("Failed to start VNT cleanup thread: {error}");
-    }
+    to_jstring(env, &text)
 }
 
-/// 创建网络实例
+#[cfg(unix)]
+unsafe fn take_owned_fd(raw: jint) -> Option<OwnedFd> {
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn extract_vpn_plan_from_toml(
+    raw_toml: &str,
+    conf_path: &Path,
+    conf_dir: &Path,
+) -> anyhow::Result<Value> {
+    let resolved = validate_toml_str(raw_toml, conf_path, conf_dir, false)?;
+    let kc = &resolved.kernel_config;
+    let bypass_packages = extract_android_vpn_bypass_packages(&kc.proxy.rules);
+    let has_non_direct_rules = kc.proxy.rules.iter().any(|r| {
+        !matches!(
+            r.action,
+            vnt_core::rules::RuleAction::Direct | vnt_core::rules::RuleAction::Bypass
+        )
+    });
+    let networks_enabled = kc.networks.len();
+    let networks_total = networks_enabled + kc.disabled_networks.len();
+    Ok(json!({
+        "mtu": kc.global.mtu.unwrap_or(vnt_core::context::config::DEFAULT_MTU),
+        "dns_listen": kc.global.dns_listen.map(|a| a.to_string()),
+        "hijack_tun_53": kc.proxy.dns_hijack_tun_53,
+        "proxy_enabled": kc.proxy.proxy_enabled,
+        "has_non_direct_rules": has_non_direct_rules,
+        "fakeip_enabled": kc.proxy.dns_fakeip.enabled,
+        "fakeip_v4": kc.proxy.dns_fakeip.ipv4_cidr.to_string(),
+        "fakeip_v6": kc.proxy.dns_fakeip.ipv6_cidr.map(|v| v.to_string()),
+        "bypass_packages": bypass_packages,
+        "networks_enabled": networks_enabled,
+        "networks_total": networks_total,
+    }))
+}
+
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntManager_nativeCreateNetwork<'local>(
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeInit<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
-    config_json: JString<'local>,
-) -> jlong {
-    jni_guard!(env, -1, {
-        let result = create_network(|| {
-            let config_str: String = env.get_string(&config_json)?.into();
-            parse_network_config(&config_str)
+    de_config_dir: JString<'local>,
+    cache_dir: JString<'local>,
+    callback: JObject<'local>,
+) -> jboolean {
+    match catch_jni_panic(|| -> anyhow::Result<()> {
+        vnt_core::ensure_rustls_crypto_provider();
+        let cfg_str: String = env.get_string(&de_config_dir)?.into();
+        let cache_str: String = env.get_string(&cache_dir)?.into();
+        let jvm = env.get_java_vm()?;
+        let callback_ref = env.new_global_ref(callback)?;
+
+        let cfg_path = PathBuf::from(cfg_str);
+        let cache_path = PathBuf::from(cache_str);
+        std::fs::create_dir_all(&cfg_path)?;
+        std::fs::create_dir_all(&cache_path)?;
+        vnt_core::utils::device_id::set_device_id_dir(cfg_path.clone());
+
+        let mut slot = ctx_slot().lock();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?,
+        );
+        let ctx = Arc::new(JniContext {
+            runtime,
+            de_config_dir: cfg_path,
+            cache_dir: cache_path,
+            callback: Arc::new(AndroidCallbackBridge {
+                jvm,
+                callback: callback_ref,
+            }),
+            log_manager: Arc::new(LogManager::new()),
+            hub: tokio::sync::Mutex::new(None),
+            op_lock: tokio::sync::Mutex::new(()),
+        });
+        *slot = Some(ctx);
+        Ok(())
+    }) {
+        Ok(Ok(())) => 1,
+        Ok(Err(err)) => {
+            log::error!("nativeInit failed: {err:#}");
+            0
+        }
+        Err(panic_msg) => {
+            log::error!("nativeInit panic: {panic_msg}");
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let _ = catch_jni_panic(|| {
+        let taken = ctx_slot().lock().take();
+        if let Some(ctx) = taken {
+            ctx.runtime.block_on(async {
+                let mut guard = ctx.hub.lock().await;
+                if let Some(hub) = guard.take() {
+                    hub.stop().await;
+                }
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeStartKernel<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    toml_str: JString<'local>,
+    tun_fd: jint,
+) -> jstring {
+    let res = catch_jni_panic(|| -> anyhow::Result<Value> {
+        #[cfg(unix)]
+        let owned_fd = unsafe { take_owned_fd(tun_fd) };
+        let raw_toml: String = env.get_string(&toml_str)?.into();
+        let ctx = current_ctx()?;
+        let conf_path = ctx.de_config_dir.join("gbox.toml");
+        let id_path = ctx.de_config_dir.join("node.key");
+        let gov_dir = ctx.de_config_dir.join("governance");
+
+        let bridge = Arc::new(AndroidConfigBridge {
+            conf_path: conf_path.clone(),
+            conf_dir: ctx.de_config_dir.clone(),
+            cache_dir: ctx.cache_dir.clone(),
+            callback: ctx.callback.clone(),
+        });
+        let kernel_cfg = bridge.validate_toml(&raw_toml)?;
+        let vpn_plan = extract_vpn_plan_from_toml(&raw_toml, &conf_path, &ctx.de_config_dir)?;
+
+        let rt = ctx.runtime.clone();
+        let geometry = rt.block_on(async {
+            let _op = ctx.op_lock.lock().await;
+            let mut hub_guard = ctx.hub.lock().await;
+            if let Some(old) = hub_guard.take() {
+                old.stop().await;
+            }
+            let opts = KernelStartOptions {
+                bridge: Some(bridge),
+                uid_resolver: Some(ctx.callback.clone()),
+                #[cfg(unix)]
+                tun_fd: owned_fd,
+                id_path_override: Some(id_path),
+                gov_dir_override: Some(gov_dir),
+                cache_dir_override: Some(ctx.cache_dir.clone()),
+            };
+            let hub =
+                KernelHub::start_with_options(kernel_cfg, ctx.log_manager.clone(), opts).await?;
+            let geom = hub.vpn_geometry_json().await;
+            *hub_guard = Some(hub);
+            anyhow::Ok(geom)
+        })?;
+
+        Ok(json!({
+            "geometry": geometry,
+            "vpn_plan": vpn_plan,
+        }))
+    });
+
+    match res {
+        Ok(inner) => wrap_json_result(&mut env, inner),
+        Err(msg) => to_jstring(&mut env, &json_err(msg)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeRebindTunFd(
+    mut env: JNIEnv,
+    _class: JClass,
+    tun_fd: jint,
+) -> jstring {
+    let res = catch_jni_panic(|| -> anyhow::Result<Value> {
+        #[cfg(unix)]
+        let owned_fd = unsafe { take_owned_fd(tun_fd) }
+            .context("rebindTunFd requires a valid non-negative fd")?;
+        let ctx = current_ctx()?;
+        ctx.runtime.block_on(async {
+            let hub = ctx
+                .hub
+                .lock()
+                .await
+                .clone()
+                .context("KernelHub is not running")?;
+            #[cfg(unix)]
+            hub.rebind_tun_fd(owned_fd).await?;
+            let geom = hub.vpn_geometry_json().await;
+            anyhow::Ok(json!({ "geometry": geom }))
+        })
+    });
+    match res {
+        Ok(inner) => wrap_json_result(&mut env, inner),
+        Err(msg) => to_jstring(&mut env, &json_err(msg)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeStopKernel(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = catch_jni_panic(|| -> anyhow::Result<Value> {
+        let ctx = current_ctx()?;
+        ctx.runtime.block_on(async {
+            let _op = ctx.op_lock.lock().await;
+            let mut guard = ctx.hub.lock().await;
+            if let Some(hub) = guard.take() {
+                hub.stop().await;
+            }
+            anyhow::Ok(json!({ "stopped": true }))
+        })
+    });
+    match res {
+        Ok(inner) => wrap_json_result(&mut env, inner),
+        Err(msg) => to_jstring(&mut env, &json_err(msg)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeOnNetworkChanged(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = catch_jni_panic(|| -> anyhow::Result<Value> {
+        let ctx = current_ctx()?;
+        ctx.runtime.block_on(async {
+            let hub_opt = ctx.hub.lock().await.clone();
+            if let Some(hub) = hub_opt {
+                hub.trigger_network_change().await;
+                Ok(json!({ "refreshed": true }))
+            } else {
+                Ok(json!({ "refreshed": false }))
+            }
+        })
+    });
+    match res {
+        Ok(inner) => wrap_json_result(&mut env, inner),
+        Err(msg) => to_jstring(&mut env, &json_err(msg)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeLocalRpc<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    method: JString<'local>,
+    params_json: JString<'local>,
+) -> jstring {
+    let res = catch_jni_panic(|| -> ControlResponse {
+        let Ok(method_str): Result<String, _> = env.get_string(&method).map(Into::into) else {
+            return ControlResponse::err(400, "invalid method string");
+        };
+        let Ok(params_str): Result<String, _> = env.get_string(&params_json).map(Into::into) else {
+            return ControlResponse::err(400, "invalid params string");
+        };
+        let params: Value = if params_str.trim().is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_str(&params_str) {
+                Ok(v) => v,
+                Err(e) => return ControlResponse::err(400, format!("invalid params json: {e}")),
+            }
+        };
+        let Ok(ctx) = current_ctx() else {
+            return ControlResponse::err(503, "GboxNative not initialized");
+        };
+        let conf_path = ctx.de_config_dir.join("gbox.toml");
+        let bridge: Arc<dyn ControlConfigBridge> = Arc::new(AndroidConfigBridge {
+            conf_path,
+            conf_dir: ctx.de_config_dir.clone(),
+            cache_dir: ctx.cache_dir.clone(),
+            callback: ctx.callback.clone(),
         });
 
-        match result {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = env.throw(format!("Failed to create network: {:?}", e));
-                -1
+        ctx.runtime.block_on(async {
+            let Some(hub) = ctx.hub.lock().await.clone() else {
+                return ControlResponse::err(503, "KernelHub is not running");
+            };
+            let rollback = hub.control_rollback_manager().clone();
+            let caller = hub.node_keypair().public_id();
+            let state = ControlServerState {
+                hub: hub.clone(),
+                rollback: rollback.clone(),
+                bridge: Some(bridge),
+                caller,
+            };
+            let outcome = handle_request(state, &method_str, params).await;
+            if outcome.rebind_listeners {
+                hub.run_post_response_tasks(&rollback).await;
             }
-        }
-    })
-}
-
-fn create_network(load_config: impl FnOnce() -> anyhow::Result<Config>) -> anyhow::Result<i64> {
-    let shutdown = CancellationToken::new();
-    let (id, runtime, instance_log) = {
-        let mut global_state = GLOBAL_STATE.lock();
-        let state = global_state.as_mut().context("VNT not initialized")?;
-        let id = NEXT_NETWORK_ID.fetch_add(1, Ordering::Relaxed);
-        state.shutdown_tokens.insert(id, shutdown.clone());
-        (
-            id,
-            state.runtime.clone(),
-            state.logs.instance(&id.to_string()),
-        )
-    };
-
-    let result = load_config().and_then(|config| {
-        runtime.block_on(RuntimeChangeManager::new_with_shutdown(
-            config,
-            instance_log,
-            shutdown,
-        ))
+            outcome.response
+        })
     });
 
-    // 只向创建时的全局状态提交实例。
-    let mut global_state = GLOBAL_STATE.lock();
-    let state = global_state
-        .as_mut()
-        .filter(|state| Arc::ptr_eq(&state.runtime, &runtime));
-    match result {
-        Ok(mut manager) => {
-            if let Some(state) = state
-                && state.shutdown_tokens.contains_key(&id)
-            {
-                state
-                    .managers
-                    .insert(id, Arc::new(tokio::sync::Mutex::new(manager)));
-                return Ok(id);
-            }
-            drop(global_state);
-            runtime.block_on(manager.stop());
-            anyhow::bail!("组网启动已取消");
-        }
-        Err(error) => {
-            if let Some(state) = state {
-                state.shutdown_tokens.remove(&id);
-                state.logs.remove(&id.to_string());
-            }
-            Err(error)
-        }
-    }
-}
-
-fn parse_network_config(config_str: &str) -> anyhow::Result<Config> {
-    parse_config_from_json(config_str)
-}
-
-/// 获取实例最近日志（每个实例保留最后 50 条）
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetLogs(
-    mut env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let logs = {
-                let mut global_state = GLOBAL_STATE.lock();
-                let state = global_state.as_mut().context("VNT not initialized")?;
-                state.logs.clone()
-            };
-            Ok(serde_json::to_string(&logs.logs(&handle.to_string()))?)
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get logs: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取当前网络（网段信息）。
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetNetwork<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let (manager, runtime) = {
-                let global_state = GLOBAL_STATE.lock();
-                let state = global_state.as_ref().context("VNT not initialized")?;
-                let manager = state
-                    .managers
-                    .get(&handle)
-                    .context("Invalid handle")?
-                    .clone();
-                (manager, state.runtime.clone())
-            };
-
-            let network = runtime.block_on(async {
-                let guard = manager.lock().await;
-                guard.current_network().await
-            })?;
-
-            let ipv6_route = network
-                .ipv6_network()
-                .map(|net| net.to_string())
-                .unwrap_or_default();
-            let response_json = serde_json::json!({
-                "success": true,
-                "ip": network.ip.to_string(),
-                "prefix_len": network.prefix_len,
-                "virtual_ipv6": network.ipv6.map(|ip| ip.to_string()).unwrap_or_default(),
-                "virtual_ipv6_prefix_len": network.ipv6_prefix_len,
-                "virtual_ipv6_route": ipv6_route,
-                "gateway": network.gateway.map(|gateway| gateway.to_string()),
-                "broadcast": network.broadcast.to_string(),
-            });
-            Ok(response_json.to_string())
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let response_json = serde_json::json!({
-                    "success": false,
-                    "error": format!("{e:?}"),
-                });
-                let json_str = response_json.to_string();
-                env.new_string(json_str)
-                    .unwrap_or_else(|_| JObject::null().into())
-                    .into_raw()
-            }
-        }
-    })
-}
-
-// Non-Unix hosts do not accept a detached TUN descriptor.
-#[cfg(unix)]
-type TunFd = OwnedFd;
-#[cfg(not(unix))]
-type TunFd = ();
-
-/// # Safety
-/// A nonnegative descriptor must have been detached and transferred exactly once.
-unsafe fn take_tun_fd(raw: jint) -> Option<TunFd> {
-    #[cfg(unix)]
-    {
-        (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = raw;
-        None
-    }
-}
-
-fn start_tun(handle: jlong, tun_fd: Option<TunFd>) -> anyhow::Result<()> {
-    let (manager, runtime) = {
-        let global_state = GLOBAL_STATE.lock();
-        let state = global_state.as_ref().context("VNT not initialized")?;
-        let manager = state
-            .managers
-            .get(&handle)
-            .context("Invalid handle")?
-            .clone();
-        (manager, state.runtime.clone())
+    let resp_json = match res {
+        Ok(resp) => serde_json::to_string(&resp)
+            .unwrap_or_else(|e| json_err(format!("serialize control response failed: {e}"))),
+        Err(msg) => serde_json::to_string(&ControlResponse::err(500, msg)).unwrap_or_default(),
     };
-
-    #[cfg(unix)]
-    runtime.block_on(async {
-        let mut guard = manager.lock().await;
-        guard.start_device_fd(tun_fd).await
-    })?;
-    #[cfg(not(unix))]
-    {
-        let _ = tun_fd;
-        runtime.block_on(async {
-            let mut guard = manager.lock().await;
-            guard.start_device().await
-        })?;
-    }
-    Ok(())
+    to_jstring(&mut env, &resp_json)
 }
 
-/// 启动TUN设备（Android使用，需要传入fd）
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeStartTun<'local>(
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeRemoteRpc<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
-    handle: jlong,
-    tun_fd: jint,
-) -> jboolean {
-    jni_guard!(env, 0, {
-        // SAFETY: The Java caller transfers a detached fd on entry, even
-        // when the handle has already stopped or initialization fails.
-        let tun_fd = unsafe { take_tun_fd(tun_fd) };
-        match start_tun(handle, tun_fd) {
-            Ok(()) => 1,
-            Err(e) => {
-                let _ = env.throw(format!("Failed to start TUN: {:?}", e));
-                0
-            }
-        }
-    })
-}
-
-/// Blocks until the next runtime event. Mirrors
-/// `RuntimeChangeManager::next_event`, the same entry the PC-side cli/web
-/// loops drive: the frontend breaks out of its change loop on
-/// `instance_stopped` and applies the snapshot carried by a `changed` event.
-///
-/// The `changed` event additionally carries the handling plan so the host
-/// can decide upfront whether a new VPN interface — and therefore a new TUN
-/// fd — is required:
-/// - `needs_vpn_rebuild`: NIC fields (virtual IP/MTU/routes/tun name)
-///   changed; the host re-establishes its VPN interface and applies the
-///   same snapshot via `nativeApplyRuntimeChangeFd`.
-/// - `needs_instance_rebuild`: fields that only take effect by rebuilding
-///   the instance (password/outbound interface); native rebuilds the
-///   instance internally. With a device the new fd is still required, so
-///   treat it like `needs_vpn_rebuild`.
-///
-/// Returns `{"event":"instance_stopped"}` or
-/// `{"event":"changed","change":{"config":{...},"routes":[...],
-/// "needs_vpn_rebuild":bool,"needs_instance_rebuild":bool}}`.
-/// The snapshot is kept native-side and is consumed by
-/// nativeApplyRuntimeChange/nativeApplyRuntimeChangeFd.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeNextEvent<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
+    target: JString<'local>,
+    method: JString<'local>,
+    params_json: JString<'local>,
 ) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let (manager, runtime) = {
-                let state = GLOBAL_STATE.lock();
-                let state = state.as_ref().context("VNT not initialized")?;
-                let manager = state
-                    .managers
-                    .get(&handle)
-                    .context("Invalid network handle")?
-                    .clone();
-                (manager, state.runtime.clone())
+    let res = catch_jni_panic(|| -> ControlResponse {
+        let Ok(target_str): Result<String, _> = env.get_string(&target).map(Into::into) else {
+            return ControlResponse::err(400, "invalid target string");
+        };
+        let Ok(method_str): Result<String, _> = env.get_string(&method).map(Into::into) else {
+            return ControlResponse::err(400, "invalid method string");
+        };
+        let Ok(params_str): Result<String, _> = env.get_string(&params_json).map(Into::into) else {
+            return ControlResponse::err(400, "invalid params string");
+        };
+        let params: Value = if params_str.trim().is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_str(&params_str) {
+                Ok(v) => v,
+                Err(e) => return ControlResponse::err(400, format!("invalid params json: {e}")),
+            }
+        };
+        let Ok(ctx) = current_ctx() else {
+            return ControlResponse::err(503, "GboxNative not initialized");
+        };
+        ctx.runtime.block_on(async {
+            let Some(hub) = ctx.hub.lock().await.clone() else {
+                return ControlResponse::err(503, "KernelHub is not running");
             };
-            // 同一次持锁内取事件与处理计划，避免两者之间状态变化
-            let (response, pending) = runtime.block_on(async {
-                let mut guard = manager.lock().await;
-                match guard.next_event().await? {
-                    RuntimeEvent::InstanceStopped => Ok::<_, anyhow::Error>((
-                        serde_json::json!({
-                            "event": "instance_stopped",
-                        }),
-                        None,
-                    )),
-                    RuntimeEvent::Changed(change) => {
-                        let plan = guard.inspect_change(&change);
-                        let response = serde_json::json!({
-                            "event": "changed",
-                            "change": {
-                                "config": {
-                                    "network_name": change.config.network_name,
-                                    "root_pub": change.config.root_pub.map(|id| id.to_b64()),
-                                    "device_id": change.config.device_id,
-                                    "device_name": change.config.device_name,
-                                    "ip": change.config.ip.as_ref().map(ToString::to_string),
-                                    "mtu": change.config.mtu,
-                                },
-                                "routes": change.routes,
-                                "needs_vpn_rebuild": plan.vpn_rebuild,
-                                "needs_instance_rebuild": plan.instance_rebuild,
-                            },
-                        });
-                        Ok((response, Some(*change)))
+            match hub
+                .call_remote_control(&target_str, &method_str, params)
+                .await
+            {
+                Ok(data) => ControlResponse::ok(data),
+                Err(err) => {
+                    if let Some(rpc_err) = err.downcast_ref::<vnt_core::control::ControlRpcError>()
+                    {
+                        ControlResponse::err(rpc_err.status, rpc_err.message.clone())
+                    } else {
+                        ControlResponse::err(502, format!("{err:#}"))
                     }
                 }
+            }
+        })
+    });
+
+    let resp_json = match res {
+        Ok(resp) => serde_json::to_string(&resp).unwrap_or_default(),
+        Err(msg) => serde_json::to_string(&ControlResponse::err(500, msg)).unwrap_or_default(),
+    };
+    to_jstring(&mut env, &resp_json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeConfigAction<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    action_json: JString<'local>,
+) -> jstring {
+    let res = catch_jni_panic(|| -> anyhow::Result<Value> {
+        let raw: String = env.get_string(&action_json)?.into();
+        let req: Value = serde_json::from_str(&raw)?;
+        let ctx = current_ctx()?;
+        handle_config_action(&ctx, &req)
+    });
+    match res {
+        Ok(inner) => wrap_json_result(&mut env, inner),
+        Err(msg) => to_jstring(&mut env, &json_err(msg)),
+    }
+}
+
+fn require_str_field<'a>(req: &'a Value, key: &str) -> anyhow::Result<&'a str> {
+    req.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("缺少参数 '{key}'"))
+}
+
+fn load_network_root_file(
+    conf_dir: &Path,
+    net_name: &str,
+) -> anyhow::Result<(NetworkRootFile, String)> {
+    let normalized = normalize_network_name(net_name)?;
+    let conf_path = conf_dir.join("gbox.toml");
+    let cfg = load_editable_file_config(&conf_path)?;
+    let net = cfg
+        .networks
+        .iter()
+        .find(|n| normalize_network_name(&n.name).ok().as_deref() == Some(&normalized))
+        .ok_or_else(|| anyhow::anyhow!("未找到虚拟网络 '{normalized}'"))?;
+    let root_rel = net
+        .root_key_file
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("网络 '{normalized}' 无本地根密钥，仅创建者可签发"))?;
+    let root_path = vnt_core::utils::paths::resolve_relative_to(conf_dir, root_rel);
+    let root = NetworkRootFile::load(&root_path)?;
+    let peers = net.p2p.peers.clone().unwrap_or_default();
+    let invite = root.to_invite(peers)?.to_uri()?;
+    Ok((root, invite))
+}
+
+fn handle_config_action(ctx: &JniContext, req: &Value) -> anyhow::Result<Value> {
+    let action = require_str_field(req, "action")?;
+    let conf_dir = &ctx.de_config_dir;
+    let conf_path = conf_dir.join("gbox.toml");
+    let id_path = conf_dir.join("node.key");
+    let gov_dir = conf_dir.join("governance");
+
+    match action {
+        "key_show" => {
+            let kp = NodeKeypair::load_or_generate(&id_path)?;
+            Ok(json!({ "node_pub": kp.public_id().to_b64() }))
+        }
+        "default_toml" => Ok(json!({ "toml": default_template_toml() })),
+        "toml_to_json" => {
+            let raw = req
+                .get("toml")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    std::fs::read_to_string(&conf_path).unwrap_or_else(|_| default_template_toml())
+                });
+            let val: toml::Value = toml::from_str(&raw)?;
+            let parsed: GboxFileConfig = val.try_into()?;
+            Ok(json!({
+                "toml": raw,
+                "config": serde_json::to_value(parsed)?,
+            }))
+        }
+        "json_to_toml" => {
+            let cfg_val = req
+                .get("config")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("缺少 'config' 字段"))?;
+            let file_cfg: GboxFileConfig = serde_json::from_value(cfg_val)?;
+            let rendered = toml::to_string_pretty(&file_cfg)?;
+            let _ = validate_toml_str(&rendered, &conf_path, conf_dir, false)?;
+            Ok(json!({ "toml": rendered }))
+        }
+        "extract_vpn_plan" => {
+            let raw = req
+                .get("toml")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    std::fs::read_to_string(&conf_path).unwrap_or_else(|_| default_template_toml())
+                });
+            extract_vpn_plan_from_toml(&raw, &conf_path, conf_dir)
+        }
+        "apply_local_toml" => {
+            let raw = req
+                .get("toml")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("缺少 'toml' 字段"))?;
+            let bridge = AndroidConfigBridge {
+                conf_path: conf_path.clone(),
+                conf_dir: conf_dir.clone(),
+                cache_dir: ctx.cache_dir.clone(),
+                callback: ctx.callback.clone(),
+            };
+            let kernel_cfg = bridge.validate_toml(raw)?;
+            let vpn_plan = extract_vpn_plan_from_toml(raw, &conf_path, conf_dir)?;
+            ctx.runtime.block_on(async {
+                if let Some(hub) = ctx.hub.lock().await.clone() {
+                    hub.apply_runtime_config(kernel_cfg, false).await?;
+                }
+                anyhow::Ok(())
             })?;
-            if let Some(change) = pending {
-                let mut global_state = GLOBAL_STATE.lock();
-                let state = global_state.as_mut().context("VNT not initialized")?;
-                if state.managers.contains_key(&handle) {
-                    state.pending_changes.insert(handle, change);
-                } else {
-                    return Ok(serde_json::json!({"event": "instance_stopped"}).to_string());
-                }
+            write_toml_atomic(&conf_path, raw)?;
+            Ok(json!({ "applied": true, "vpn_plan": vpn_plan }))
+        }
+        "net_create" => {
+            let net_name = normalize_network_name(require_str_field(req, "name")?)?;
+            let ip_prefix: Option<Ipv4Net> = req
+                .get("ip_prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse())
+                .transpose()?;
+            let root = NetworkRootFile::generate(&net_name, ip_prefix)?;
+            let root_filename = format!("{net_name}.root.json");
+            let root_path = conf_dir.join(&root_filename);
+            if root_path.exists() {
+                bail!("网络根密钥已存在: {}", root_path.display());
             }
-            Ok(response.to_string())
-        })();
-        match result {
-            Ok(value) => env
-                .new_string(value)
-                .map(|value| value.into_raw())
-                .unwrap_or_default(),
-            Err(error) => {
-                let _ = env.throw(format!("Failed to wait for runtime event: {error:#}"));
-                std::ptr::null_mut()
-            }
-        }
-    })
-}
-
-/// 应用 nextEvent 交付的最新快照，返回结果 JSON。`tun_fd` 为宿主新建的
-/// TUN fd（None 表示未携带）：携带 fd 且有虚拟网卡时整体重建 fd 型设备；
-/// 未携带 fd 时网卡相关变更无法应用（返回 need_fd/rebuild，提示宿主忽略
-/// 了 nextEvent 携带的标志，应改用携带 fd 的入口）。
-fn apply_pending_change(handle: jlong, tun_fd: Option<TunFd>) -> anyhow::Result<String> {
-    let (manager, runtime, change) = {
-        let mut global_state = GLOBAL_STATE.lock();
-        let state = global_state.as_mut().context("VNT not initialized")?;
-        let manager = state
-            .managers
-            .get(&handle)
-            .context("Invalid handle")?
-            .clone();
-        let change = state
-            .pending_changes
-            .remove(&handle)
-            .context("没有待应用的运行期变更，请先调用 nextEvent")?;
-        (manager, state.runtime.clone(), change)
-    };
-
-    #[cfg(not(unix))]
-    let _ = tun_fd;
-    #[cfg(unix)]
-    let outcome = runtime.block_on(async {
-        let mut guard = manager.lock().await;
-        guard.apply_change_fd(&change, tun_fd).await
-    });
-    #[cfg(not(unix))]
-    let outcome = runtime.block_on(async {
-        let mut guard = manager.lock().await;
-        guard.apply_change(&change).await
-    });
-    match outcome? {
-        ChangeOutcome::Applied => {}
-        // 宿主未按 nextEvent 的标志提供新 fd：需要先重建 VPN 接口
-        ChangeOutcome::Rebuild => {
-            return Ok(serde_json::json!({
-                "action": "rebuild",
-                "config_ip": change.config.ip.as_ref().map(ToString::to_string),
-            })
-            .to_string());
-        }
-        ChangeOutcome::NeedFd(error) => {
-            return Ok(serde_json::json!({
-                "action": "need_fd",
-                "error": error,
-            })
-            .to_string());
-        }
-    }
-    Ok(serde_json::json!({
-        "action": "applied",
-    })
-    .to_string())
-}
-
-fn runtime_change_result(env: &mut JNIEnv, result: anyhow::Result<String>) -> jstring {
-    match result {
-        Ok(value) => env
-            .new_string(value)
-            .map(|value| value.into_raw())
-            .unwrap_or_default(),
-        Err(error) => {
-            let _ = env.throw(format!("Failed to apply runtime change: {error:#}"));
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// 应用 nextEvent 返回的最新快照（不携带 TUN fd）：纯策略/服务器类变更
-/// 原地生效。nextEvent 的标志（needs_vpn_rebuild/needs_instance_rebuild）
-/// 为 true 时说明快照需要新接口，应改用
-/// [`Java_com_vnt_VntNetwork_nativeApplyRuntimeChangeFd]。
-///
-/// 返回 JSON：`{"action":"applied"|"need_fd"|"rebuild", ...}`。
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeApplyRuntimeChange<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        runtime_change_result(&mut env, apply_pending_change(handle, None))
-    })
-}
-
-/// 应用 nextEvent 返回的最新快照，携带宿主新建的 TUN fd：网卡相关信息
-/// 变化或需要重建组网实例时使用。携带 fd 且有虚拟网卡时整体重建 fd 型
-/// 设备（虚拟地址/MTU 以快照为准）；组网实例由 native 内部重建，订阅
-/// 连接保持不断。
-///
-/// 返回 JSON：`{"action":"applied"|"need_fd"|"rebuild", ...}`。
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeApplyRuntimeChangeFd<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-    tun_fd: jint,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        // SAFETY: The Java caller transfers a detached fd on entry, even
-        // when the handle or pending snapshot is no longer available.
-        let tun_fd = unsafe { take_tun_fd(tun_fd) };
-        runtime_change_result(&mut env, apply_pending_change(handle, tun_fd))
-    })
-}
-
-/// 获取VntApi实例
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetApi(
-    mut env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-) -> jlong {
-    jni_guard!(env, -1, {
-        let result: anyhow::Result<i64> = (|| {
-            let (manager, runtime) = {
-                let mut global_state = GLOBAL_STATE.lock();
-                let state = global_state.as_mut().context("VNT not initialized")?;
-                let manager = state
-                    .managers
-                    .get(&handle)
-                    .context("Invalid handle")?
-                    .clone();
-                (manager, state.runtime.clone())
+            root.save(&root_path)?;
+            let section = NetworkSection {
+                name: net_name.clone(),
+                enabled: Some(true),
+                root_key_file: Some(PathBuf::from(format!("./{root_filename}"))),
+                ..NetworkSection::default()
             };
-
-            let api = runtime.block_on(async { manager.lock().await.api() });
-            let api = api.context("组网实例未启动")?;
-
-            let mut global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_mut().context("VNT not initialized")?;
-            anyhow::ensure!(state.managers.contains_key(&handle), "Invalid handle");
-            state.vnt_apis.insert(handle, api);
-            Ok(handle)
-        })();
-
-        match result {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get API: {:?}", e));
-                -1
+            if let Err(err) = append_network_to_file(&conf_path, section, Some(root.root_pub)) {
+                let _ = std::fs::remove_file(&root_path);
+                return Err(err);
             }
+            let invite = root.to_invite(Vec::new())?.to_uri()?;
+            let updated_toml = std::fs::read_to_string(&conf_path)?;
+            Ok(json!({
+                "network_name": net_name,
+                "root_pub_b64": root.root_pub.to_b64(),
+                "invite": invite,
+                "toml": updated_toml,
+            }))
         }
-    })
-}
-
-/// 检查是否为无TUN模式
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeIsNoTun(
-    mut env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-) -> jboolean {
-    jni_guard!(env, 0, {
-        let result: anyhow::Result<bool> = (|| {
-            let (manager, runtime) = {
-                let global_state = GLOBAL_STATE.lock();
-                let state = global_state.as_ref().context("VNT not initialized")?;
-                let manager = state
-                    .managers
-                    .get(&handle)
-                    .context("Invalid handle")?
-                    .clone();
-                (manager, state.runtime.clone())
+        "net_join" => {
+            let uri = require_str_field(req, "uri")?;
+            let payload = InvitePayload::from_uri(uri)?;
+            let net_name = normalize_network_name(&payload.network_name)?;
+            let section = NetworkSection {
+                name: net_name.clone(),
+                enabled: Some(true),
+                invite: Some(uri.to_string()),
+                ..NetworkSection::default()
             };
-
-            Ok(runtime.block_on(async { manager.lock().await.device_mode() == DeviceMode::No }))
-        })();
-
-        match result {
-            Ok(is_no_device) => {
-                if is_no_device {
-                    1
-                } else {
-                    0
-                }
-            }
-            Err(e) => {
-                let _ = env.throw(format!("Failed to check device mode: {:?}", e));
-                0
-            }
+            append_network_to_file(&conf_path, section, Some(payload.root_pub))?;
+            let updated_toml = std::fs::read_to_string(&conf_path)?;
+            Ok(json!({
+                "network_name": net_name,
+                "root_pub_b64": payload.root_pub.to_b64(),
+                "toml": updated_toml,
+            }))
         }
-    })
-}
-
-/// 关闭网络
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntNetwork_nativeStop(
-    mut env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-) -> jboolean {
-    jni_guard!(env, 0, {
-        let result: anyhow::Result<()> = (|| {
-            let (manager, runtime) = {
-                let mut global_state = GLOBAL_STATE.lock();
-                let Some(state) = global_state.as_mut() else {
-                    return Ok(());
-                };
-                let manager = state.managers.remove(&handle);
-                if let Some(shutdown) = state.shutdown_tokens.remove(&handle) {
-                    shutdown.cancel();
+        "net_invite" => {
+            let net_name = require_str_field(req, "name")?;
+            let (root, invite) = load_network_root_file(conf_dir, net_name)?;
+            Ok(json!({
+                "network_name": root.network_name,
+                "invite": invite,
+            }))
+        }
+        "net_grant" => {
+            let net_name = require_str_field(req, "name")?;
+            let node_pub = require_str_field(req, "node_pub")?;
+            let caps_raw = require_str_field(req, "caps")?;
+            let (root, _) = load_network_root_file(conf_dir, net_name)?;
+            let target_pub = NodePublicId::from_hex_or_b64(node_pub)?;
+            let cap_list: Vec<&str> = caps_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let cap_set = CapabilitySet::from_name_list(cap_list)?;
+            let gov_path = default_governance_file_path(&gov_dir, root.root_pub);
+            let gov = GovernanceState::new(root.root_pub, Some(gov_path))?;
+            let seq = gov.next_grant_seq(&target_pub.0);
+            let record = CapabilityGrantRecord::sign(
+                &root,
+                target_pub,
+                cap_set,
+                seq,
+                now_unix_ms().max(0) as u64,
+            )?;
+            gov.merge_snapshot(GovernanceSnapshot {
+                revocations: Vec::new(),
+                grants: vec![record],
+            })?;
+            ctx.runtime.block_on(async {
+                if let Some(hub) = ctx.hub.lock().await.clone() {
+                    hub.notify_governance_reload();
                 }
-                state.vnt_apis.remove(&handle);
-                state.pending_changes.remove(&handle);
-                state.logs.remove(&handle.to_string());
-                (manager, state.runtime.clone())
+            });
+            Ok(json!({
+                "network_name": root.network_name,
+                "target_node": target_pub.to_b64(),
+                "granted_caps": cap_set.names(),
+                "seq": seq,
+            }))
+        }
+        "net_revoke" => {
+            let net_name = require_str_field(req, "name")?;
+            let node_pub = require_str_field(req, "node_pub")?;
+            let reason = req
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("revoked by owner")
+                .to_string();
+            let (root, _) = load_network_root_file(conf_dir, net_name)?;
+            let target_pub = NodePublicId::from_hex_or_b64(node_pub)?;
+            let gov_path = default_governance_file_path(&gov_dir, root.root_pub);
+            let gov = GovernanceState::new(root.root_pub, Some(gov_path))?;
+            let seq = gov.next_revocation_seq(&target_pub.0);
+            let record = RevocationRecord::sign(
+                &root,
+                target_pub,
+                seq,
+                now_unix_ms().max(0) as u64,
+                reason.clone(),
+            )?;
+            gov.merge_snapshot(GovernanceSnapshot {
+                revocations: vec![record],
+                grants: Vec::new(),
+            })?;
+            ctx.runtime.block_on(async {
+                if let Some(hub) = ctx.hub.lock().await.clone() {
+                    hub.notify_governance_reload();
+                }
+            });
+            Ok(json!({
+                "network_name": root.network_name,
+                "revoked_node": target_pub.to_b64(),
+                "seq": seq,
+                "reason": reason,
+            }))
+        }
+        "profile_mutate" => {
+            let op = require_str_field(req, "op")?;
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let mut file_cfg = load_editable_file_config(&conf_path)?;
+            let resp = apply_profile_mutation_to_config(&mut file_cfg, op, &params)?;
+            let rendered = toml::to_string_pretty(&file_cfg)?;
+            let bridge = AndroidConfigBridge {
+                conf_path: conf_path.clone(),
+                conf_dir: conf_dir.clone(),
+                cache_dir: ctx.cache_dir.clone(),
+                callback: ctx.callback.clone(),
             };
-            if let Some(manager) = manager {
-                // 注册等待与 next_event 先被唤醒并释放锁。显式断开订阅，不依赖其他 JNI 调用
-                // 何时放下 Arc；等待超时也不取消后台清理。
-                let cleanup = runtime.spawn(async move { manager.lock().await.stop().await });
-                runtime
-                    .block_on(async {
-                        tokio::time::timeout(Duration::from_secs(10), cleanup).await
-                    })
-                    .context("停止网络实例超时")?
-                    .context("停止网络实例失败")?;
-            }
-
-            Ok(())
-        })();
-
-        match result {
-            Ok(_) => 1,
-            Err(e) => {
-                let _ = env.throw(format!("Failed to stop network: {:?}", e));
-                0
-            }
-        }
-    })
-}
-
-// ==================== VntApi 接口 ====================
-
-/// 获取客户端列表
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetClientList<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let api = {
-                let global_state = GLOBAL_STATE.lock();
-                let state = global_state.as_ref().context("VNT not initialized")?;
-                state
-                    .vnt_apis
-                    .get(&api_handle)
-                    .context("Invalid API handle")?
-                    .clone()
-            };
-
-            let gossip_clients: HashMap<_, _> = api
-                .gossip_node_list()
-                .into_iter()
-                .map(|node| (node.ip, node))
-                .collect();
-            let mut ips: Vec<_> = gossip_clients.keys().copied().collect();
-            ips.sort_unstable();
-            ips.dedup();
-
-            let json_array: Vec<_> = ips
-                .into_iter()
-                .map(|ip| {
-                    let gossip_client = gossip_clients.get(&ip);
-                    let route = api.find_route(&ip);
-                    let online = route.is_some();
-                    let direct = route
-                        .as_ref()
-                        .map(|route| route.metric() == 1)
-                        .unwrap_or(false);
-                    let route_protocol = route
-                        .as_ref()
-                        .map(|route| route.route_key().protocol().to_string());
-                    let route_metric = route.as_ref().map(|route| route.metric());
-                    let rtt = route.as_ref().map(|route| route.rtt());
-                    let packet_loss = api.packet_loss_info(&ip).map(|info| {
-                        serde_json::json!({
-                            "sent": info.sent,
-                            "received": info.received,
-                            "loss_rate": info.loss_rate,
-                        })
-                    });
-                    let traffic = api.traffic_info(&ip).map(|info| {
-                        serde_json::json!({
-                            "tx_bytes": info.tx_bytes,
-                            "rx_bytes": info.rx_bytes,
-                        })
-                    });
-                    serde_json::json!({
-                        "ip": ip.to_string(),
-                        "name": gossip_client.map(|client| client.name.as_str()).unwrap_or(""),
-                        "version": gossip_client.map(|client| client.version.as_str()).unwrap_or(""),
-                        "advertised_subnets": gossip_client
-                            .map(|client| client.advertised_subnets.iter().map(ToString::to_string).collect::<Vec<_>>())
-                            .unwrap_or_default(),
-                        "online": online,
-                        "direct": direct,
-                        "route_protocol": route_protocol,
-                        "route_metric": route_metric,
-                        "rtt": rtt,
-                        "packet_loss": packet_loss,
-                        "traffic": traffic,
-                    })
-                })
-                .collect();
-            Ok(serde_json::to_string(&json_array)?)
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get client list: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取网络配置信息
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetNetwork<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            if let Some(network) = api.network() {
-                let ipv6_route = network
-                    .ipv6_network()
-                    .map(|net| net.to_string())
-                    .unwrap_or_default();
-                let json = serde_json::json!({
-                    "ip": network.ip.to_string(),
-                    "prefix_len": network.prefix_len,
-                    "virtual_ipv6": network.ipv6.map(|ip| ip.to_string()).unwrap_or_default(),
-                    "virtual_ipv6_prefix_len": network.ipv6_prefix_len,
-                    "virtual_ipv6_route": ipv6_route,
-                    "gateway": network.gateway.map(|gateway| gateway.to_string()),
-                    "broadcast": network.broadcast.to_string(),
-                });
-                Ok(json.to_string())
-            } else {
-                Ok("null".to_string())
-            }
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get network info: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取NAT信息
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetNatInfo<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            if let Some(nat_info) = api.nat_info() {
-                let json = serde_json::json!({
-                    "nat_type": format!("{:?}", nat_info.nat_type),
-                    "public_ips": nat_info.public_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
-                    "ipv6": nat_info.ipv6.map(|ip| ip.to_string()),
-                });
-                Ok(json.to_string())
-            } else {
-                Ok("null".to_string())
-            }
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get NAT info: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取实际绑定的 P2P 隧道监听地址
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetTunnelListenAddresses<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            let addrs: Vec<String> = api
-                .p2p_listen_addrs()
-                .into_iter()
-                .map(|listener| listener.addr.to_string())
-                .collect();
-            Ok(serde_json::to_string(&addrs)?)
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get tunnel listen addresses: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取路由表
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetRouteTable<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            let route_table = api.route_table();
-            let json_data: Vec<_> = route_table
-                .into_iter()
-                .map(|(ip, routes)| {
-                    let routes_json: Vec<_> = routes
-                        .into_iter()
-                        .map(|route| {
-                            serde_json::json!({
-                                "route_key": route.route_key().to_string(),
-                                "protocol": route.route_key().protocol().to_string(),
-                                "metric": route.metric(),
-                                "rtt": route.rtt(),
-                            })
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "ip": ip.to_string(),
-                        "routes": routes_json,
-                    })
-                })
-                .collect();
-
-            Ok(serde_json::to_string(&json_data)?)
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get route table: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 检查目标IP是否直连
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeIsDirect<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-    ip: JString<'local>,
-) -> jboolean {
-    jni_guard!(env, 0, {
-        let result: anyhow::Result<bool> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            let ip_str: String = env.get_string(&ip)?.into();
-            let ip_addr: Ipv4Addr = ip_str.parse().context("Invalid IP address")?;
-
-            Ok(api.is_direct(&ip_addr))
-        })();
-
-        match result {
-            Ok(is_direct) => {
-                if is_direct {
-                    1
-                } else {
-                    0
+            let kernel_cfg = bridge.validate_toml(&rendered)?;
+            ctx.runtime.block_on(async {
+                if let Some(hub) = ctx.hub.lock().await.clone() {
+                    hub.apply_runtime_config(kernel_cfg, false).await?;
                 }
-            }
-            Err(e) => {
-                let _ = env.throw(format!("Failed to check direct: {:?}", e));
-                0
-            }
+                anyhow::Ok(())
+            })?;
+            save_editable_file_config(&conf_path, &file_cfg)?;
+            Ok(resp)
         }
-    })
-}
-
-/// 获取对端NAT信息
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetPeerNatInfo<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-    ip: JString<'local>,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            let ip_str: String = env.get_string(&ip)?.into();
-            let ip_addr: Ipv4Addr = ip_str.parse().context("Invalid IP address")?;
-
-            if let Some(nat_info) = api.peer_nat_info(&ip_addr) {
-                let json = serde_json::json!({
-                    "nat_type": format!("{:?}", nat_info.nat_type),
-                    "public_ips": nat_info.public_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
-                    "ipv6": nat_info.ipv6.map(|ip| ip.to_string()),
-                });
-                Ok(json.to_string())
-            } else {
-                Ok("null".to_string())
-            }
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get peer NAT info: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取丢包信息
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetPacketLoss<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-    ip: JString<'local>,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            let ip_str: String = env.get_string(&ip)?.into();
-            let ip_addr: Ipv4Addr = ip_str.parse().context("Invalid IP address")?;
-
-            if let Some(loss_info) = api.packet_loss_info(&ip_addr) {
-                let json = serde_json::json!({
-                    "ip": loss_info.ip.to_string(),
-                    "sent": loss_info.sent,
-                    "received": loss_info.received,
-                    "loss_rate": loss_info.loss_rate,
-                });
-                Ok(json.to_string())
-            } else {
-                Ok("null".to_string())
-            }
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get packet loss: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-/// 获取流量信息
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_vnt_VntApi_nativeGetTrafficInfo<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    api_handle: jlong,
-    ip: JString<'local>,
-) -> jstring {
-    jni_guard!(env, std::ptr::null_mut(), {
-        let result: anyhow::Result<String> = (|| {
-            let global_state = GLOBAL_STATE.lock();
-            let state = global_state.as_ref().context("VNT not initialized")?;
-
-            let api = state
-                .vnt_apis
-                .get(&api_handle)
-                .context("Invalid API handle")?;
-
-            let ip_str: String = env.get_string(&ip)?.into();
-            let ip_addr: Ipv4Addr = ip_str.parse().context("Invalid IP address")?;
-
-            if let Some(traffic_info) = api.traffic_info(&ip_addr) {
-                let json = serde_json::json!({
-                    "ip": traffic_info.ip.to_string(),
-                    "tx_bytes": traffic_info.tx_bytes,
-                    "rx_bytes": traffic_info.rx_bytes,
-                });
-                Ok(json.to_string())
-            } else {
-                Ok("null".to_string())
-            }
-        })();
-
-        match result {
-            Ok(json_str) => env
-                .new_string(json_str)
-                .unwrap_or_else(|_| JObject::null().into())
-                .into_raw(),
-            Err(e) => {
-                let _ = env.throw(format!("Failed to get traffic info: {:?}", e));
-                JObject::null().into_raw()
-            }
-        }
-    })
-}
-
-// ==================== 辅助函数 ====================
-
-/// 从JSON字符串解析配置。
-fn parse_config_from_json(json_str: &str) -> anyhow::Result<Config> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ConfigJson {
-        #[serde(default)]
-        peer_address: Vec<String>,
-        #[serde(default)]
-        turn: Vec<String>,
-        #[serde(default)]
-        punch_model: Vec<String>,
-        #[serde(default)]
-        network_name: String,
-        #[serde(default)]
-        root_pub: Option<String>,
-        #[serde(default)]
-        network_psk: Option<String>,
-        #[serde(default)]
-        root_key_file: Option<std::path::PathBuf>,
-        #[serde(default)]
-        invite: Option<String>,
-        #[serde(default)]
-        identity_file: Option<std::path::PathBuf>,
-        #[serde(default)]
-        governance_dir: Option<std::path::PathBuf>,
-        #[serde(default)]
-        device_id: Option<String>,
-        #[serde(default)]
-        device_name: Option<String>,
-        #[serde(default)]
-        tun_name: Option<String>,
-        #[serde(default)]
-        outbound_interface: Option<String>,
-        #[serde(default)]
-        ip: Option<VirtualIp>,
-        #[serde(default)]
-        ula_prefix: Option<ipnet::Ipv6Net>,
-        #[serde(default)]
-        password: Option<String>,
-        #[serde(default)]
-        offer_capabilities: Option<Vec<String>>,
-        #[serde(default)]
-        accept_capabilities: Option<Vec<String>>,
-        #[serde(default)]
-        auto_conflict_nat: Option<bool>,
-        #[serde(default)]
-        private_dns_suffixes: Vec<String>,
-        #[serde(default)]
-        lan_hosts: std::collections::HashMap<String, std::net::Ipv4Addr>,
-        #[serde(default)]
-        no_punch: bool,
-        #[serde(default)]
-        no_broadcast: bool,
-        #[serde(default)]
-        compress: bool,
-        #[serde(default)]
-        rtx: bool,
-        #[serde(default)]
-        fec: bool,
-        #[serde(default)]
-        input: Vec<NetInput>,
-        #[serde(default)]
-        subnet_mapping: Vec<SubnetMapping>,
-        #[serde(default)]
-        output: Vec<ipnet::Ipv4Net>,
-        #[serde(default)]
-        auto_sync_subnet: bool,
-        #[serde(default)]
-        no_nat: bool,
-        #[serde(default, deserialize_with = "deserialize_device_mode")]
-        device_mode: DeviceMode,
-        #[serde(default)]
-        mtu: Option<u16>,
-        #[serde(default)]
-        port_mapping: Vec<String>,
-        #[serde(default)]
-        allow_mapping: bool,
-        #[serde(default)]
-        udp_stun: Vec<String>,
-        #[serde(default)]
-        tcp_stun: Vec<String>,
-        #[serde(default)]
-        tunnel_addr: Vec<SocketAddr>,
-        #[serde(default)]
-        event_script: Option<String>,
-    }
-
-    let cfg: ConfigJson = serde_json::from_str(json_str)?;
-
-    let root_pub = cfg
-        .root_pub
-        .as_deref()
-        .map(vnt_core::identity::NetworkId::from_hex_or_b64)
-        .transpose()?;
-    let network_psk = cfg
-        .network_psk
-        .as_deref()
-        .map(vnt_core::identity::decode_psk)
-        .transpose()?;
-    let offer_capabilities = match &cfg.offer_capabilities {
-        Some(list) => {
-            vnt_core::capabilities::CapabilitySet::from_name_list(list.iter().map(String::as_str))?
-        }
-        None => vnt_core::capabilities::CapabilitySet::DEFAULT_OFFER,
-    };
-    let accept_capabilities = match &cfg.accept_capabilities {
-        Some(list) => {
-            vnt_core::capabilities::CapabilitySet::from_name_list(list.iter().map(String::as_str))?
-        }
-        None => vnt_core::capabilities::CapabilitySet::DEFAULT_TRUST,
-    };
-
-    let peer_address: Vec<PeerAddress> = cfg
-        .peer_address
-        .iter()
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|error| anyhow::anyhow!("invalid peer address '{}': {}", value, error))
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    let turn: Vec<TurnRule> = cfg
-        .turn
-        .iter()
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|error| anyhow::anyhow!("invalid turn rule '{}': {}", value, error))
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    let punch_model: Vec<PunchRule> = cfg
-        .punch_model
-        .iter()
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|error| anyhow::anyhow!("invalid punch_model rule '{}': {}", value, error))
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    let port_mapping: Vec<PortMapping> = cfg
-        .port_mapping
-        .iter()
-        .map(|s| {
-            s.parse()
-                .map_err(|e| anyhow::anyhow!("invalid port_mapping '{}': {}", s, e))
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    let device_id = match cfg.device_id {
-        Some(id) => id,
-        None => vnt_core::utils::device_id::get_device_id()
-            .map_err(|e| anyhow::anyhow!("failed to get device_id: {}", e))?,
-    };
-
-    let device_name = cfg.device_name.unwrap_or_else(|| {
-        hostname::get()
-            .ok()
-            .and_then(|v| v.into_string().ok())
-            .unwrap_or_default()
-    });
-
-    let mut udp_stun = cfg.udp_stun;
-    for x in udp_stun.iter_mut() {
-        if !x.contains(':') {
-            x.push_str(":3478");
-        }
-    }
-
-    let mut tcp_stun = cfg.tcp_stun;
-    for x in tcp_stun.iter_mut() {
-        if !x.contains(':') {
-            x.push_str(":3478");
-        }
-    }
-
-    let mut config = Config {
-        peer_address,
-        turn,
-        punch_model,
-        network_name: cfg.network_name,
-        root_pub,
-        network_psk,
-        root_key_file: cfg.root_key_file,
-        invite: cfg.invite,
-        identity_file: cfg.identity_file,
-        governance_dir: cfg.governance_dir,
-        ip: cfg.ip,
-        ula_prefix: cfg.ula_prefix,
-        offer_capabilities,
-        accept_capabilities,
-        auto_conflict_nat: cfg.auto_conflict_nat.unwrap_or(true),
-        private_dns_suffixes: cfg.private_dns_suffixes,
-        lan_hosts: cfg.lan_hosts,
-        no_punch: cfg.no_punch,
-        no_broadcast: cfg.no_broadcast,
-        rtx: cfg.rtx,
-        compress: cfg.compress,
-        device_id,
-        device_name,
-        tun_name: cfg.tun_name,
-        outbound_interface: cfg.outbound_interface,
-        password: cfg.password,
-        input: cfg.input,
-        subnet_mapping: cfg.subnet_mapping,
-        output: cfg.output,
-        auto_sync_subnet: cfg.auto_sync_subnet,
-        no_nat: cfg.no_nat,
-        device_mode: cfg.device_mode,
-        mtu: cfg.mtu,
-        port_mapping,
-        allow_port_mapping: cfg.allow_mapping,
-        udp_stun,
-        tcp_stun,
-        fec: cfg.fec,
-        tunnel_addr: cfg.tunnel_addr,
-        event_script: cfg.event_script,
-    };
-    config.normalize()?;
-    Ok(config)
-}
-
-fn deserialize_device_mode<'de, D>(deserializer: D) -> Result<DeviceMode, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-    #[cfg(target_os = "android")]
-    {
-        // Android VPN supports only a TUN or no-device runtime.  Treat every
-        // legacy/desktop-specific value (including tap) as TUN instead of
-        // rejecting an otherwise valid profile.
-        Ok(if value.trim().eq_ignore_ascii_case("no") {
-            DeviceMode::No
-        } else {
-            DeviceMode::Tun
-        })
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        value.parse().map_err(serde::de::Error::custom)
+        other => bail!("未知 config action: {other}"),
     }
 }
 
@@ -1421,258 +845,54 @@ where
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn rejected_tun_requests_close_the_transferred_descriptor() {
-        use std::io::Read;
-        use std::os::fd::IntoRawFd;
-        use std::os::unix::net::UnixStream;
-
-        let (mut peer, tun) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        // SAFETY: The test transfers its only ownership of this descriptor.
-        let tun_fd = unsafe { take_tun_fd(tun.into_raw_fd()) };
-        assert!(start_tun(-1, tun_fd).is_err());
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-
-        let (mut peer, tun) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        // SAFETY: The test transfers its only ownership of this descriptor.
-        let tun_fd = unsafe { take_tun_fd(tun.into_raw_fd()) };
-        assert!(apply_pending_change(-1, tun_fd).is_err());
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-    }
-
-    #[test]
-    fn destroy_allows_reinitialization_while_create_is_in_flight() {
-        use std::sync::mpsc;
-
-        *GLOBAL_STATE.lock() = Some(GlobalState::new().unwrap());
-        let (loading, started) = mpsc::channel();
-        let (resume, paused) = mpsc::channel();
-        let stale_creation = std::thread::spawn(move || {
-            create_network(|| {
-                loading.send(()).unwrap();
-                paused.recv_timeout(Duration::from_secs(10)).unwrap();
-                anyhow::bail!("invalid config");
-            })
-        });
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let stale_id = (NEXT_NETWORK_ID.load(Ordering::Relaxed) - 1).to_string();
-
-        let (destroyed, finished) = mpsc::channel();
-        std::thread::spawn(move || {
-            destroy();
-            let _ = destroyed.send(());
-        });
-        finished
-            .recv_timeout(Duration::from_secs(5))
-            .expect("destroy must return without blocking");
-
-        let replacement = GlobalState::new().unwrap();
-        let replacement_log = replacement.logs.instance(&stale_id);
-        *GLOBAL_STATE.lock() = Some(replacement);
-        resume.send(()).unwrap();
-        assert_eq!(
-            stale_creation.join().unwrap().unwrap_err().to_string(),
-            "invalid config"
-        );
-
-        let replacement = GLOBAL_STATE.lock().take().unwrap();
-        assert!(replacement.managers.is_empty());
-        assert!(Arc::ptr_eq(
-            &replacement.logs.get(&stale_id).unwrap(),
-            &replacement_log
+    fn extract_vpn_plan_collects_bypass_packages_and_proxy_geometry() {
+        let temp = std::env::temp_dir().join(format!(
+            "gbox-jni-plan-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
-    }
+        std::fs::create_dir_all(&temp).unwrap();
+        let conf_path = temp.join("gbox.toml");
+        let raw = r#"
+active_profile = "default"
 
-    #[test]
-    fn catch_jni_panic_returns_value_unchanged() {
-        let result = catch_jni_panic(|| 42);
-        assert_eq!(result, Ok(42));
-    }
+[tun]
+name = "gbox0"
+mtu = 1400
 
-    #[test]
-    fn catch_jni_panic_captures_str_message() {
-        let result: Result<(), String> = catch_jni_panic(|| panic!("boom"));
-        let err = result.unwrap_err();
-        assert!(err.contains("boom"), "unexpected message: {}", err);
-    }
+[dns]
+listen = "127.0.0.1:53530"
+hijack_tun_53 = true
 
-    #[test]
-    fn catch_jni_panic_captures_string_message() {
-        let result: Result<(), String> = catch_jni_panic(|| panic!("{}", "kaboom"));
-        assert_eq!(result.unwrap_err(), "kaboom");
-    }
+[[nodes]]
+name = "hk1"
+type = "ss"
+server = "1.2.3.4"
+port = 8388
+cipher = "2022-blake3-aes-128-gcm"
+password = "aaaaaaaaaaaaaaaaaaaaaa=="
 
-    fn sample_invite() -> String {
-        vnt_core::identity::NetworkRootFile::generate("test", None)
-            .unwrap()
-            .to_invite(Vec::new())
-            .unwrap()
-            .to_uri()
-            .unwrap()
-    }
-
-    #[test]
-    fn rejects_legacy_network_code_field() {
-        assert!(parse_config_from_json(r#"{"network_code":"test"}"#).is_err());
-    }
-
-    #[test]
-    fn parses_peer_addresses_from_json() {
-        let inv = sample_invite();
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/24",
-                "peer_address":["127.0.0.1:30001","udp://127.0.0.1:30002","dynamic://peers.example.com"]
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(config.peer_address.len(), 3);
-        assert_eq!(config.peer_address[0].to_string(), "127.0.0.1:30001");
-        assert_eq!(config.peer_address[1].to_string(), "udp://127.0.0.1:30002");
+[[profiles]]
+name = "default"
+rules = [
+    { type = "uid", value = "pkg:com.eg.android.AlipayGphone", action = "BYPASS" },
+    { type = "uid", value = "pkg:com.unionpay", action = "BYPASS" },
+    { conditions = [{ type = "uid", value = "pkg:com.android.chrome" }, { type = "domain-suffix", value = "cn" }], action = "BYPASS" },
+    { type = "uid", value = "pkg:org.telegram.messenger", action = "hk1" },
+    { type = "match", action = "hk1" },
+]
+"#;
+        let plan = extract_vpn_plan_from_toml(raw, &conf_path, &temp).unwrap();
+        assert_eq!(plan["mtu"], 1400);
+        assert_eq!(plan["proxy_enabled"], true);
+        assert_eq!(plan["has_non_direct_rules"], true);
         assert_eq!(
-            config.peer_address[2].to_string(),
-            "dynamic://peers.example.com"
+            plan["bypass_packages"],
+            json!(["com.eg.android.AlipayGphone", "com.unionpay"])
         );
-        assert!(!config.no_broadcast);
-    }
-
-    #[test]
-    fn parses_cidr_and_plain_ip_default() {
-        let inv = sample_invite();
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/20"
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(config.ip.unwrap().to_string(), "10.26.0.2/20");
-        assert!(config.check().is_ok());
-
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2"
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(config.ip.unwrap().to_string(), "10.26.0.2/24");
-    }
-
-    #[test]
-    fn rejects_json_without_identity_or_ip() {
-        let config = parse_config_from_json(r#"{"network_name":"test"}"#).unwrap();
-        assert!(config.check().is_err());
-    }
-
-    #[test]
-    fn parses_tunnel_addresses_from_json() {
-        let inv = sample_invite();
-        let mut config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/24",
-                "tunnel_addr":["192.168.1.10:29873","[2001:db8::10]:29873"]
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(config.tunnel_addr.len(), 2);
-        config.normalize().unwrap();
-    }
-
-    #[test]
-    fn parses_broadcast_switch_from_json() {
-        let inv = sample_invite();
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/24",
-                "no_broadcast":true
-            }}"#,
-        ))
-        .unwrap();
-        assert!(config.no_broadcast);
-    }
-
-    #[test]
-    fn parses_turn_rules_from_json() {
-        let inv = sample_invite();
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/24",
-                "turn":["10.26.0.0/16,10.26.0.2","10.26.1.9,10.26.0.3"]
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(config.turn.len(), 2);
-        assert_eq!(config.turn[0].to_string(), "10.26.0.0/16,10.26.0.2");
-        assert_eq!(config.turn[1].to_string(), "10.26.1.9,10.26.0.3");
-    }
-
-    #[test]
-    fn parses_punch_model_rules_from_json() {
-        let inv = sample_invite();
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/24",
-                "punch_model":["10.26.0.2,IPv4Udp","10.26.1.0/24,IPv4Tcp,IPv6Udp"]
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(config.punch_model.len(), 2);
-        assert_eq!(config.punch_model[0].to_string(), "10.26.0.2,IPv4Udp");
-        assert_eq!(
-            config.punch_model[1].to_string(),
-            "10.26.1.0/24,IPv4Tcp,IPv6Udp"
-        );
-    }
-
-    #[test]
-    fn parses_exit_subnet_mapping_from_json() {
-        let inv = sample_invite();
-        let mut config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "ip":"10.26.0.2/24",
-                "output":["192.168.1.0/24"],
-                "subnet_mapping":["192.168.2.2/32,192.168.1.3/32"],
-                "auto_sync_subnet":true
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(
-            config.subnet_mapping[0].to_string(),
-            "192.168.2.2/32,192.168.1.3/32"
-        );
-        assert!(config.auto_sync_subnet);
-        config.normalize().unwrap();
-    }
-
-    #[test]
-    fn parses_stage2_capabilities_and_dns_options() {
-        let inv = sample_invite();
-        let config = parse_config_from_json(&format!(
-            r#"{{
-                "invite":"{inv}",
-                "offer_capabilities":["l3_mesh","remote_dns"],
-                "accept_capabilities":["all"],
-                "auto_conflict_nat":false,
-                "private_dns_suffixes":["home.lan"]
-            }}"#,
-        ))
-        .unwrap();
-        assert_eq!(
-            config.offer_capabilities,
-            vnt_core::capabilities::CapabilitySet::L3_MESH
-                .union(vnt_core::capabilities::CapabilitySet::REMOTE_DNS)
-        );
-        assert!(!config.auto_conflict_nat);
-        assert_eq!(config.private_dns_suffixes, vec!["home.lan"]);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

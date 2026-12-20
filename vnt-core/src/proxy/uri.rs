@@ -561,7 +561,10 @@ mod tests {
     fn parses_hy2_pin_sha256_variants() {
         let plain = "de31d17427eda5486db7f6bd4799ff7ce7324937b3a66225d69c9e7be25d9369";
         let expected = parse_sha256_pin(plain).unwrap();
-        assert_eq!(parse_sha256_pin(&format!("sha256:{plain}")).unwrap(), expected);
+        assert_eq!(
+            parse_sha256_pin(&format!("sha256:{plain}")).unwrap(),
+            expected
+        );
         assert_eq!(
             parse_sha256_pin(&format!("SHA256:{}", plain.to_ascii_uppercase())).unwrap(),
             expected
@@ -573,7 +576,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join(":");
         assert_eq!(parse_sha256_pin(&colon).unwrap(), expected);
-        assert_eq!(parse_sha256_pin(&format!("sha256:{colon}")).unwrap(), expected);
+        assert_eq!(
+            parse_sha256_pin(&format!("sha256:{colon}")).unwrap(),
+            expected
+        );
 
         let uri = format!(
             "hysteria2://secret@example.com:35000?insecure=false&sni=cdn.example.com&pinSHA256=sha256:{colon}#HY2-Pin"

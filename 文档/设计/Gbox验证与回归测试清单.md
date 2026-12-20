@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V4.1（阶段 4 首轮真机实测完成：12 项通过，3 项定位跨网热重载断链 Bug `ISS-008` 待修复复测）
+版本: V4.2（阶段 4 全量 15 项真机与跨网远程管理实测全部收口，`ISS-008` 已修复关闭，15/15 全绿通过）
 最后更新: 2026-12-18
-基线提交: c50ef65（CI #50319032934）
+基线提交: 60f6d6e（CI #50335692621）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -268,7 +268,7 @@
 
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **S4-CI-01** | 三端产物与老 CPU 兼容验证 | 拉取 CI `#50319032934` 产物：K2P 裸二进制 `<= 3.5 MiB`（CI 实测 `3.47 MiB`）在路由器正常启动；Linux `8.38 MiB` 在 3 代 `i5-3230M` 零 `SIGILL` 运行；Android JNI `4.33 MiB` 16KB 对齐 | CI `#50319032934` 4 Job 全绿：K2P `3,640,212 B`（**3.47 MiB <= 3.5 MiB**）正常启动，Linux `8,783,064 B`（8.38 MiB）在 `i5-3230M` 零 `SIGILL` 运行，Android `4.33 MiB` 16KB 对齐 | **通过** |
+| **S4-CI-01** | 三端产物与老 CPU 兼容验证 | 拉取 CI `#50335692621` 产物：K2P 裸二进制 `<= 3.5 MiB` 在路由器正常启动；Linux 在 3 代 `i5-3230M` 零 `SIGILL` 运行；Android JNI 16KB 对齐 | CI `#50335692621`（`60f6d6e`）4 Job 全绿：K2P `3,648,404 B`（**3.48 MiB <= 3.5 MiB**）正常启动，Linux `8,803,544 B`（8.40 MiB）在 `i5-3230M` 零 `SIGILL` 运行，Android `4,541,752 B`（4.33 MiB）16KB 对齐 | **通过** |
 | **S4-CTRL-01** | 公网零暴露校验与端口监听边界 | 配置 `[control] listen = ["0.0.0.0:53531"]`、`[::]:53531` 或公网/物理网段 IP 时，`config check` / `run` / `config push` 直接报错拒绝；正常启动后确认仅监听 `127.0.0.1:53531` 与本机已激活虚网 IP:53531，物理口零监听 | 4 类非法监听地址均被硬拒绝；双端实测 `53531` 仅绑定 `127.0.0.1` 与已激活虚网 IP/ULA，物理口零暴露 | **通过** |
 | **S4-CTRL-02** | 本机 Ed25519 自信任与非管理员同网 `403` 拒签 | 本机无 `admin_peers` 时 CLI 凭本机 `0600` `node.key` 访问 `127.0.0.1:53531` 放行；同网第 3 节点（未在白名单）经虚网连 `53531` 被返回 `403 Forbidden`；已入白名单的管理员节点正常放行 | 本机回环 `daemon status` 返回 `200 OK`；非管理员 `node-c` 经虚网访问 `100.101.203.208:53531` 精确返回 `[403] 拒绝未授权控制访问：节点 ... 不在 [control].admin_peers 白名单内`；Linux 管理员访问 K2P 放行 | **通过** |
 
@@ -285,9 +285,9 @@
 
 | 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **S4-PUSH-01** | 远程 `config push` + `confirm` 原子落盘 | 向 K2P 远程推送修改后的合法配置：热重载实时生效且期间 K2P 磁盘原 `gbox.toml` 字节级未变（零闪存写入）；执行 `config confirm` 后取消倒计时并原子落盘 | **复现跨网热重载断链 Bug (`ISS-008`)**：因 `apply_runtime_config` 对非破坏性变更（如修改 `[device].name`）亦执行同步 `stop_single_network` + `start_single_network`，在发送 RPC 响应帧前先掐断了正在承载控制连接的 `neta` 隧道，导致 `config push` / `config rollback` 报 `control frame read timeout` | **失败（待修复复测 `ISS-008`）** |
-| **S4-PUSH-02** | 远程 `config push` + 显式 `rollback` 立即恢复 | 推送新配置进入倒计时窗口，验证 `daemon status` 显示 `pending = true`；执行 `config rollback` 后立即切回旧配置并清除倒计时，磁盘原文件始终未动 | 推送确实进入 `PendingConfirm`（磁盘 `md5` 未变且重叠推送被拒 `剩余 5s`），但 `push` 与 `rollback` 本身均因 `ISS-008` 同步停网导致响应超时 | **失败（待修复复测 `ISS-008`）** |
-| **S4-PUSH-03** | 防变砖保险丝：失联超时自动回滚 | 向 K2P 远程推送故意导致失联的高危配置（如移除自身 `admin_peers` 公钥，设短倒计时）：管理端立即被拒 `403`；等待倒计时结束后 K2P 自动回滚恢复原配置并重新上线，管理端恢复 `200 OK` | 因 `ISS-008` 导致 `push k2p_brick.toml` 阻塞超时 10s 超过 7s 倒计时，未能在窗口期内观测到 `403` 拦截态；待修复 `ISS-008` 后复测完整“push 成功 → 窗口期 403 → 超时自动回滚 200 OK”闭环 | **失败（待修复复测 `ISS-008`）** |
+| **S4-PUSH-01** | 远程 `config push` + `confirm` 原子落盘 | 向 K2P 远程推送修改后的合法配置：热重载实时生效且期间 K2P 磁盘原 `gbox.toml` 字节级未变（零闪存写入）；执行 `config confirm` 后取消倒计时并原子落盘 | 提交 `60f6d6e`（CI `#50335692621`）复测通过：推送移除 `netb` 的破坏性配置 **`0.14s`** 返回 `pending_confirm`；confirm 前磁盘 `md5` 100% 未变；执行 `config confirm` **`0.10s`** 原子落盘（`name = "k2p-confirmed"`），远程 `net list` 实时收敛为 `['neta']` | **通过** |
+| **S4-PUSH-02** | 远程 `config push` + 显式 `rollback` 立即恢复 | 推送新配置进入倒计时窗口，验证 `daemon status` 显示 `pending = true`；执行 `config rollback` 后立即切回旧配置并清除倒计时，磁盘原文件始终未动 | 提交 `60f6d6e` 复测通过：推送修改 `device.name = "k2p-temp"` **`0.13s`** 原地生效零断流，立刻可用新域名 `k2p-temp.neta.vnt` 查询到 `pending=True (rem=19s)`（`0.08s`）；重叠推送被 `[400]` 拒绝；执行 `config rollback` **`1.25s`** 切回旧配置，全程磁盘 `md5` 未变 | **通过** |
+| **S4-PUSH-03** | 防变砖保险丝：失联超时自动回滚 | 向 K2P 远程推送故意导致失联的高危配置（如移除自身 `admin_peers` 公钥，设短倒计时）：管理端立即被拒 `403`；等待倒计时结束后 K2P 自动回滚恢复原配置并重新上线，管理端恢复 `200 OK` | 提交 `60f6d6e` 复测通过：推送清空 `admin_peers`（`rollback_timeout_sec = 6s`）的高危配置 **`0.12s`** 返回回执；随即查询 `daemon status` 精确返回 **`[403] 拒绝未授权控制访问`**（`0.07s`）；等待 7.5s 后 K2P 自动回滚恢复原白名单，再次查询 **`200 OK`（`0.09s, pending=False`）** | **通过** |
 | **S4-PUSH-04** | 非法/缺特性配置前置拒收与重叠推送拦截 | 向 K2P 远程推送含未知字段、`0.0.0.0:53531` 或缺失 feature（如 `hy2://`）的配置前置报错拒收且不进 `PendingConfirm`；已有 `PendingConfirm` 窗口内再次 `config push` 被明确拒绝 | 3 类非法推送均前置返回 `[400]` 精准报错（含未知字段、公网零暴露、缺 `proxy-hy2` feature）；窗口期内重叠推送被返回 `[400] 已有待确认的配置推送正在倒计时中` 拦截 | **通过** |
 
 ### 6.4 跨阶段防退化回归与零残留清理
@@ -312,7 +312,7 @@
 | **ISS-005** | 阶段 2.5（CLI 阻塞） | `src/cli.rs` 中 `NetCommand::Grant` 与 `NetCommand::Revoke` 的位置参数 `target` 与根全局选项 `#[arg(short='t', long="target", global=true)] pub target` 同名，Clap 解析子命令时将位置参数 `<pub>` 误回填到 `Args.target`，触发阶段 4 `-t` 占位报错导致 `net grant` / `net revoke` 完全不可用 | 已于 `15f478c`（CI `#50241457442`）将位置参数重命名为 `node_pub` 并补充冲突防护单测；真机复测 `S2.5-REG-02`（`net grant` 冲突 NAT + `53530` DNS + `net revoke` 8/8 丢包零回魂）全部通过 | **已关闭（真机复测通过）** |
 | **ISS-006** | 阶段 3（P0 崩溃） | `reqwest` 启用了 `rustls-no-provider`，但 `rustls::crypto::ring::default_provider().install_default()` 仅在 `utils/http_get.rs` 中调用，未在进程入口与内核初始化时全局安装，导致执行 `gbox sub update`（HTTPS 订阅）与 `gbox dns resolve`（默认 DoH）直接 `panic`（退出码 101） | 已于 `c74e412`（CI `#50301665806`）在全部入口与 DoH/订阅调用点幂等安装 `ring::default_provider().install_default()`；真机复测两份真实 HTTPS 订阅与默认 DoH 解析均零 panic 通过 | **已关闭（真机复测通过）** |
 | **ISS-007** | 阶段 3（P1 订阅兼容） | `vnt-core/src/proxy/subscription.rs` 解析 Clash / sing-box / URI 订阅时，遇到暂未支持的传输层（如 `network: xhttp`、`grpc`、`httpupgrade`、`h2`）未跳过而是静默降级为普通 TCP/TLS，导致真实节点测试报 `invalid server protocol version, expected 0, got 72` | 已于 `c74e412` 统一拦截并跳过未支持传输层（Clash/sing-box/URI 全覆盖）；真机复测真实订阅解析纯净且显式 `xhttp`/`grpc` URI 均精准拒绝 | **已关闭（真机复测通过）** |
-| **ISS-008** | 阶段 4（P0 跨网热重载断链） | `KernelHub::apply_runtime_config` 对已在线网络只要 `!network_config_equiv`（即使仅修改 `[device].name`、`capabilities`、`subnet.export`、`dns` 等非破坏性字段）便同步执行 `stop_single_network` + `start_single_network`，导致在写出 `config.push` / `config.rollback` RPC 响应帧前就掐断了正在承载该控制连接的虚拟网络隧道，触发客户端 10s `control frame read timeout` | 1) 保留网络变更优先走 `NetworkManager` 原地热更新（`apply_policy_change` / 非破坏性更新），严禁无故停网重建；2) 仅当确实发生破坏性停网/重建（`to_stop` 非空）且由远程 RPC 触发时，先写出响应帧再延迟 ~100ms 异步执行停网/重建（失败则立即自愈回滚）；3) 真机复测 `S4-PUSH-01/02/03` 全闭环秒级响应且防变砖 403→自动回滚 200 OK 通过即关闭 | **待修复复测** |
+| **ISS-008** | 阶段 4（P0 跨网热重载断链） | `KernelHub::apply_runtime_config` 对已在线网络只要 `!network_config_equiv`（即使仅修改 `[device].name`、`capabilities`、`subnet.export`、`dns` 等非破坏性字段）便同步执行 `stop_single_network` + `start_single_network`，导致在写出 `config.push` / `config.rollback` RPC 响应帧前就掐断了正在承载该控制连接的虚拟网络隧道，触发客户端 10s `control frame read timeout` | 已于 `60f6d6e`（CI `#50335692621`）完成原地热更新 + 破坏性变更先回执再延迟停网双层保障修复；真机复测 `S4-PUSH-01/02/03`（0.13s 原地热更、0.14s 破坏性推送+confirm 落盘、0.12s 防变砖推送→0.07s `403`→7.5s 自动回滚 `200 OK`）全部一次通过 | **已关闭（真机复测通过）** |
 
 ---
 

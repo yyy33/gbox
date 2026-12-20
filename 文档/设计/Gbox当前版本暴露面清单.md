@@ -1,12 +1,12 @@
 ---
 项目名称: gbox
-版本: V0.4.0（阶段 4：统一控制接口、单一 CLI 跨网远程管理与 30 秒防变砖自动回滚）
+版本: V0.4.5（阶段 4.5：统一规则模型 uid/BYPASS、分流方案平等化、跨平台 UID 反查与连接生命周期稳健性）
 状态: 现行
 ---
 
-# Gbox 当前版本暴露面清单（阶段 4）
+# Gbox 当前版本暴露面清单（阶段 4.5）
 
-> 本文档完整记录 `gbox` 在阶段 4 交付后的真实外部暴露面：固定配置与缓存路径、按需编译特性与预设、两级 CLI 子命令与 `-t/--target` 跨网寻址、TOML 配置契约（`gbox.toml`），以及进程级控制/数据/DNS 监听与本地缓存暴露面。
+> 本文档完整记录 `gbox` 在阶段 4.5 交付后的真实外部暴露面：固定配置与缓存路径、按需编译特性与预设、两级 CLI 子命令与 `-t/--target` 跨网寻址、TOML 配置契约（`gbox.toml`），以及进程级控制/数据/DNS 监听与本地缓存暴露面。
 
 ---
 
@@ -62,17 +62,17 @@
 | **`node`** | `list` / `add <NAME> <URI>` / `remove <NAME>` / `test [NAME] [PROBE_URL]` | `list`/`test` 优先走控制面读取运行时延迟/熔断状态并探测（离线时降级读取配置）；`add`/`remove` 编辑本机配置 | `list`/`test` **是** |
 | **`group`** | `list` / `select <GROUP> <MEMBER>` | 查看节点组状态与活跃选路；守护进程在线或指定 `-t` 时 `select` 实时切流，离线时修改 `gbox.toml` | **是（优先控制面）** |
 | **`sub`** | `list` / `add <NAME> <URL>` / `remove <NAME>` / `update [NAME]` | 查看/增删订阅源；`update` 在守护进程在线或 `-t` 时触发控制面即时更新并热重载节点池（离线时更新本地缓存） | `update` **是** |
-| **`rule`** | `list` / `test <HOST_OR_IP> [PORT]` / `update [NAME]` | 查看当前规则明细与 `.grs` 统计、四级层序判定演练、更新外置 `.grs` 缓存（在线或 `-t` 时直连控制面热生效） | **是（优先控制面）** |
+| **`rule`** | `[--profile <NAME>] list` / `test <HOST_OR_IP> [PORT] [--uid <UID>]` / `update [NAME]` | 查看指定或激活方案的规则明细（含 `stage`、`has_uid_rules`、`bypass_rules_count`、多条件 `conditions`）与 `.grs` 统计；支持 `--uid` 演练命中阶段（不修改 `active_profile`）；更新外置 `.grs` 缓存 | **是（优先控制面）** |
 | **`dns`** | `status` / `resolve <DOMAIN> [QTYPE]` / `flush` | 查看三层 DNS 状态、发起诊断解析、`flush` 清空直连 DNS 缓存与 FakeIP 分配表 | **是（`flush` 仅控制面）** |
-| **`profile`** | `list` / `use <NAME>` | 查看/切换 `active_profile`（在线或 `-t` 时热切换生效并原子落盘 `gbox.toml`，离线时写入配置文件） | **是（优先控制面）** |
-| **`daemon`** | `status` / `conn [LIMIT]` / `log [LIMIT]` | 查看守护进程运行时长/公钥/监听端/防变砖倒计时、近期代理连接流表（最多 128 条）、内存缓冲日志 | **是（全控制面）** |
+| **`profile`** | `list` / `use <NAME>` / `add <NAME> [--template blank\|default\|direct\|global]` / `remove <NAME>` / `reset` | 全部方案一律平等，支持列表/切换/按模板新建/删除（仅拦截删除最后一个，删当前激活自动切剩余首个）/恢复默认 3 个预设（保留自定义方案）；在线或 `-t` 时热切换生效并原子落盘，离线时写入配置 | **是（优先控制面）** |
+| **`daemon`** | `status` / `conn [LIMIT]` / `log [LIMIT]` | 查看守护进程运行时长/公钥/监听端/防变砖倒计时、近期代理连接流表（最多 128 条，展示 `PROTO`/`DEST`/`STAGE`/`ACTION`/`OUTBOUND`(`resolved_via`)/`UID`/`RULE`(`matched_rule`)）、内存缓冲日志 | **是（全控制面）** |
 
 ---
 
 ## 3. TOML 配置文件契约（`gbox.toml`，严格 `deny_unknown_fields`）
 
 ```toml
-active_profile = "rule"                 # 可选，匹配 [[profiles]].name
+active_profile = "default"              # 可选，匹配 [[profiles]].name（缺省取 [[profiles]] 首项）
 
 [device]
 name = "my-node"                        # 默认取系统 hostname
@@ -152,15 +152,23 @@ format = "mrs-compat"
 interval_sec = 86400
 
 [[rules]]
-type = "domain-suffix"                  # domain | domain-suffix | domain-keyword | ip-cidr | ruleset | match
+type = "domain-suffix"                  # domain | domain-suffix | domain-keyword | ip-cidr | rule-set | geoip | geosite | port | uid | match（或用 conditions 多条件 AND，不可与 type/value 混用）
 value = "cn"
-action = "DIRECT"                       # DIRECT | REJECT | net:<net_name> | node:<node_name> | <group_name>
+action = "DIRECT"                       # BYPASS（硬绕过，优先级严格高于普通规则）| DIRECT | REJECT | net:<net_name> | node:<node_name> | <group_name>
 
+# 多条件 AND 组合示例（不可同时设置顶层 type / value；conditions 必须非空）：
+# [[rules]]
+# conditions = [{ type = "uid", value = "1000" }, { type = "domain-suffix", value = "internal.test" }]
+# action = "BYPASS"
+
+# 所有分流方案一律平等（已废除 rules_mode 与 default_group；至少保留 1 个方案）
+# 省略 rules 时继承顶层 [[rules]]；无命中且无末尾 match 规则时隐式放行 DIRECT
 [[profiles]]
-name = "rule"
-rules_mode = "builtin"                  # builtin | direct_only | global
-default_group = "PROXY"
-# rules = [...]
+name = "default"
+rules = [
+  { type = "rule-set", value = "builtin:cn-core", action = "DIRECT" },
+  { type = "match", action = "PROXY" },
+]
 
 [[networks]]
 name = "home"
@@ -186,8 +194,16 @@ invite = "gbox://join?..."
   * TAP 模式按网络各自独占独立二层网卡；
   * FakeIP 默认拦截 `198.18.0.0/15`（及可选 `fc00::/18`）并在 `SharedTunHost` 注入 `tcp_ip` + `ProxyStack` 零拷贝分流。
 * **缓存目录**：订阅与规则 `.grs` 缓存统一托管于 `default_cache_dir()`（Linux `root` `/var/lib/gbox/`、普通用户 `~/.cache/gbox/`、OpenWrt `/tmp/gbox/cache/`）。
+* **控制面 RPC 阶段 4.5 增补**：
+  * `rule.list`：支持可选 `profile`（纯内存临时校验演练，不改 `active_profile`、不写盘）；返回 `profile`、`mode`、`default_action`、`has_uid_rules`、`bypass_rules_count`、`rules`（每条含 `stage`、`has_uid`，多条件规则以 `conditions` 数组输出）及 `providers`。
+  * `rule.test`：支持可选 `profile` 与非负 `u32` `uid`（非法类型返回 `400`）；返回 `profile`、`target`、`port`、`uid`、`action`、`stage`（`layer0`/`bypass`/`normal`/`default`）、`matched_rule`、`layer0`。
+  * `profile.add` / `profile.remove` / `profile.reset`：复用 `serde_json::Value` 实时变更并原子落盘 `gbox.toml`。
+  * `daemon.conn`：每条 `ConnRecord` 返回 `proto`、`src`、`dest`、`matched_rule`、`stage`、`uid`（命中/反查时输出）、`action`、`resolved_via`、`timestamp_unix`。
+* **连接稳健性与惰性 UID 反查（`vnt-core`）**：
+  * TCP 转发（`DIRECT`/`BYPASS`、`L4` 代理、`L3` 转发）传递半关闭 `shutdown()` 并受 5s 超时保护；出站 TCP 开启 `SO_KEEPALIVE` + `TcpKeepalive`；UDP NAT 由独立定时器（30s 周期）主动清理并基于 32 位单调秒数 `AtomicU32` 双向刷新活跃时间。
+  * 新增 `vnt-core::uid::UidResolver` 抽象 trait（默认 Linux `ProcfsUidResolver` 读 `/proc/net/{tcp,tcp6,udp,udp6}`，非 Linux `NoopUidResolver`）；规则表不含任何 `uid` 规则时完全跳过反查，零运行时开销。
 
 ---
 
 ## 5. Android JNI (`vnt-jni`) 暴露面保持不变
-* 阶段 4 保持 `vnt-core::Config` 与 `vnt-jni` 全部导出符号与契约兼容，Android JNI 仍以 `vnt-core` 单核为基础编译。
+* 阶段 4.5 保持 `vnt-core::Config` 与 `vnt-jni` 全部导出符号与契约兼容；新增 `UidResolver` trait 供阶段 5 `vnt-jni` 桥接 Android `ConnectivityManager.getConnectionOwnerUid()`。

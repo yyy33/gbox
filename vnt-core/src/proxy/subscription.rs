@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::proxy::dialer::OutboundDialer;
-use crate::proxy::uri::{decode_32byte_b64, decode_b64_bytes, parse_proxy_uri, parse_uuid_bytes};
+use crate::proxy::uri::{
+    decode_32byte_b64, decode_b64_bytes, parse_proxy_uri, parse_sha256_pin, parse_uuid_bytes,
+};
 use crate::proxy::{ProtocolConfig, ProxyNodeConfig, TransportConfig, TransportKind};
 use crate::rules::fetch_url_bytes_bypass_tun;
 
@@ -30,6 +32,8 @@ pub struct StoredNodeDto {
     pub sni: Option<String>,
     pub alpn: Vec<String>,
     pub skip_cert_verify: bool,
+    #[serde(default)]
+    pub cert_pin_sha256_hex: Option<String>,
     pub ws_path: String,
     pub ws_host: Option<String>,
     pub reality_pbk_b64: Option<String>,
@@ -102,6 +106,7 @@ impl StoredNodeDto {
             sni: n.transport.sni.clone(),
             alpn: n.transport.alpn.clone(),
             skip_cert_verify: n.transport.skip_cert_verify,
+            cert_pin_sha256_hex: n.transport.cert_pin_sha256.map(hex::encode),
             ws_path: n.transport.ws_path.clone(),
             ws_host: n.transport.ws_host.clone(),
             reality_pbk_b64: n
@@ -158,6 +163,10 @@ impl StoredNodeDto {
             Some(ref s) if !s.is_empty() => Some(hex::decode(s)?),
             _ => None,
         };
+        let cert_pin_sha256 = match self.cert_pin_sha256_hex {
+            Some(ref s) if !s.is_empty() => Some(parse_sha256_pin(s)?),
+            _ => None,
+        };
         Ok(ProxyNodeConfig {
             name: self.name,
             server: self.server,
@@ -169,6 +178,7 @@ impl StoredNodeDto {
                 sni: self.sni,
                 alpn: self.alpn,
                 skip_cert_verify: self.skip_cert_verify,
+                cert_pin_sha256,
                 ws_path: self.ws_path,
                 ws_host: self.ws_host,
                 reality_public_key,
@@ -1039,5 +1049,35 @@ proxies:
         assert_eq!(out_sb.nodes.len(), 1);
         assert_eq!(out_sb.nodes[0].name, "OK-SB-WS");
         assert_eq!(out_sb.skipped_count, 2);
+    }
+
+    #[test]
+    fn stored_node_dto_cert_pin_roundtrip_and_legacy_compat() {
+        let pin_hex = "de31d17427eda5486db7f6bd4799ff7ce7324937b3a66225d69c9e7be25d9369";
+        let uri = format!(
+            "hysteria2://secret@example.com:35000?insecure=0&sni=cdn.example.com&pinSHA256=sha256:{pin_hex}#HY2-Pin"
+        );
+        let node = parse_proxy_uri(&uri, Some("sub2")).unwrap();
+        let dto = StoredNodeDto::from_config(&node);
+        assert_eq!(dto.cert_pin_sha256_hex.as_deref(), Some(pin_hex));
+
+        let json = serde_json::to_string(&dto).unwrap();
+        let restored: StoredNodeDto = serde_json::from_str(&json).unwrap();
+        let restored_node = restored.into_config().unwrap();
+        assert_eq!(
+            restored_node.transport.cert_pin_sha256,
+            node.transport.cert_pin_sha256
+        );
+
+        // 兼容旧版缓存 JSON（缺少 cert_pin_sha256_hex 字段）
+        let mut legacy_val: Value = serde_json::from_str(&json).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("cert_pin_sha256_hex");
+        let legacy_dto: StoredNodeDto = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(legacy_dto.cert_pin_sha256_hex, None);
+        let legacy_node = legacy_dto.into_config().unwrap();
+        assert_eq!(legacy_node.transport.cert_pin_sha256, None);
     }
 }

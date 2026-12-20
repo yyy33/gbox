@@ -219,6 +219,14 @@ fn parse_hy2_uri(before_frag: &str, name: String) -> anyhow::Result<ProxyNodeCon
         .get("insecure")
         .or_else(|| query.get("allowinsecure"))
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let cert_pin_sha256 = match query
+        .get("pinsha256")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw) => Some(parse_sha256_pin(raw)?),
+        None => None,
+    };
 
     let obfs_password = if query
         .get("obfs")
@@ -257,6 +265,7 @@ fn parse_hy2_uri(before_frag: &str, name: String) -> anyhow::Result<ProxyNodeCon
             sni,
             alpn: vec!["h3".to_string()],
             skip_cert_verify,
+            cert_pin_sha256,
             ..Default::default()
         },
         udp: true,
@@ -367,6 +376,30 @@ pub fn decode_32byte_b64(s: &str) -> anyhow::Result<[u8; 32]> {
 
 pub fn decode_hex_bytes(s: &str) -> anyhow::Result<Vec<u8>> {
     hex::decode(s.trim()).context("无效十六进制字符串")
+}
+
+/// 解析证书 SHA-256 指纹（兼容可选 `sha256:` 前缀、冒号/空格分隔符及大小写十六进制）。
+pub fn parse_sha256_pin(input: &str) -> anyhow::Result<[u8; 32]> {
+    let trimmed = input.trim();
+    let body = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sha256:"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let cleaned: String = body.chars().filter(|c| !matches!(c, ':' | ' ')).collect();
+    if cleaned.len() != 64 {
+        bail!(
+            "无效 pinSHA256 长度：预期 64 位十六进制，实际为 {} 位",
+            cleaned.len()
+        );
+    }
+    let bytes = hex::decode(&cleaned).context("无效 pinSHA256 十六进制")?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
 }
 
 pub fn decode_b64_bytes(input: &str) -> anyhow::Result<Vec<u8>> {
@@ -522,5 +555,41 @@ mod tests {
         let ss_plugin_grpc =
             format!("ss://{userinfo}@1.2.3.4:8388?plugin=v2ray-plugin%3Bmode%3Dgrpc#bad");
         assert!(parse_proxy_uri(&ss_plugin_grpc, None).is_err());
+    }
+
+    #[test]
+    fn parses_hy2_pin_sha256_variants() {
+        let plain = "de31d17427eda5486db7f6bd4799ff7ce7324937b3a66225d69c9e7be25d9369";
+        let expected = parse_sha256_pin(plain).unwrap();
+        assert_eq!(parse_sha256_pin(&format!("sha256:{plain}")).unwrap(), expected);
+        assert_eq!(
+            parse_sha256_pin(&format!("SHA256:{}", plain.to_ascii_uppercase())).unwrap(),
+            expected
+        );
+        let colon: String = plain
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(parse_sha256_pin(&colon).unwrap(), expected);
+        assert_eq!(parse_sha256_pin(&format!("sha256:{colon}")).unwrap(), expected);
+
+        let uri = format!(
+            "hysteria2://secret@example.com:35000?insecure=false&sni=cdn.example.com&pinSHA256=sha256:{colon}#HY2-Pin"
+        );
+        let node = parse_proxy_uri(&uri, None).unwrap();
+        assert!(!node.transport.skip_cert_verify);
+        assert_eq!(node.transport.cert_pin_sha256, Some(expected));
+
+        assert!(parse_sha256_pin("abcd").is_err());
+        assert!(parse_sha256_pin(&"z".repeat(64)).is_err());
+        assert!(
+            parse_proxy_uri(
+                "hysteria2://secret@example.com:35000?pinSHA256=invalid#Bad",
+                None
+            )
+            .is_err()
+        );
     }
 }

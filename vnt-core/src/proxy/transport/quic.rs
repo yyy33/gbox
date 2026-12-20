@@ -20,7 +20,7 @@ pub async fn connect_quic_connection(
     let udp_sock = dialer.bind_udp_for(target_addr).await?;
     let std_sock = udp_sock.into_std()?;
 
-    let rustls_cfg = build_rustls_client_config(alpn, skip_cert_verify)?;
+    let rustls_cfg = build_rustls_client_config(alpn, skip_cert_verify, None)?;
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| io::Error::other(format!("QUIC client crypto error: {e}")))?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));

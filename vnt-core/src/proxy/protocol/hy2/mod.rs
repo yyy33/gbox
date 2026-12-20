@@ -231,7 +231,11 @@ async fn establish_hy2_session(
     } else {
         node.transport.alpn.clone()
     };
-    let rustls_cfg = build_rustls_client_config(&alpn, node.transport.skip_cert_verify)?;
+    let rustls_cfg = build_rustls_client_config(
+        &alpn,
+        node.transport.skip_cert_verify,
+        node.transport.cert_pin_sha256,
+    )?;
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| io::Error::other(format!("HY2 crypto error: {e}")))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));

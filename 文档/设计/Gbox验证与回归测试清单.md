@@ -1,9 +1,9 @@
 ---
 项目名称: gbox
 标题: Gbox 阶段验证与回归测试基准清单
-版本: V4.2（阶段 4 全量 15 项真机与跨网远程管理实测全部收口，`ISS-008` 已修复关闭，15/15 全绿通过）
-最后更新: 2026-12-18
-基线提交: 60f6d6e（CI #50335692621）
+版本: V4.3（阶段 4.5 全量 19 项真机与端到端回归实测全部收口，`S4.5-UID-02` 已修复关闭，19/19 全绿通过）
+最后更新: 2026-12-20
+基线提交: 7479a4b（CI #50595646849；全量实测基线 32f2213 / CI #50588979194）
 ---
 
 # Gbox 阶段验证与回归测试基准清单
@@ -301,6 +301,61 @@
 
 ---
 
+## 6.5 阶段 4.5 验证与回归基准（统一规则模型 `uid`/`BYPASS`、分流方案平等化与连接生命周期稳健性）
+
+> **验收基线**：全量首测基线 `32f2213` / GitHub Actions Run `#50588979194`；`S4.5-UID-02` 修复及定向复测基线 `7479a4b` / GitHub Actions Run `#50595646849`。全流程严守 K2P 仅用 `/tmp/gbox-test`（零闪存写入）、公开仓库严禁留存真实密钥/密码/订阅链接/敏感公网 IP，以及与生产 `vnt2_cli`（`tun0: 3.3.3.1 ↔ 3.3.3.2`）零干扰共存规范。
+
+### 6.5.1 产物质量与部署隔离
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4.5-CI-01** | 三端产物、体积与老 CPU 兼容 | K2P `<= 4.0 MiB`（`4,194,304 B`）且可正常运行；Linux 在 `i5-3230M` 零 `SIGILL`；Android JNI 16KB 对齐 | CI `#50595646849`（`7479a4b`）4 Job 全绿：Linux `8,877,304 B`（`8.47 MiB`，`i5-3230M` 实跑零 `SIGILL`）、Android `4,541,928 B`（`4.33 MiB`，16KB 对齐通过）、K2P `3,709,864 B`（`3.54 MiB`，距 `4.0 MiB` 余量 `484,440 B`）；上传至 K2P `/tmp/gbox-test/gbox` 后 `--version` 与 `--help` 正常（基线 `32f2213`） | **通过** |
+| **S4.5-ENV-01** | K2P `/tmp` 零闪存隔离与共存 | `/overlay` 前后零新增写入；记录 RSS；全程生产 `vnt2_cli`（`3.3.3.1`）零丢包 | K2P `/overlay` 前后均为 `7.6M / 6.2M Used / 1.4M Avail / 81%`；双网启动 `VmRSS: 6,680 kB`，全套测试+推送后 `VmRSS: 7,376 kB`；生产 `vnt2_cli` 前置 **2/2 0% 丢包**（avg `4.784 ms`）、后置 **2/2 0% 丢包**（avg `10.719 ms`） | **通过** |
+
+### 6.5.2 配置契约与 `[[profiles]]` 平等化
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4.5-CFG-01** | 0 向下兼容与非法配置硬拦截 | 旧字段（`rules_mode`/`default_group`）、空/重名 `profiles`、不存在 `active_profile`、非法 `conditions`、非法 `uid` 与未知字段全部报错拒绝 | 13 个非法配置用例（含 `conditions` 与 `type`/`value` 混用、空 `conditions`、`uid` 负数/非数字/溢出、`bogus_key`）均被 `config check` 明确拦截 | **通过** |
+| **S4.5-CFG-02** | 隐式 `DIRECT` 兜底与 `rules` 继承 | `blank`/无末尾 `match` 未命中放行 `DIRECT`；省略 `rules` 继承顶层 `[[rules]]`；省略 `active_profile` 选中 `profiles[0]` | `first (rules=global(1))` 默认激活，`hit.example -> PROXY`、`miss.example -> DIRECT (stage=default)`；`blank` 与 `no_match` 未命中均返回 `DIRECT (stage=default)` | **通过** |
+| **S4.5-CFG-03** | 纯 L3 冷启动不误拉起代理栈 | 无节点/订阅/策略组/顶层规则下 `config init`/`profile add`/`reset`/`check` 通过，启动不误拉起 `ProxyStack` | `daemon status` 显示 `proxy_enabled: false (profile=default)`，日志无 `ProxyStack` 启动记录 | **通过** |
+| **S4.5-PROF-01** | 本地与远程 `-t` 方案全链路 | 覆盖 `list`/`add`(4 模板)/`use`/`remove`(自动切首项、禁删最后一个)/`reset`(保留自定义)；RPC `(applied & committed)` 在括号外 | 本地与 Linux `-t 100.64.99.1:53531` 远控 K2P 均通过：删激活 `default` 自动切 `direct`、`reset` 保留自定义、输出无嵌套括号 | **通过** |
+
+### 6.5.3 统一规则模型、多条件与 CLI/控制面
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4.5-RULE-01** | `rule --profile` 隔离与非法参数 | 离线/远程前置与后置 `--profile` 执行 `list`/`test` 不改变 `active_profile` 与磁盘 `md5sum`；非法参数返回 `[400]` | K2P 磁盘 `md5sum` 前后均为 `97077faea23ded3481a6c4676e5289ab`，`active_profile` 未变；不存在方案返回 `[400]`，非法 `--uid`（`abc`/`-1`）被拒绝 | **通过** |
+| **S4.5-RULE-02** | `uid` / `BYPASS` / `conditions` 优先级 | `BYPASS` 严格优先于普通规则；普通规则按序匹配；`conditions` 全满足命中；Layer-0 高于 `BYPASS` | `rule test` 全部符合预期：`uid:1000 -> BYPASS` 越过前置 `domain-suffix` 命中（`stage=bypass`）；`conditions` 缺一落回 `REJECT`/`final`；`127.0.0.1` 命中 `layer0:private_or_infra_ip` | **通过** |
+| **S4.5-RULE-03** | `tags` 往返与 `config push` 闭环 | 远程推送含 `tags`/`conditions` 配置，`confirm` 前磁盘未变、`confirm` 后 `tags` 保留、`rollback` 恢复原状；旧字段 `rules_mode` 前置 `[400]` 拒收 | K2P `confirm` 前 `md5sum` 未变（`97077fae...`），`confirm` 后 `[[nodes]].tags`/`[[subscriptions]].tags` 完整保留；`rollback` 磁盘未变（`e5e4e846...`）；`rules_mode` 返回 `[400]` 且 `rollback: idle` | **通过** |
+
+### 6.5.4 跨平台 UID 反查与真实流量（隔离 `netns` + 真实 TUN）
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4.5-UID-01** | Linux 真实 TCP/UDP 流量 UID 反查 | 不同 UID 真实 TCP/UDP 流量准确命中对应 `uid` 规则，`daemon conn` 表格与 JSON 列字段完整准确 | `7479a4b`（CI `#50595646849`）复测通过：`uid=65534`（`ECHO:u65534`/`UDPECHO:u65534`）与 `uid=1000`（`ECHO:u1000`/`UDPECHO:u1000`）全通；`daemon conn` 准确输出 `STAGE`/`ACTION`/`OUTBOUND`/`UID`/`RULE` | **通过** |
+| **S4.5-UID-02** | 真实流量 `BYPASS` 硬绕过优先 | 排在宽泛 `ip-cidr -> REJECT` / `node:` 之后的 `uid:65534 -> BYPASS` 严格放行，另一 UID 仍被拦截 | 首测捕获 `router.rs` 快速路径无 UID 提前 `Drop` 缺陷（`ISS-009`）；`7479a4b` 修复后复测 **子项 A**（`REJECT` 后 `BYPASS`）：`uid=65534` 放行 `ECHO:b65534`（`bypass / BYPASS / bypass / 65534 / uid:65534`），`uid=1000` 命中 `reject / REJECT / ip_cidr:93.184.216.34/32`；**子项 B**（`node:dummy-node` 后 `BYPASS`）：`uid=65534` 放行 `ECHO:bp65534`，`uid=1000` 未走直连 | **通过** |
+| **S4.5-UID-03** | 无 `uid` 规则时惰性反查 | 切换至无 `uid` 规则方案后 `has_uid_rules: false`，真实流量正常转发且 `daemon conn --json` 省略 `uid` | `no_uid` 方案返回 `has_uid_rules: false`，TCP 正常回显 `ECHO:nouid`，`daemon conn --json` 对应记录不含 `uid` 字段（`matched_rule: "final"`） | **通过** |
+
+### 6.5.5 L4 代理连接生命周期稳健性
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4.5-LIFE-01** | TCP 半关闭信号传递 | 客户端 `shutdown(SHUT_WR)` 后服务端等待再发响应，客户端收满无截断 | `DIRECT` 路径下服务端等待 `0.3s` 后发送 `65,558 B`，客户端完整接收且校验 `MATCH=True`（注：当前环境无可用外部 L4 代理节点，未测外部 L4 代理路径） | **通过** |
+| **S4.5-LIFE-02** | TCP 半关闭 5s 超时防死等 | 服务端在收到 EOF 后保持写端打开 `>8s`，代理约 `5s` 主动退出不挂死 | 服务端保持写端打开 `9s`，客户端 `shutdown(SHUT_WR)` 后精确 **`5.00s`** 收到 EOF 退出 | **通过** |
+| **S4.5-LIFE-03** | TCP Keepalive 系统探活 | 出站 TCP 套接字启用 `timer:(keepalive,...)` | `ss -topn` 实测 `gbox` 出站套接字启用 `timer:(keepalive,43sec,0)`（建连约 `1.5s` 后采样，对应 `~45s` 空闲探活） | **通过** |
+| **S4.5-LIFE-04** | UDP NAT 双向刷新与主动 GC | 单向收包 `>120s` 不被误杀；停发 `>150s` 后套接字被 GC 回收 | 仅服务端每 `5s` 单向发回包持续 `139.9s`：**`28/28` 全部收到**（`udp_ss=1`）；静默 `160s` 后实测 `udp_ss` 由 `1` 降至 **`0`**（`fds: 23 -> 22`） | **通过** |
+
+### 6.5.6 文档一致性、防退化与清理
+
+| 编号 | 验证项 | 预期目标 / 通过标准 | 最近实测结果与证据 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S4.5-DOC-01** | 暴露面清单与实际 CLI 一致 | `Gbox当前版本暴露面清单.md`（`V0.4.5`）与 CLI `--help` 一致，`文档/**/*.md` 无 `ruleset` 残留 | 核对 `gbox`/`profile`/`rule`/`daemon conn` 的 `--help` 完全一致；`文档/**/*.md` 中 `ruleset` 残留为 `0` | **通过** |
+| **S4.5-REG-01** | 阶段 3/4 核心防退化 | 双网隔离互通、`*.vnt` 与 FakeIP 解析、非管理员 `403`、短倒计时自动回滚恢复 | K2P+Linux 双网 `100.64.99.1`/`100.64.98.1` 各 **3/3** 零丢包，跨网 `100.64.99.2 -> 100.64.98.1` 100% 阻断；`k2p-s45.gbox-s45-a.vnt -> 100.64.99.1`、`google.com -> 198.18.0.1`；非管理员 `403`；移除自身 `admin_peers`（`6s`）触发 `403` 后 `8s` 自动回滚恢复（注：无可用外部 L4 代理节点，未测外部代理转发） | **通过** |
+| **S4.5-CLN-01** | 退服、清理与共存终检 | `SIGTERM` 退出销毁测试网卡并释放端口，清空临时目录，K2P `/overlay` 与生产 `vnt2_cli` 零异常 | Linux 对端 `SIGTERM` **`167 ms`**、K2P **`<= 1 s`** 退出；双端 `gbox0`、监听端口、K2P 临时 `nft` 规则、`/tmp/gbox-test` 与 `/tmp/gbox-s4_5-verify` 全部清空；K2P `/overlay` 零变化，生产 `vnt2_cli`（`3.3.3.1`）终检 **2/2 0% 丢包**（avg `4.051 ms`） | **通过** |
+
+---
+
 ## 7. 已知遗留问题与复测跟踪表
 
 | 问题编号 | 归属阶段 | 现象与根因 | 修复要求与复测标准 | 当前状态 |
@@ -313,6 +368,11 @@
 | **ISS-006** | 阶段 3（P0 崩溃） | `reqwest` 启用了 `rustls-no-provider`，但 `rustls::crypto::ring::default_provider().install_default()` 仅在 `utils/http_get.rs` 中调用，未在进程入口与内核初始化时全局安装，导致执行 `gbox sub update`（HTTPS 订阅）与 `gbox dns resolve`（默认 DoH）直接 `panic`（退出码 101） | 已于 `c74e412`（CI `#50301665806`）在全部入口与 DoH/订阅调用点幂等安装 `ring::default_provider().install_default()`；真机复测两份真实 HTTPS 订阅与默认 DoH 解析均零 panic 通过 | **已关闭（真机复测通过）** |
 | **ISS-007** | 阶段 3（P1 订阅兼容） | `vnt-core/src/proxy/subscription.rs` 解析 Clash / sing-box / URI 订阅时，遇到暂未支持的传输层（如 `network: xhttp`、`grpc`、`httpupgrade`、`h2`）未跳过而是静默降级为普通 TCP/TLS，导致真实节点测试报 `invalid server protocol version, expected 0, got 72` | 已于 `c74e412` 统一拦截并跳过未支持传输层（Clash/sing-box/URI 全覆盖）；真机复测真实订阅解析纯净且显式 `xhttp`/`grpc` URI 均精准拒绝 | **已关闭（真机复测通过）** |
 | **ISS-008** | 阶段 4（P0 跨网热重载断链） | `KernelHub::apply_runtime_config` 对已在线网络只要 `!network_config_equiv`（即使仅修改 `[device].name`、`capabilities`、`subnet.export`、`dns` 等非破坏性字段）便同步执行 `stop_single_network` + `start_single_network`，导致在写出 `config.push` / `config.rollback` RPC 响应帧前就掐断了正在承载该控制连接的虚拟网络隧道，触发客户端 10s `control frame read timeout` | 已于 `60f6d6e`（CI `#50335692621`）完成原地热更新 + 破坏性变更先回执再延迟停网双层保障修复；真机复测 `S4-PUSH-01/02/03`（0.13s 原地热更、0.14s 破坏性推送+confirm 落盘、0.12s 防变砖推送→0.07s `403`→7.5s 自动回滚 `200 OK`）全部一次通过 | **已关闭（真机复测通过）** |
+| **ISS-009** | 阶段 4.5（高优先级路由缺陷） | `UnifiedRouter::classify_ipv4` / `classify_ipv6` 在无 UID 上下文的快速路径中提前调用 `rules.evaluate(None, ...)` 并将 `Reject`（及 IPv4 `net:<name>`）终局判为 `Drop` / `VirtualEgress`，导致排在宽泛 `ip-cidr -> REJECT` 之后的 `uid` + `BYPASS` 规则在真实 TUN 流量下被提前丢包失效 | 已于 `7479a4b`（CI `#50595646849`）修复：当 `rules.has_uid_rules()` 为真且为非 Layer-0 的 TCP/UDP 时，延后至 `ProxyStack` 反查 UID 后再裁决，并补齐 IPv4/IPv6 单测与直连拨号 `debug` 日志；隔离 `netns` 真机复测 `S4.5-UID-02`（`BYPASS` 放行 `uid=65534`、`REJECT` 拦截 `uid=1000`）全部通过 | **已关闭（真机复测通过）** |
+
+> **观察备注（不阻塞阶段 5）**：
+> 1. **断网隔离 `netns` 下 `SIGTERM` 耗时偏长**：正常有网环境下 K2P **`<= 1 s`**、Linux **`167 ms`** 退出；但在完全断网的隔离 `netns` 中，因后台 STUN 域名解析阻塞等待，`SIGTERM` 耗时约 `15–19 s` 才完全退出。
+> 2. **K2P 闪存余量提示**：当前测试机 K2P `/overlay` 总计 `7.6M`、已用 `6.2M`、剩余 **`1.4M`**（`81%`），正式部署至闪存前需关注空间余量（CI 已在阶段 6+ 预留 K2P 体积审计与精简任务，当前缓冲红线 `4.0 MiB`，实测裸二进制 `3,709,864 B` / `3.54 MiB`）。
 
 ---
 

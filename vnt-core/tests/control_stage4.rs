@@ -607,8 +607,8 @@ async fn control_server_loopback_e2e_auth_push_confirm_rollback_and_auto_rollbac
     .unwrap();
     assert_eq!(rule_test_val["uid"], 1000);
     assert_eq!(rule_test_val["profile"], "direct");
-    assert_eq!(rule_test_val["stage"], "layer0");
-    assert_eq!(rule_test_val["layer0"], true);
+    assert_eq!(rule_test_val["action"], "DIRECT");
+    assert_eq!(rule_test_val["stage"], "default");
     let rule_test_bad_uid = ControlClient::call(
         ctrl_addr,
         &self_kp,

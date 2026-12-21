@@ -36,9 +36,7 @@ use vnt_core::identity::{
 use vnt_core::log_manager::LogManager;
 use vnt_core::proxy::dialer::OutboundDialer;
 use vnt_core::proxy::subscription::update_subscription;
-use vnt_core::rules::{
-    extract_android_vpn_bypass_packages, refresh_rule_provider, resolve_android_rules,
-};
+use vnt_core::rules::{refresh_rule_provider, resolve_android_rules};
 use vnt_core::uid::{UidLookupQuery, UidProtocol, UidResolver};
 
 struct JniContext {
@@ -217,13 +215,30 @@ fn extract_vpn_plan_from_toml(
 ) -> anyhow::Result<Value> {
     let resolved = validate_toml_str(raw_toml, conf_path, conf_dir, false)?;
     let kc = &resolved.kernel_config;
-    let bypass_packages = extract_android_vpn_bypass_packages(&kc.proxy.rules);
-    let has_non_direct_rules = kc.proxy.rules.iter().any(|r| {
-        !matches!(
-            r.action,
-            vnt_core::rules::RuleAction::Direct | vnt_core::rules::RuleAction::Bypass
-        )
-    });
+    let mesh_v4: Vec<ipnet::Ipv4Net> = kc
+        .networks
+        .iter()
+        .filter_map(|n| n.ip.map(|ip| ip.network()))
+        .collect();
+    let mesh_v6: Vec<ipnet::Ipv6Net> = kc
+        .networks
+        .iter()
+        .filter_map(|n| n.ula_prefix.map(|p| p.trunc()))
+        .collect();
+    let compiled = vnt_core::rules::route_compiler::compile_vpn_routes(
+        &kc.proxy.rules,
+        &mesh_v4,
+        &mesh_v6,
+        kc.proxy
+            .dns_fakeip
+            .enabled
+            .then_some(kc.proxy.dns_fakeip.ipv4_cidr),
+        kc.proxy
+            .dns_fakeip
+            .enabled
+            .then_some(kc.proxy.dns_fakeip.ipv6_cidr)
+            .flatten(),
+    );
     let networks_enabled = kc.networks.len();
     let networks_total = networks_enabled + kc.disabled_networks.len();
     Ok(json!({
@@ -231,11 +246,14 @@ fn extract_vpn_plan_from_toml(
         "dns_listen": kc.global.dns_listen.map(|a| a.to_string()),
         "hijack_tun_53": kc.proxy.dns_hijack_tun_53,
         "proxy_enabled": kc.proxy.proxy_enabled,
-        "has_non_direct_rules": has_non_direct_rules,
+        "has_non_direct_rules": compiled.needs_proxy_capture,
+        "needs_proxy_capture": compiled.needs_proxy_capture,
+        "routes_v4": compiled.routes_v4,
+        "routes_v6": compiled.routes_v6,
         "fakeip_enabled": kc.proxy.dns_fakeip.enabled,
         "fakeip_v4": kc.proxy.dns_fakeip.ipv4_cidr.to_string(),
         "fakeip_v6": kc.proxy.dns_fakeip.ipv6_cidr.map(|v| v.to_string()),
-        "bypass_packages": bypass_packages,
+        "bypass_packages": compiled.bypass_packages,
         "networks_enabled": networks_enabled,
         "networks_total": networks_total,
     }))
@@ -396,6 +414,7 @@ pub extern "system" fn Java_com_gbox_android_nativebridge_GboxNative_nativeRebin
                 .context("KernelHub is not running")?;
             #[cfg(unix)]
             hub.rebind_tun_fd(owned_fd).await?;
+            hub.reconcile_control_listeners().await;
             let geom = hub.vpn_geometry_json().await;
             anyhow::Ok(json!({ "geometry": geom }))
         })
@@ -859,9 +878,15 @@ fn handle_config_action(ctx: &JniContext, req: &Value) -> anyhow::Result<Value> 
                 .get("config")
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("缺少 'config' 字段"))?;
+            let skip_fs_check = req
+                .get("skip_fs_check")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let file_cfg: GboxFileConfig = serde_json::from_value(cfg_val)?;
             let rendered = toml::to_string_pretty(&file_cfg)?;
-            let _ = validate_toml_str(&rendered, &conf_path, conf_dir, false)?;
+            if !skip_fs_check {
+                let _ = validate_toml_str(&rendered, &conf_path, conf_dir, false)?;
+            }
             Ok(json!({ "toml": rendered }))
         }
         "extract_vpn_plan" => {

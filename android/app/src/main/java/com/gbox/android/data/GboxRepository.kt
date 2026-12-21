@@ -47,7 +47,34 @@ class GboxRepository(private val context: Context) {
     }
 
     suspend fun switchTarget(target: DeviceTarget) {
-        _state.update { it.copy(target = target, bannerMessage = null, viewedProfile = null) }
+        prevUpBytes = 0L
+        prevDownBytes = 0L
+        prevSampleMs = 0L
+        _state.update {
+            it.copy(
+                target = target,
+                uptimeSec = 0L,
+                traffic = TrafficStats(),
+                networks = emptyList(),
+                peersByNetwork = emptyMap(),
+                nodes = emptyList(),
+                groups = emptyList(),
+                profiles = emptyList(),
+                activeRules = emptyList(),
+                viewedProfile = null,
+                viewedRules = emptyList(),
+                ruleProviders = emptyList(),
+                dnsStatus = null,
+                connections = emptyList(),
+                logs = emptyList(),
+                capabilities = emptySet(),
+                configJson = null,
+                rawToml = "",
+                rollback = RollbackInfo(),
+                bannerMessage = null,
+                isRefreshing = true,
+            )
+        }
         refreshAll()
     }
 
@@ -59,29 +86,17 @@ class GboxRepository(private val context: Context) {
             val isRunning = GboxVpnService.status.value.state == VpnState.RUNNING ||
                 GboxVpnService.status.value.state == VpnState.RECONNECTING
 
-            // 读取当前配置（本机读 DE gbox.toml；远端通过 config.pull，未连入时保留空）
-            val currentToml: String
-            val configObj: JsonObject?
-            if (!_state.value.isRemote) {
-                currentToml = app.storage.readConfigToml()
-                configObj = GboxNative.configAction("toml_to_json") { put("toml", currentToml) }
-                    .getOrNull().objOrNull("config")
-            } else if (isRunning) {
-                val pulled = rpc("config.pull")
-                if (pulled.ok) {
-                    currentToml = pulled.data.asJsonObjectOrNull().strOrNull("toml").orEmpty()
+            if (!isRunning) {
+                val currentToml: String
+                val configObj: JsonObject?
+                if (!_state.value.isRemote) {
+                    currentToml = app.storage.readConfigToml()
                     configObj = GboxNative.configAction("toml_to_json") { put("toml", currentToml) }
                         .getOrNull().objOrNull("config")
                 } else {
                     currentToml = ""
                     configObj = null
                 }
-            } else {
-                currentToml = ""
-                configObj = null
-            }
-
-            if (!isRunning) {
                 val offlineProfiles = parseOfflineProfiles(configObj)
                 val activeProf = configObj.strOrNull("active_profile")
                     ?: offlineProfiles.firstOrNull()?.name ?: "default"
@@ -120,18 +135,67 @@ class GboxRepository(private val context: Context) {
                         rawToml = currentToml,
                         traffic = TrafficStats(),
                         uptimeSec = 0L,
+                        bannerMessage = if (it.isRemote) "请先在总览启动本机虚拟通道以连入远端设备" else null,
                         isRefreshing = false,
                     )
                 }
-                ShortcutHelper.publishDynamicShortcuts(
-                    context,
-                    offlineProfiles.map { it.name },
-                    offlineNets.map { it.name },
-                )
+                if (!_state.value.isRemote) {
+                    ShortcutHelper.publishDynamicShortcuts(
+                        context,
+                        offlineProfiles.map { it.name },
+                        offlineNets.map { it.name },
+                    )
+                }
                 return@withContext
             }
 
             val statusResp = rpc("daemon.status")
+            if (_state.value.isRemote && !statusResp.ok) {
+                _state.update {
+                    it.copy(
+                        localNodePub = localPub,
+                        uptimeSec = 0L,
+                        traffic = TrafficStats(),
+                        networks = emptyList(),
+                        peersByNetwork = emptyMap(),
+                        nodes = emptyList(),
+                        groups = emptyList(),
+                        profiles = emptyList(),
+                        activeRules = emptyList(),
+                        viewedRules = emptyList(),
+                        ruleProviders = emptyList(),
+                        dnsStatus = null,
+                        connections = emptyList(),
+                        logs = emptyList(),
+                        capabilities = emptySet(),
+                        configJson = null,
+                        rawToml = "",
+                        rollback = RollbackInfo(),
+                        bannerMessage = statusResp.error ?: "无法连接远端设备",
+                        isRefreshing = false,
+                    )
+                }
+                return@withContext
+            }
+
+            val currentToml: String
+            val configObj: JsonObject?
+            if (!_state.value.isRemote) {
+                currentToml = app.storage.readConfigToml()
+                configObj = GboxNative.configAction("toml_to_json") { put("toml", currentToml) }
+                    .getOrNull().objOrNull("config")
+            } else {
+                val pulled = rpc("config.pull")
+                if (pulled.ok) {
+                    currentToml = pulled.data.asJsonObjectOrNull().strOrNull("toml").orEmpty()
+                    configObj = GboxNative.configAction("toml_to_json") { put("toml", currentToml) }
+                        .getOrNull().objOrNull("config")
+                } else {
+                    currentToml = ""
+                    configObj = null
+                }
+            }
+
             val netsResp = rpc("net.list")
             val nodesResp = rpc("node.list")
             val groupsResp = rpc("group.list")
@@ -195,6 +259,7 @@ class GboxRepository(private val context: Context) {
                     configJson = configObj ?: it.configJson,
                     rawToml = currentToml.ifEmpty { it.rawToml },
                     rollback = rb,
+                    bannerMessage = if (!statusResp.ok) statusResp.error else null,
                     isRefreshing = false,
                 )
             }
@@ -275,6 +340,7 @@ class GboxRepository(private val context: Context) {
                 val updated = transform(currentObj)
                 val renderedToml = GboxNative.configAction("json_to_toml") {
                     put("config", updated)
+                    put("skip_fs_check", _state.value.isRemote)
                 }.getOrThrow().strOrNull("toml") ?: error("生成 TOML 失败")
 
                 applyRawToml(renderedToml).getOrThrow()

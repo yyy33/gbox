@@ -1,6 +1,7 @@
 pub mod builtin_cn;
+pub mod route_compiler;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use parking_lot::RwLock;
 use self::builtin_cn::{
     matches_cn_domain, matches_cn_ipv4, matches_private_domain, matches_private_ip,
 };
-use crate::proxy::dialer::{OutboundDialer, is_reserved_virtual_or_fake_ip};
+use crate::proxy::dialer::OutboundDialer;
 use crate::uid::{UidLookupQuery, UidResolver};
 
 const GRS_MAGIC: &[u8; 8] = b"GBOXGRS1";
@@ -20,6 +21,8 @@ const GRS_MAGIC: &[u8; 8] = b"GBOXGRS1";
 pub enum RuleAction {
     /// 硬绕过 / 系统直连：优先级高于所有普通规则。
     Bypass,
+    /// L3 虚拟网络直通（零拷贝走虚拟网队列与内网 DNS）。
+    Mesh,
     Direct,
     Reject,
     Target(String),
@@ -30,6 +33,8 @@ impl RuleAction {
         let s = raw.trim();
         if s.eq_ignore_ascii_case("BYPASS") {
             Self::Bypass
+        } else if s.eq_ignore_ascii_case("MESH") {
+            Self::Mesh
         } else if s.eq_ignore_ascii_case("DIRECT") {
             Self::Direct
         } else if s.eq_ignore_ascii_case("REJECT") || s.eq_ignore_ascii_case("BLOCK") {
@@ -42,6 +47,7 @@ impl RuleAction {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Bypass => "BYPASS",
+            Self::Mesh => "MESH",
             Self::Direct => "DIRECT",
             Self::Reject => "REJECT",
             Self::Target(t) => t.as_str(),
@@ -59,7 +65,6 @@ impl RuleAction {
 /// 规则命中的执行阶段（供诊断透视与后续软卸载分层使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleStage {
-    Layer0,
     Bypass,
     Normal,
     Default,
@@ -68,7 +73,6 @@ pub enum RuleStage {
 impl RuleStage {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Layer0 => "layer0",
             Self::Bypass => "bypass",
             Self::Normal => "normal",
             Self::Default => "default",
@@ -574,11 +578,33 @@ pub fn load_provider_from_file(path: &Path) -> io::Result<CompiledGrsProvider> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MeshMatchContext {
+    pub nets: Vec<IpNet>,
+    pub dns_suffixes: Vec<String>,
+}
+
+impl MeshMatchContext {
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        let d = normalize_host(domain);
+        if d == "vnt" || d.ends_with(".vnt") {
+            return true;
+        }
+        self.dns_suffixes.iter().any(|s| {
+            let norm = s.trim().trim_start_matches('.').to_ascii_lowercase();
+            !norm.is_empty() && (d == norm || d.ends_with(&format!(".{norm}")))
+        })
+    }
+
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        self.nets.iter().any(|n| n.contains(&ip))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchOutcome {
     pub action: RuleAction,
     pub matched_rule: String,
-    pub is_layer0: bool,
     pub stage: RuleStage,
 }
 
@@ -600,9 +626,7 @@ struct RuleEngineState {
     has_uid_rules: bool,
     uid_resolver: std::sync::Arc<dyn UidResolver>,
     providers: HashMap<String, CompiledGrsProvider>,
-    layer0_bypass_hosts: HashSet<String>,
-    layer0_bypass_ips: HashSet<IpAddr>,
-    layer0_bypass_nets: Vec<IpNet>,
+    mesh_ctx: MeshMatchContext,
 }
 
 impl Default for RuleEngineState {
@@ -614,9 +638,7 @@ impl Default for RuleEngineState {
             has_uid_rules: false,
             uid_resolver: default_uid_resolver(),
             providers: HashMap::new(),
-            layer0_bypass_hosts: HashSet::new(),
-            layer0_bypass_ips: HashSet::new(),
-            layer0_bypass_nets: Vec::new(),
+            mesh_ctx: MeshMatchContext::default(),
         }
     }
 }
@@ -639,7 +661,7 @@ impl Default for RuleAction {
     }
 }
 
-/// 统一四级层序规则引擎（第 0 层防环路铁律 > BYPASS 硬绕过 > 用户/Profile 自定义规则 > 内置 25KB 规则集 > 默认兜底策略）。
+/// 全透明单一规则引擎（BYPASS 硬绕过 > 规则列表按序匹配 > 默认隐式兜底，零隐性 Layer-0 暗箱）。
 #[derive(Clone, Debug)]
 pub struct RuleEngine {
     state: std::sync::Arc<RwLock<RuleEngineState>>,
@@ -697,9 +719,7 @@ impl RuleEngine {
                 has_uid_rules,
                 uid_resolver: g.uid_resolver.clone(),
                 providers: g.providers.clone(),
-                layer0_bypass_hosts: g.layer0_bypass_hosts.clone(),
-                layer0_bypass_ips: g.layer0_bypass_ips.clone(),
-                layer0_bypass_nets: g.layer0_bypass_nets.clone(),
+                mesh_ctx: g.mesh_ctx.clone(),
             })),
         }
     }
@@ -732,16 +752,8 @@ impl RuleEngine {
         self.state.write().providers.insert(name.into(), provider);
     }
 
-    pub fn update_layer0_bypass(
-        &self,
-        hosts: impl IntoIterator<Item = String>,
-        ips: impl IntoIterator<Item = IpAddr>,
-        nets: impl IntoIterator<Item = IpNet>,
-    ) {
-        let mut g = self.state.write();
-        g.layer0_bypass_hosts = hosts.into_iter().map(|h| normalize_host(&h)).collect();
-        g.layer0_bypass_ips = ips.into_iter().collect();
-        g.layer0_bypass_nets = nets.into_iter().collect();
+    pub fn update_mesh_context(&self, mesh_ctx: MeshMatchContext) {
+        self.state.write().mesh_ctx = mesh_ctx;
     }
 
     pub fn load_cached_providers(&self, providers: &[RuleProviderDef], cache_dir: &Path) {
@@ -813,37 +825,6 @@ impl RuleEngine {
         let g = self.state.read();
         let norm_domain = domain.map(normalize_host).filter(|s| !s.is_empty());
 
-        // --- 第 0 层：防环路与内网铁律（最高优先级，任何用户规则不得覆盖）---
-        if let Some(d) = norm_domain.as_deref()
-            && (matches_private_domain(d) || g.layer0_bypass_hosts.contains(d))
-        {
-            return (
-                MatchOutcome {
-                    action: RuleAction::Direct,
-                    matched_rule: "layer0:private_or_infra_domain".to_string(),
-                    is_layer0: true,
-                    stage: RuleStage::Layer0,
-                },
-                explicit_uid,
-            );
-        }
-        if let Some(addr) = ip
-            && (matches_private_ip(addr)
-                || is_reserved_virtual_or_fake_ip(addr)
-                || g.layer0_bypass_ips.contains(&addr)
-                || g.layer0_bypass_nets.iter().any(|n| n.contains(&addr)))
-        {
-            return (
-                MatchOutcome {
-                    action: RuleAction::Direct,
-                    matched_rule: "layer0:private_or_infra_ip".to_string(),
-                    is_layer0: true,
-                    stage: RuleStage::Layer0,
-                },
-                explicit_uid,
-            );
-        }
-
         // --- 惰性 UID 反查：无 uid 规则时零性能开销 ---
         let resolved_uid = match (explicit_uid, g.has_uid_rules, lookup) {
             (Some(u), _, _) => Some(u),
@@ -851,7 +832,7 @@ impl RuleEngine {
             _ => None,
         };
 
-        // --- 内置模式 (builtin:private + builtin:cn-core) ---
+        // --- 内置模式 (builtin:cn-core) ---
         if matches!(g.mode, RulesMode::Builtin) && g.rules.is_empty() {
             if let Some(d) = norm_domain.as_deref()
                 && matches_cn_domain(d)
@@ -860,7 +841,6 @@ impl RuleEngine {
                     MatchOutcome {
                         action: RuleAction::Direct,
                         matched_rule: "builtin:cn-core(domain)".to_string(),
-                        is_layer0: false,
                         stage: RuleStage::Normal,
                     },
                     resolved_uid,
@@ -873,7 +853,6 @@ impl RuleEngine {
                     MatchOutcome {
                         action: RuleAction::Direct,
                         matched_rule: "builtin:cn-core(ip)".to_string(),
-                        is_layer0: false,
                         stage: RuleStage::Normal,
                     },
                     resolved_uid,
@@ -883,7 +862,6 @@ impl RuleEngine {
                 MatchOutcome {
                     action: g.default_action.clone(),
                     matched_rule: "default_action".to_string(),
-                    is_layer0: false,
                     stage: RuleStage::Default,
                 },
                 resolved_uid,
@@ -899,7 +877,6 @@ impl RuleEngine {
                     MatchOutcome {
                         action: RuleAction::Bypass,
                         matched_rule: item.describe(),
-                        is_layer0: false,
                         stage: RuleStage::Bypass,
                     },
                     resolved_uid,
@@ -916,7 +893,6 @@ impl RuleEngine {
                     MatchOutcome {
                         action: item.action.clone(),
                         matched_rule: item.describe(),
-                        is_layer0: false,
                         stage: RuleStage::Normal,
                     },
                     resolved_uid,
@@ -932,7 +908,6 @@ impl RuleEngine {
                 MatchOutcome {
                     action: RuleAction::Direct,
                     matched_rule: "builtin:cn-core".to_string(),
-                    is_layer0: false,
                     stage: RuleStage::Normal,
                 },
                 resolved_uid,
@@ -943,7 +918,6 @@ impl RuleEngine {
             MatchOutcome {
                 action: g.default_action.clone(),
                 matched_rule: "default_action".to_string(),
-                is_layer0: false,
                 stage: RuleStage::Default,
             },
             resolved_uid,
@@ -1022,6 +996,10 @@ fn matches_item(
                 .is_some_and(|p| domain.is_some_and(|d| p.matches_domain(d))),
         },
         RuleMatcher::RuleSet(set_id) => match set_id.as_str() {
+            "builtin:mesh" => {
+                domain.is_some_and(|d| g.mesh_ctx.matches_domain(d))
+                    || ip.is_some_and(|a| g.mesh_ctx.matches_ip(a))
+            }
             "builtin:private" => {
                 domain.is_some_and(matches_private_domain) || ip.is_some_and(matches_private_ip)
             }
@@ -1203,38 +1181,34 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn layer0_iron_law_always_overrides_user_proxy_rules() {
+    fn explicit_mesh_and_private_rules_follow_strict_order_without_layer0() {
         let engine = RuleEngine::new(
             RulesMode::Provider,
-            RuleAction::Target("PROXY".to_string()),
+            RuleAction::Direct,
             vec![
-                RuleItem::from_config("domain-suffix", Some("vnt"), "PROXY").unwrap(),
-                RuleItem::from_config("ip-cidr", Some("100.64.0.0/10"), "PROXY").unwrap(),
+                RuleItem::from_config("ip-cidr", Some("10.99.99.99/32"), "REJECT").unwrap(),
+                RuleItem::from_config("rule-set", Some("builtin:mesh"), "MESH").unwrap(),
+                RuleItem::from_config("rule-set", Some("builtin:private"), "DIRECT").unwrap(),
                 RuleItem::from_config("final", None, "PROXY").unwrap(),
             ],
         );
-        engine.update_layer0_bypass(
-            vec!["proxy.example.com".to_string()],
-            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))],
-            vec!["192.168.50.0/24".parse().unwrap()],
-        );
+        engine.update_mesh_context(MeshMatchContext {
+            nets: vec!["100.64.51.0/24".parse().unwrap()],
+            dns_suffixes: vec!["home.lan".to_string()],
+        });
+
+        let r_reject = engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(10, 99, 99, 99))), 80);
+        assert_eq!(r_reject.action, RuleAction::Reject);
 
         let r_vnt = engine.evaluate(Some("nas.vnt"), None, 80);
-        assert!(r_vnt.is_layer0);
-        assert_eq!(r_vnt.action, RuleAction::Direct);
+        assert_eq!(r_vnt.action, RuleAction::Mesh);
 
-        let r_cgnat = engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(100, 65, 1, 2))), 443);
-        assert!(r_cgnat.is_layer0);
-        assert_eq!(r_cgnat.action, RuleAction::Direct);
+        let r_mesh_ip =
+            engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(100, 64, 51, 20))), 443);
+        assert_eq!(r_mesh_ip.action, RuleAction::Mesh);
 
-        let r_proxy_host = engine.evaluate(Some("proxy.example.com"), None, 443);
-        assert!(r_proxy_host.is_layer0);
-        assert_eq!(r_proxy_host.action, RuleAction::Direct);
-
-        let r_bootstrap_ip =
-            engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 443);
-        assert!(r_bootstrap_ip.is_layer0);
-        assert_eq!(r_bootstrap_ip.action, RuleAction::Direct);
+        let r_lan = engine.evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(10, 10, 10, 1))), 80);
+        assert_eq!(r_lan.action, RuleAction::Direct);
     }
 
     #[test]

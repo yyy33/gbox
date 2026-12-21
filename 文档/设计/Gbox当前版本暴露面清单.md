@@ -116,7 +116,7 @@ enabled = true
 ipv4_cidr = "198.18.0.0/15"
 ipv6_cidr = "fc00::/18"
 pool_size = 4096
-exclude_suffixes = ["*.lan", "*.local", "*.home.arpa"]
+exclude_suffixes = []                   # 默认为空；私有域名统一由 builtin:mesh / builtin:private 规则直连处理
 
 [dns.sniffing]
 tls = true
@@ -154,7 +154,7 @@ interval_sec = 86400
 [[rules]]
 type = "domain-suffix"                  # domain | domain-suffix | domain-keyword | ip-cidr | rule-set | geoip | geosite | port | uid | match（或用 conditions 多条件 AND，不可与 type/value 混用）
 value = "cn"
-action = "DIRECT"                       # BYPASS（硬绕过，优先级严格高于普通规则）| DIRECT | REJECT | net:<net_name> | node:<node_name> | <group_name>
+action = "DIRECT"                       # BYPASS（硬绕过，优先级严格高于普通规则）| MESH（虚拟网 L3 直通）| DIRECT | REJECT | net:<net_name> | node:<node_name> | <group_name>
 
 # 多条件 AND 组合示例（不可同时设置顶层 type / value；conditions 必须非空）：
 # [[rules]]
@@ -163,9 +163,12 @@ action = "DIRECT"                       # BYPASS（硬绕过，优先级严格�
 
 # 所有分流方案一律平等（已废除 rules_mode 与 default_group；至少保留 1 个方案）
 # 省略 rules 时继承顶层 [[rules]]；无命中且无末尾 match 规则时隐式放行 DIRECT
+# Android 端 VPN 接管路由由 Rust 内核根据当前生效方案规则自上而下编译推导（零客户端硬编码）
 [[profiles]]
 name = "default"
 rules = [
+  { type = "rule-set", value = "builtin:mesh", action = "MESH" },
+  { type = "rule-set", value = "builtin:private", action = "DIRECT" },
   { type = "rule-set", value = "builtin:cn-core", action = "DIRECT" },
   { type = "match", action = "PROXY" },
 ]

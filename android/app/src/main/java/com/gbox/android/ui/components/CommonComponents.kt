@@ -700,17 +700,19 @@ fun DeviceSwitcherSheet(
     onDismiss: () -> Unit,
 ) {
     val sem = LocalGboxSemantic.current
-    val remotePeers = remember(uiState.peersByNetwork) {
+    val remotePeers = remember(uiState.peersByNetwork, uiState.localNodePub) {
         uiState.peersByNetwork.entries.flatMap { (net, peers) ->
-            peers.map { p ->
-                DeviceTarget.Remote(
-                    name = p.name.ifBlank { p.virtualIpv4 },
-                    networkName = net,
-                    virtualIp = p.virtualIpv4,
-                    nodePub = p.nodePub,
-                ) to p.rttMs
-            }
-        }
+            peers
+                .filter { it.nodePub != uiState.localNodePub }
+                .map { p ->
+                    DeviceTarget.Remote(
+                        name = p.name.ifBlank { p.virtualIpv4 },
+                        networkName = net,
+                        virtualIp = p.virtualIpv4,
+                        nodePub = p.nodePub,
+                    ) to p.rttMs
+                }
+        }.distinctBy { it.first.nodePub }
     }
 
     StickyModalSheet(title = "选择操控设备", onDismiss = onDismiss) {

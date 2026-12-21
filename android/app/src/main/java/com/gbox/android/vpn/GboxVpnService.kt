@@ -63,9 +63,9 @@ class GboxVpnService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var screenReceiver: BroadcastReceiver? = null
     private var lastNetworkChangeMs: Long = 0L
-
-    @Volatile
-    private var currentActiveNetwork: Network? = null
+    private val networkLock = Any()
+    private val availableNetworks = LinkedHashMap<Network, NetworkCapabilities>()
+    private var lastPrimaryNetwork: Network? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -317,18 +317,25 @@ class GboxVpnService : VpnService() {
             // Android VpnService.Builder 至少要求一个虚拟地址（纯代理模式兜底）
             builder.addAddress("100.64.255.2", 32)
         }
-        if (proxyEnabled && hasNonDirect) {
-            builder.addRoute("0.0.0.0", 0)
-            if (hasV6Address) {
-                builder.addRoute("::", 0)
+
+        // 所有接管网段完全由 Rust 规则编译器统一计算下发（零客户端静态硬编码）
+        val compiledV4 = geometry?.arrayOrEmpty("routes_v4")?.takeIf { it.isNotEmpty() }
+            ?: plan.arrayOrEmpty("routes_v4")
+        val compiledV6 = geometry?.arrayOrEmpty("routes_v6")?.takeIf { it.isNotEmpty() }
+            ?: plan.arrayOrEmpty("routes_v6")
+        for (el in compiledV4) {
+            val cidr = el.asStringOrNull() ?: continue
+            addCidrRoute(builder, cidr)
+        }
+        if (hasV6Address) {
+            for (el in compiledV6) {
+                val cidr = el.asStringOrNull() ?: continue
+                addCidrRoute(builder, cidr)
             }
-        } else {
-            // 纯虚拟组网下额外补齐 100.124.0.0/14 冲突映射段与 FakeIP 段
+        }
+        // 冲突映射段仅在包含虚拟网直通路由时一并兜底覆盖
+        if (hasV4Address) {
             builder.addRoute("100.124.0.0", 14)
-            if (fakeipEnabled) {
-                plan.strOrNull("fakeip_v4")?.let { addCidrRoute(builder, it) }
-                plan.strOrNull("fakeip_v6")?.let { addCidrRoute(builder, it) }
-            }
         }
 
         if (hijackDns53) {
@@ -358,34 +365,83 @@ class GboxVpnService : VpnService() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val prev = currentActiveNetwork
-                currentActiveNetwork = network
-                if (prev != null && prev != network) {
-                    notifyNetworkSwitch()
-                }
+                val caps = cm.getNetworkCapabilities(network) ?: return
+                handleUpstreamUpdate(network, caps, removed = false)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                handleUpstreamUpdate(network, networkCapabilities, removed = false)
             }
 
             override fun onLost(network: Network) {
-                if (currentActiveNetwork == network) {
-                    currentActiveNetwork = null
-                    _status.value = _status.value.copy(state = VpnState.RECONNECTING)
-                    updateNotification("网络切换中，正在自动重连…")
-                    GboxTileService.requestTileRefresh(this@GboxVpnService)
-                }
+                handleUpstreamUpdate(network, null, removed = true)
             }
         }
         networkCallback = cb
         runCatching { cm.registerNetworkCallback(req, cb) }
     }
 
+    private fun networkPriorityScore(caps: NetworkCapabilities): Int {
+        val transportScore = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 300
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 200
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 100
+            else -> 50
+        }
+        val validatedBonus =
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 10 else 0
+        return transportScore + validatedBonus
+    }
+
+    private fun handleUpstreamUpdate(
+        network: Network,
+        caps: NetworkCapabilities?,
+        removed: Boolean,
+    ) {
+        val (primary, previous) = synchronized(networkLock) {
+            if (removed || caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                availableNetworks.remove(network)
+            } else {
+                availableNetworks[network] = caps
+            }
+            val next = availableNetworks.entries
+                .maxByOrNull { networkPriorityScore(it.value) }
+                ?.key
+            val prev = lastPrimaryNetwork
+            if (next != null) {
+                lastPrimaryNetwork = next
+            }
+            next to prev
+        }
+
+        if (primary == null) {
+            if (_status.value.state == VpnState.RUNNING) {
+                _status.value = _status.value.copy(state = VpnState.RECONNECTING)
+                updateNotification("网络切换中，正在自动重连…")
+                GboxTileService.requestTileRefresh(this)
+            }
+            return
+        }
+
+        if (previous != null && previous != primary) {
+            notifyNetworkSwitch()
+        } else if (_status.value.state == VpnState.RECONNECTING) {
+            _status.value = _status.value.copy(state = VpnState.RUNNING)
+            updateNotification("已连接")
+            GboxTileService.requestTileRefresh(this)
+        }
+    }
+
     private fun notifyNetworkSwitch() {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastNetworkChangeMs < 800L) return
+        if (now - lastNetworkChangeMs < 500L) return
         lastNetworkChangeMs = now
         _status.value = _status.value.copy(state = VpnState.RECONNECTING)
         updateNotification("检测到网络切换，正在恢复连接…")
         GboxTileService.requestTileRefresh(this)
         serviceScope.launch {
+            // 等待系统路由规则切换生效后再重建 P2P 探测与清除旧路径
+            kotlinx.coroutines.delay(250L)
             runCatching { GboxNative.nativeOnNetworkChanged() }
             if (_status.value.state == VpnState.RECONNECTING) {
                 _status.value = _status.value.copy(state = VpnState.RUNNING)
@@ -427,7 +483,10 @@ class GboxVpnService : VpnService() {
             runCatching { unregisterReceiver(recv) }
         }
         screenReceiver = null
-        currentActiveNetwork = null
+        synchronized(networkLock) {
+            availableNetworks.clear()
+            lastPrimaryNetwork = null
+        }
         runCatching { GboxNative.nativeStopKernel() }
         runCatching { activeTunPfd?.close() }
         activeTunPfd = null

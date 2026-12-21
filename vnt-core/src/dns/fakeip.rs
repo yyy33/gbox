@@ -22,12 +22,7 @@ impl Default for FakeIpConfig {
             ipv4_cidr: "198.18.0.0/15".parse().unwrap(),
             ipv6_cidr: Some("fc00::/18".parse().unwrap()),
             pool_size: 65536,
-            exclude_suffixes: vec![
-                "*.local".into(),
-                "*.lan".into(),
-                "*.internal".into(),
-                "*.vnt".into(),
-            ],
+            exclude_suffixes: Vec::new(),
         }
     }
 }

@@ -367,6 +367,7 @@ private fun RuleListRow(
 
     val (actLabel, fg, bg) = when {
         rule.action == "BYPASS" -> Triple("系统直连", sem.successText, sem.successWash)
+        rule.action == "MESH" -> Triple("虚拟网直通", sem.successText, sem.successWash)
         rule.action == "DIRECT" -> Triple("直连", sem.successText, sem.successWash)
         rule.action == "REJECT" -> Triple("拦截", sem.errorText, sem.errorWash)
         rule.action.startsWith("net:") -> Triple(rule.action.removePrefix("net:"), sem.primaryText, sem.primaryWash)
@@ -760,6 +761,7 @@ private fun RuleEditorSheet(
         Text("执行动作", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
         val actionLabel = when (action) {
             "BYPASS" -> "系统直连（绕过）"
+            "MESH" -> "虚拟网直通"
             "DIRECT" -> "直连"
             "REJECT" -> "拦截"
             else -> action.removePrefix("net:").removePrefix("node:")
@@ -816,7 +818,13 @@ private fun RuleEditorSheet(
             Text("基础动作", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(6.dp))
             SectionGroupCard {
-                listOf("BYPASS" to "系统直连（绕过）", "DIRECT" to "直连", "REJECT" to "拦截").forEachIndexed { i, (act, label) ->
+                val baseActions = listOf(
+                    "BYPASS" to "系统直连（绕过）",
+                    "MESH" to "虚拟网直通",
+                    "DIRECT" to "直连",
+                    "REJECT" to "拦截",
+                )
+                baseActions.forEachIndexed { i, (act, label) ->
                     ListItem(
                         headlineContent = { Text(label) },
                         modifier = Modifier.clickable {
@@ -825,7 +833,7 @@ private fun RuleEditorSheet(
                         },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     )
-                    if (i < 2) SubtleDivider()
+                    if (i < baseActions.lastIndex) SubtleDivider()
                 }
             }
             if (uiState.groups.isNotEmpty()) {
@@ -938,6 +946,7 @@ fun RuleProvidersScreen(
         ) {
             SectionGroupCard {
                 val builtins = listOf(
+                    Triple("builtin:mesh", "虚拟网络与子网", "已激活虚网、暴露子网、撞网映射与 *.vnt · 内置"),
                     Triple("builtin:private", "局域网私有地址", "RFC 1918 与保留地址 · 内置"),
                     Triple("builtin:cn-core", "国内直连规则集", "高频国内域名与网段 · 内置"),
                 )

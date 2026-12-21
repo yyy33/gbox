@@ -316,9 +316,23 @@ impl ProfilePreset {
 }
 
 pub fn preset_profile(name: impl Into<String>, preset: ProfilePreset) -> ProfileSection {
+    let mesh_rule = || RuleSection {
+        rule_type: Some("rule-set".to_string()),
+        value: Some("builtin:mesh".to_string()),
+        conditions: None,
+        action: "MESH".to_string(),
+    };
+    let private_rule = || RuleSection {
+        rule_type: Some("rule-set".to_string()),
+        value: Some("builtin:private".to_string()),
+        conditions: None,
+        action: "DIRECT".to_string(),
+    };
     let rules = match preset {
         ProfilePreset::Blank => Vec::new(),
         ProfilePreset::Default => vec![
+            mesh_rule(),
+            private_rule(),
             RuleSection {
                 rule_type: Some("rule-set".to_string()),
                 value: Some("builtin:cn-core".to_string()),
@@ -332,18 +346,17 @@ pub fn preset_profile(name: impl Into<String>, preset: ProfilePreset) -> Profile
                 action: "PROXY".to_string(),
             },
         ],
-        ProfilePreset::Direct => vec![RuleSection {
-            rule_type: Some("match".to_string()),
-            value: None,
-            conditions: None,
-            action: "DIRECT".to_string(),
-        }],
-        ProfilePreset::Global => vec![RuleSection {
-            rule_type: Some("match".to_string()),
-            value: None,
-            conditions: None,
-            action: "PROXY".to_string(),
-        }],
+        ProfilePreset::Direct => vec![mesh_rule()],
+        ProfilePreset::Global => vec![
+            mesh_rule(),
+            private_rule(),
+            RuleSection {
+                rule_type: Some("match".to_string()),
+                value: None,
+                conditions: None,
+                action: "PROXY".to_string(),
+            },
+        ],
     };
     ProfileSection {
         name: name.into(),
@@ -1966,9 +1979,9 @@ rules = [
         // add 4 种模板
         for (name, tpl, expected_len) in [
             ("p-blank", "blank", 0usize),
-            ("p-default", "default", 2usize),
+            ("p-default", "default", 4usize),
             ("p-direct", "direct", 1usize),
-            ("p-global", "global", 1usize),
+            ("p-global", "global", 3usize),
         ] {
             let res = apply_profile_mutation_to_config(
                 &mut cfg,

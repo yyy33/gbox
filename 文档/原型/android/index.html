@@ -2218,6 +2218,8 @@
           rules: [
             { id: "r0", conditions: [{ type: "uid", value: "com.eg.android.AlipayGphone", label: "支付宝", uid: 10248 }], action: "BYPASS" },
             { id: "r1", conditions: [{ type: "uid", value: "com.cmbchina.pb", label: "招商银行", uid: 10261 }], action: "BYPASS" },
+            { id: "r-mesh", conditions: [{ type: "ruleset", value: "builtin:mesh" }], action: "MESH" },
+            { id: "r-priv", conditions: [{ type: "ruleset", value: "builtin:private" }], action: "DIRECT" },
             { id: "r2", conditions: [{ type: "uid", value: "com.tencent.mm", label: "微信", uid: 10212 }], action: "DIRECT" },
             { id: "r3", conditions: [{ type: "domain-suffix", value: "openai.com" }], action: "group:PROXY" },
             { id: "r4", conditions: [{ type: "domain-suffix", value: "github.com" }], action: "group:PROXY" },
@@ -2230,13 +2232,15 @@
           id: "direct",
           name: "仅直连",
           rules: [
-            { id: "ro-dir", conditions: [{ type: "match", value: "*" }], action: "DIRECT" },
+            { id: "ro-dir-mesh", conditions: [{ type: "ruleset", value: "builtin:mesh" }], action: "MESH" },
           ],
         },
         {
           id: "global",
           name: "全局代理",
           rules: [
+            { id: "ro-glb-mesh", conditions: [{ type: "ruleset", value: "builtin:mesh" }], action: "MESH" },
+            { id: "ro-glb-priv", conditions: [{ type: "ruleset", value: "builtin:private" }], action: "DIRECT" },
             { id: "ro-glb", conditions: [{ type: "match", value: "*" }], action: "group:PROXY" },
           ],
         },
@@ -2246,7 +2250,8 @@
       ruleTestResult: null,
 
       ruleSets: [
-        { id: "builtin:private", name: "局域网私有地址", url: "内置规则集", summary: "RFC 1918 与保留地址", updatedAt: "内置" },
+        { id: "builtin:mesh", name: "虚拟网络与子网", url: "内置规则集", summary: "已激活虚网、暴露子网、撞网映射与 *.vnt", updatedAt: "内置" },
+        { id: "builtin:private", name: "局域网私有地址", url: "内置规则集", summary: "RFC 1918 与本地保留地址/后缀", updatedAt: "内置" },
         { id: "builtin:cn-core", name: "国内直连规则集", url: "内置高速规则包", summary: "18,420 条域名 · 6,412 个网段", updatedAt: "2 天前" },
       ],
 
@@ -2314,6 +2319,8 @@
         return [
           { id: `tpl-${ts}-0`, conditions: [{ type: "uid", value: "com.eg.android.AlipayGphone", label: "支付宝", uid: 10248 }], action: "BYPASS" },
           { id: `tpl-${ts}-1`, conditions: [{ type: "uid", value: "com.cmbchina.pb", label: "招商银行", uid: 10261 }], action: "BYPASS" },
+          { id: `tpl-${ts}-mesh`, conditions: [{ type: "ruleset", value: "builtin:mesh" }], action: "MESH" },
+          { id: `tpl-${ts}-priv`, conditions: [{ type: "ruleset", value: "builtin:private" }], action: "DIRECT" },
           { id: `tpl-${ts}-2`, conditions: [{ type: "uid", value: "com.tencent.mm", label: "微信", uid: 10212 }], action: "DIRECT" },
           { id: `tpl-${ts}-3`, conditions: [{ type: "domain-suffix", value: "openai.com" }], action: grp },
           { id: `tpl-${ts}-4`, conditions: [{ type: "domain-suffix", value: "github.com" }], action: grp },
@@ -2323,10 +2330,14 @@
         ];
       }
       if (templateKey === "direct") {
-        return [{ id: `tpl-${ts}-d`, conditions: [{ type: "match", value: "*" }], action: "DIRECT" }];
+        return [{ id: `tpl-${ts}-d`, conditions: [{ type: "ruleset", value: "builtin:mesh" }], action: "MESH" }];
       }
       if (templateKey === "global") {
-        return [{ id: `tpl-${ts}-g`, conditions: [{ type: "match", value: "*" }], action: grp }];
+        return [
+          { id: `tpl-${ts}-gm`, conditions: [{ type: "ruleset", value: "builtin:mesh" }], action: "MESH" },
+          { id: `tpl-${ts}-gp`, conditions: [{ type: "ruleset", value: "builtin:private" }], action: "DIRECT" },
+          { id: `tpl-${ts}-g`, conditions: [{ type: "match", value: "*" }], action: grp },
+        ];
       }
       return [{ id: `tpl-${ts}-b`, conditions: [{ type: "match", value: "*" }], action: grp }];
     }
@@ -2390,6 +2401,7 @@
 
     function formatActionLabel(action) {
       if (action === "BYPASS") return "系统直连（绕过）";
+      if (action === "MESH") return "虚拟网直通";
       if (action === "DIRECT") return "直连";
       if (action === "REJECT") return "拦截";
       if (action.startsWith("group:")) {
@@ -2410,6 +2422,7 @@
 
     function formatActionPill(action) {
       if (action === "BYPASS") return { text: "系统直连", wash: "emerald" };
+      if (action === "MESH") return { text: "虚拟网直通", wash: "emerald" };
       if (action === "DIRECT") return { text: "直连", wash: "emerald" };
       if (action === "REJECT") return { text: "拦截", wash: "rose" };
       return { text: formatActionLabel(action), wash: "cobalt" };
@@ -4417,7 +4430,8 @@
 
       const baseItems = [
         { val: "BYPASS", title: "系统直连（绕过）", sub: "不经过 Gbox 通道，直接由系统原生放行", badge: "" },
-        { val: "DIRECT", title: "直连", sub: "进入规则引擎后直接由本地物理网卡发出", badge: "" },
+        { val: "MESH", title: "虚拟网直通", sub: "命中已激活虚拟网、暴露子网与 *.vnt 时走 L3 引擎直通", badge: "" },
+        { val: "DIRECT", title: "直连", sub: "由本地物理网卡直接发出（顶部无遮蔽私网段自动静态绕过）", badge: "" },
         { val: "REJECT", title: "拦截", sub: "拒绝连接并静默丢弃", badge: "" },
       ].map((b) => `
         <div class="list-item clickable ${d.action === b.val ? "selected" : ""}" onclick="chooseRuleAction('${b.val}')">
@@ -5409,9 +5423,6 @@ hijack_53 = ${dev.dnsHijack}`;
       const d = (dest || "").trim().toLowerCase();
       if (!d) return null;
       const prof = (profileId && APP_STATE.profiles.find((p) => p.id === profileId)) || diagTestProfile();
-      if (d.endsWith(".vnt") || d.startsWith("100.64.") || d.startsWith("100.89.") || d.startsWith("100.124.") || d.startsWith("192.168.")) {
-        return { dest: d, target: "虚拟网络直连", profileName: prof.name };
-      }
       for (const r of prof.rules) {
         const conds = r.conditions || [];
         const matched = conds.every((c) => {
@@ -5420,8 +5431,9 @@ hijack_53 = ${dev.dnsHijack}`;
           if (c.type === "domain-full") return d === c.value;
           if (c.type === "domain-keyword") return d.includes(c.value);
           if (c.type === "ruleset") {
+            if (c.value === "builtin:mesh") return d.endsWith(".vnt") || d.startsWith("100.64.") || d.startsWith("100.89.") || d.startsWith("100.124.");
             if (c.value === "builtin:cn-core") return d.endsWith(".cn") || d.includes("baidu") || d.includes("taobao");
-            if (c.value === "builtin:private") return d.startsWith("10.") || d.startsWith("192.168.");
+            if (c.value === "builtin:private") return d.startsWith("10.") || d.startsWith("192.168.") || d.startsWith("172.16.") || d.endsWith(".local") || d.endsWith(".lan");
             return false;
           }
           if (c.type === "match") return true;

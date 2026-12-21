@@ -51,6 +51,7 @@ pub(crate) struct HubSessionContext {
     pub dns_resolver: LocalDnsResolver,
     pub conflict_notify: Arc<Notify>,
     pub gov_reload_notify: Arc<Notify>,
+    pub network_change_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 pub struct NetworkManager {
@@ -259,6 +260,7 @@ impl NetworkManager {
         ));
         let device_io_manager = DeviceIOManager::new(task_group.clone());
         let conflict_notify = hub_ctx.as_ref().map(|c| c.conflict_notify.clone());
+        let net_changes = hub_ctx.as_ref().map(|c| c.network_change_rx.clone());
         let (puncher_opt, p2p_socket_manager, p2p_task) = if let Some(ctx) = &hub_ctx {
             let outbound = attach_hub_session(
                 task_group.clone(),
@@ -272,6 +274,7 @@ impl NetworkManager {
                         policy: runtime_policy.clone(),
                         default_interface: default_interface.clone(),
                         identity: node_identity.clone(),
+                        net_changes: net_changes.clone(),
                     },
                     subnet_sync_notify: conflict_notify.clone(),
                 },
@@ -288,6 +291,7 @@ impl NetworkManager {
                     policy: runtime_policy.clone(),
                     default_interface: default_interface.clone(),
                     identity: node_identity.clone(),
+                    net_changes: net_changes.clone(),
                 },
             )
             .await?;
@@ -318,6 +322,7 @@ impl NetworkManager {
                 app_state.route_table.clone(),
                 node_identity.clone(),
                 governance.clone(),
+                net_changes.clone(),
             ));
         }
         {
@@ -330,6 +335,7 @@ impl NetworkManager {
                 }),
                 policy: runtime_policy.clone(),
                 node_info_map: app_state.node_info_map.clone(),
+                net_changes,
             };
             task_group.spawn(gossip_punch_task(
                 basic_outbound.clone(),

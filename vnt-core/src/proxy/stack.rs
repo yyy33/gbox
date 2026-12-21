@@ -453,7 +453,7 @@ async fn run_tcp_accept_loop(
                         },
                     );
                 }
-                RuleAction::Direct | RuleAction::Bypass => {
+                RuleAction::Direct | RuleAction::Bypass | RuleAction::Mesh => {
                     let is_bypass = outcome.action == RuleAction::Bypass;
                     push_conn_record(
                         &recent_conns,
@@ -686,6 +686,7 @@ async fn run_udp_loop(
             .as_secs();
         let resolved_via = match &outcome.action {
             RuleAction::Bypass => "bypass".to_string(),
+            RuleAction::Mesh => "mesh".to_string(),
             RuleAction::Direct => "direct".to_string(),
             RuleAction::Reject => "reject".to_string(),
             RuleAction::Target(t) => t.clone(),
@@ -706,7 +707,7 @@ async fn run_udp_loop(
         );
         match outcome.action {
             RuleAction::Reject => continue,
-            RuleAction::Direct | RuleAction::Bypass => {
+            RuleAction::Direct | RuleAction::Bypass | RuleAction::Mesh => {
                 let real_dst = match &target_addr {
                     TargetAddr::Ip(sa) => *sa,
                     TargetAddr::Domain(h, p) => {

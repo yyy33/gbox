@@ -39,6 +39,7 @@ pub(crate) struct P2pInitConfig {
     pub policy: RuntimePolicyStore,
     pub default_interface: Option<LocalInterface>,
     pub identity: SharedNodeIdentity,
+    pub net_changes: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 pub(crate) struct HubSessionInit<'a> {
@@ -63,6 +64,7 @@ pub(crate) fn attach_hub_session(
                 policy,
                 default_interface,
                 identity,
+                net_changes,
             },
         subnet_sync_notify,
     } = cfg;
@@ -85,19 +87,22 @@ pub(crate) fn attach_hub_session(
         let nat_app_state = app_state.clone();
         let nat_puncher = puncher.clone();
         let nat_policy = policy.clone();
+        let nat_net_changes = net_changes.clone();
         task_group.spawn(async move {
-            my_nat_info(nat_app_state, nat_puncher, nat_policy).await;
+            my_nat_info(nat_app_state, nat_puncher, nat_policy, nat_net_changes).await;
         });
         task_group.spawn(query_udp_public_addr_loop(
             app_state.clone(),
             puncher,
             policy.clone(),
+            net_changes.clone(),
         ));
         task_group.spawn(query_tcp_public_addr_loop(
             app_state.clone(),
             local_tcp_port,
             default_interface.clone(),
             policy.clone(),
+            net_changes.clone(),
         ));
     }
     task_group.spawn(route_timeout_task(
@@ -122,6 +127,7 @@ pub(crate) fn attach_hub_session(
         default_interface,
         identity,
         app_state.governance.clone(),
+        net_changes,
     ));
     socket_manager
 }
@@ -189,19 +195,22 @@ pub async fn init_tunnel(
         let nat_app_state = app_state.clone();
         let nat_puncher = puncher.clone();
         let nat_policy = config.policy.clone();
+        let nat_net_changes = config.net_changes.clone();
         task_group.spawn(async move {
-            my_nat_info(nat_app_state, nat_puncher, nat_policy).await;
+            my_nat_info(nat_app_state, nat_puncher, nat_policy, nat_net_changes).await;
         });
         task_group.spawn(query_udp_public_addr_loop(
             app_state.clone(),
             puncher.clone(),
             config.policy.clone(),
+            config.net_changes.clone(),
         ));
         task_group.spawn(query_tcp_public_addr_loop(
             app_state.clone(),
             local_tcp_port,
             config.default_interface.clone(),
             config.policy.clone(),
+            config.net_changes.clone(),
         ));
     }
 
@@ -229,6 +238,7 @@ pub async fn init_tunnel(
         config.default_interface.clone(),
         config.identity.clone(),
         app_state.governance.clone(),
+        config.net_changes.clone(),
     ));
     let p2p_task = P2pTask {
         task_group,
@@ -239,19 +249,35 @@ pub async fn init_tunnel(
     Ok((puncher, socket_manager, p2p_task))
 }
 
+async fn wait_optional_net_change(net_changes: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    if let Some(rx) = net_changes.as_mut() {
+        if rx.changed().await.is_ok() {
+            return;
+        }
+        *net_changes = None;
+    }
+    std::future::pending::<()>().await;
+}
+
 pub(crate) async fn node_announcement_task(
     network: SharedNetworkAddr,
     outbound: BasicOutbound,
     route_table: RouteTable,
     identity: SharedNodeIdentity,
     governance: GovernanceState,
+    mut net_changes: Option<tokio::sync::watch::Receiver<u64>>,
 ) {
     loop {
-        let woken_by_gov = tokio::select! {
-            _ = tokio::time::sleep(node_announcement_interval()) => false,
-            _ = identity.changed() => false,
-            _ = governance.changed() => true,
+        let (woken_by_gov, woken_by_net_change) = tokio::select! {
+            _ = tokio::time::sleep(node_announcement_interval()) => (false, false),
+            _ = identity.changed() => (false, false),
+            _ = governance.changed() => (true, false),
+            _ = wait_optional_net_change(&mut net_changes) => (false, true),
         };
+        if woken_by_net_change {
+            // 等待 direct_peer_probe 先建立基础直连/中继路由，避免 NodeAnnouncement 广播落空
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let Some(net) = network.get() else {
             continue;
         };
@@ -321,6 +347,7 @@ fn sample_direct_peer_ips(mut peers: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
     peers
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn direct_peer_probe_task(
     network: SharedNetworkAddr,
     route_table: RouteTable,
@@ -329,6 +356,7 @@ async fn direct_peer_probe_task(
     default_interface: Option<LocalInterface>,
     identity: SharedNodeIdentity,
     governance: GovernanceState,
+    mut net_changes: Option<tokio::sync::watch::Receiver<u64>>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -342,6 +370,7 @@ async fn direct_peer_probe_task(
                     return;
                 }
             }
+            _ = wait_optional_net_change(&mut net_changes) => {}
         }
         let Some(net) = network.get() else {
             continue;

@@ -136,10 +136,10 @@ fun OverviewScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = if (running) {
-                        "↑ ${formatBytes(uiState.traffic.upBps)}/s   ↓ ${formatBytes(uiState.traffic.downBps)}/s"
-                    } else {
-                        vpnStatus.message ?: "点击右下角启动单通道连接"
+                    text = when {
+                        running -> "↑ ${formatBytes(uiState.traffic.upBps)}/s   ↓ ${formatBytes(uiState.traffic.downBps)}/s"
+                        uiState.isRemote -> uiState.bannerMessage ?: "请确认远端设备已运行且已授权本机控制"
+                        else -> vpnStatus.message ?: "点击右下角启动单通道连接"
                     },
                     style = MaterialTheme.typography.bodyMedium.merge(TabularNumberStyle),
                     color = cardFg.copy(alpha = 0.9f),

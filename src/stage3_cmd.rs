@@ -697,10 +697,6 @@ pub fn handle_rule(
                         "matched_rule = {}",
                         val["matched_rule"].as_str().unwrap_or("")
                     );
-                    println!(
-                        "is_layer0    = {}",
-                        val["layer0"].as_bool().unwrap_or(false)
-                    );
                 }
                 return Ok(());
             }
@@ -730,7 +726,6 @@ pub fn handle_rule(
                         "action": outcome.action.as_str(),
                         "stage": outcome.stage.as_str(),
                         "matched_rule": outcome.matched_rule,
-                        "is_layer0": outcome.is_layer0,
                 }))?;
             } else {
                 if let Some(prof) = p.active_profile.as_deref() {
@@ -742,7 +737,6 @@ pub fn handle_rule(
                 println!("action       = {}", outcome.action.as_str());
                 println!("stage        = {}", outcome.stage.as_str());
                 println!("matched_rule = {}", outcome.matched_rule);
-                println!("is_layer0    = {}", outcome.is_layer0);
             }
             Ok(())
         }

@@ -52,6 +52,7 @@ pub struct PunchTaskContext {
     pub punch_info_getter: PunchInfoGetter,
     pub policy: RuntimePolicyStore,
     pub node_info_map: NodeInfoMap,
+    pub net_changes: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 pub type PunchInfoGetter = std::sync::Arc<dyn Fn(Ipv4Addr) -> Option<PunchInfo> + Send + Sync>;
@@ -240,10 +241,25 @@ fn build_punch_request(
 pub async fn gossip_punch_task(
     outbound: BasicOutbound,
     route_table: RouteTable,
-    ctx: PunchTaskContext,
+    mut ctx: PunchTaskContext,
 ) -> anyhow::Result<()> {
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        let woken_by_net_change = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+            _ = async {
+                if let Some(rx) = ctx.net_changes.as_mut() {
+                    if rx.changed().await.is_ok() {
+                        return;
+                    }
+                    ctx.net_changes = None;
+                }
+                std::future::pending::<()>().await;
+            } => true,
+        };
+        if woken_by_net_change {
+            // 等待 direct_peer_probe 完成首轮直连/中继握手建表
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let Some(src_ip) = ctx.network.ip() else {
             continue;
         };

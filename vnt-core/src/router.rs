@@ -78,13 +78,12 @@ impl UnifiedRouter {
         let src = ipv4.get_source();
         let dst = ipv4.get_destination();
 
-        // 1. L3 虚网 / 暴露子网 / 冲突映射段 (100.124/14) -> 零解包直通虚网队列
-        if let Some(binding) = self.dispatch.select_outbound_ipv4(src, dst) {
-            return Some(PacketRouteTarget::VirtualNet(binding));
-        }
-
+        // 1. 若未启用代理栈，直接查 L3 虚网队列
         if !self.proxy_enabled {
-            return None;
+            return self
+                .dispatch
+                .select_outbound_ipv4(src, dst)
+                .map(PacketRouteTarget::VirtualNet);
         }
 
         let (proto, dst_port) = extract_v4_proto_and_dport(&ipv4);
@@ -103,19 +102,17 @@ impl UnifiedRouter {
             return Some(PacketRouteTarget::ProxyStack);
         }
 
-        // 4. 非本机虚网源且未知非公网目的 IP 检查
-        if is_reserved_virtual_or_fake_ip(IpAddr::V4(dst)) {
-            return None;
-        }
-
-        // 5. 静态规则分流（支持 `REJECT`、`net:<name>` 出口与通用全局接管进 `ProxyStack`）
+        // 4. 全透明规则分流（支持 MESH / REJECT / net:<name> / 代理 / DIRECT）
         if let Some(rules) = &self.rules {
             let outcome = rules.evaluate(None, Some(IpAddr::V4(dst)), dst_port);
-            let defer_for_uid = rules.has_uid_rules()
-                && matches!(proto, 6 | 17)
-                && !outcome.is_layer0
-                && !is_private_or_local_v4(dst);
+            let defer_for_uid = rules.has_uid_rules() && matches!(proto, 6 | 17);
             match outcome.action {
+                RuleAction::Mesh => {
+                    return self
+                        .dispatch
+                        .select_outbound_ipv4(src, dst)
+                        .map(PacketRouteTarget::VirtualNet);
+                }
                 RuleAction::Reject => {
                     return Some(if defer_for_uid {
                         PacketRouteTarget::ProxyStack
@@ -134,14 +131,14 @@ impl UnifiedRouter {
                             PacketRouteTarget::VirtualEgress(b)
                         });
                     }
-                    // 当出口流量经代理规则落入 TUN 时转进 ProxyStack；DIRECT 若命中默认路由也经 OutboundDialer 直出
-                    if !is_private_or_local_v4(dst) {
-                        return Some(PacketRouteTarget::ProxyStack);
-                    }
+                    return Some(PacketRouteTarget::ProxyStack);
                 }
                 RuleAction::Direct | RuleAction::Bypass => {
-                    if !is_private_or_local_v4(dst) && outcome.is_layer0 {
-                        return None;
+                    if is_reserved_virtual_or_fake_ip(IpAddr::V4(dst)) {
+                        return self
+                            .dispatch
+                            .select_outbound_ipv4(src, dst)
+                            .map(PacketRouteTarget::VirtualNet);
                     }
                     if !is_private_or_local_v4(dst) {
                         return Some(PacketRouteTarget::ProxyStack);
@@ -157,12 +154,11 @@ impl UnifiedRouter {
         let src = ip.get_source();
         let dst = ip.get_destination();
 
-        if let Some(binding) = self.dispatch.select_outbound_ipv6(src, dst) {
-            return Some(PacketRouteTarget::VirtualNet(binding));
-        }
-
         if !self.proxy_enabled {
-            return None;
+            return self
+                .dispatch
+                .select_outbound_ipv6(src, dst)
+                .map(PacketRouteTarget::VirtualNet);
         }
 
         let (proto, dst_port) = extract_v6_proto_and_dport(pkt);
@@ -178,21 +174,33 @@ impl UnifiedRouter {
             return Some(PacketRouteTarget::ProxyStack);
         }
 
-        if is_reserved_virtual_or_fake_ip(IpAddr::V6(dst)) || is_private_or_local_v6(dst) {
-            return None;
-        }
-
         if let Some(rules) = &self.rules {
             let outcome = rules.evaluate(None, Some(IpAddr::V6(dst)), dst_port);
-            let defer_for_uid =
-                rules.has_uid_rules() && matches!(proto, 6 | 17) && !outcome.is_layer0;
+            let defer_for_uid = rules.has_uid_rules() && matches!(proto, 6 | 17);
             match outcome.action {
+                RuleAction::Mesh => {
+                    return self
+                        .dispatch
+                        .select_outbound_ipv6(src, dst)
+                        .map(PacketRouteTarget::VirtualNet);
+                }
                 RuleAction::Reject => {
                     return Some(if defer_for_uid {
                         PacketRouteTarget::ProxyStack
                     } else {
                         PacketRouteTarget::Drop
                     });
+                }
+                RuleAction::Direct | RuleAction::Bypass => {
+                    if is_reserved_virtual_or_fake_ip(IpAddr::V6(dst)) {
+                        return self
+                            .dispatch
+                            .select_outbound_ipv6(src, dst)
+                            .map(PacketRouteTarget::VirtualNet);
+                    }
+                    if !is_private_or_local_v6(dst) {
+                        return Some(PacketRouteTarget::ProxyStack);
+                    }
                 }
                 _ => return Some(PacketRouteTarget::ProxyStack),
             }
@@ -335,20 +343,11 @@ mod tests {
             r_with_uid.classify_packet(&ipv4_pkt(1, src, pub_dst, 0)),
             Some(PacketRouteTarget::Drop)
         ));
-        // Layer-0 reserved/virtual IP keeps priority (bypass ProxyStack)
+        // Unknown CGNAT IP without matching binding returns None
         assert!(
             r_with_uid
                 .classify_packet(&ipv4_pkt(6, src, Ipv4Addr::new(100, 64, 5, 1), 443))
                 .is_none()
-        );
-        // Layer-0 infra/egress rule check on RuleEngine stays is_layer0=true
-        assert!(
-            r_with_uid
-                .rules
-                .as_ref()
-                .unwrap()
-                .evaluate(None, Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))), 443)
-                .is_layer0
         );
 
         let r_without_uid = make_router(vec![

@@ -74,6 +74,7 @@ pub struct KernelHub {
     op_lock: Mutex<()>,
     conflict_notify: Arc<Notify>,
     gov_reload_notify: Arc<Notify>,
+    network_change_tx: tokio::sync::watch::Sender<u64>,
     control_server: Arc<ControlServer>,
     #[allow(dead_code)]
     instance_lock: Arc<InstanceLock>,
@@ -267,6 +268,7 @@ impl KernelHub {
         let kernel_log = log_manager.instance("kernel");
         let conflict_notify = Arc::new(Notify::new());
         let gov_reload_notify = Arc::new(Notify::new());
+        let (network_change_tx, _) = tokio::sync::watch::channel(0u64);
         let networks_vec = config.networks.clone();
 
         let hub = Arc::new(Self {
@@ -294,6 +296,7 @@ impl KernelHub {
             op_lock: Mutex::new(()),
             conflict_notify,
             gov_reload_notify,
+            network_change_tx,
             control_server,
             instance_lock,
         });
@@ -355,9 +358,20 @@ impl KernelHub {
         self.node_pool.reset_circuits();
         self.unified_dns.direct.flush_cache();
         self.refresh_dialer_virtual_guard().await;
+        {
+            let guard = self.networks.lock().await;
+            for manager in guard.iter() {
+                manager.app_state.punch_backoff.clear();
+                manager.app_state.packet_loss_stats.clear();
+                manager.app_state.route_table.clear();
+            }
+        }
+        self.network_change_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
         self.conflict_notify.notify_waiters();
-        self.kernel_log
-            .info("physical network changed: cleared circuit breakers & refreshed route guard");
+        self.kernel_log.info(
+            "physical network changed: cleared circuit breakers, P2P routes & punch backoff, triggered re-probe",
+        );
     }
 
     pub fn compiled_capabilities_json(&self) -> Value {
@@ -369,13 +383,27 @@ impl KernelHub {
     pub async fn vpn_geometry_json(&self) -> Value {
         let cfg = self.active_config.lock().await.clone();
         let mut nets = Vec::new();
+        let mut mesh_v4 = Vec::new();
+        let mut mesh_v6 = Vec::new();
         {
             let guard = self.networks.lock().await;
             for manager in guard.iter() {
                 if let Some(net) = manager.app_state.network.get() {
+                    mesh_v4.push(net.network());
+                    if let Some(v6_net) = net.ipv6_network() {
+                        mesh_v6.push(v6_net);
+                    }
                     let binding = self.shared_tun.find_binding_for_target(IpAddr::V4(net.ip));
                     let remote_subnets: Vec<String> = binding
-                        .map(|b| b.remote_subnets.iter().map(|r| r.net.to_string()).collect())
+                        .map(|b| {
+                            b.remote_subnets
+                                .iter()
+                                .map(|r| {
+                                    mesh_v4.push(r.net);
+                                    r.net.to_string()
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     nets.push(json!({
                         "name": manager.config.network_name,
@@ -390,6 +418,13 @@ impl KernelHub {
             }
         }
         let fake_cfg = self.unified_dns.fakeip.config();
+        let compiled = crate::rules::route_compiler::compile_vpn_routes(
+            &cfg.proxy.rules,
+            &mesh_v4,
+            &mesh_v6,
+            fake_cfg.enabled.then_some(fake_cfg.ipv4_cidr),
+            fake_cfg.enabled.then_some(fake_cfg.ipv6_cidr).flatten(),
+        );
         json!({
             "mtu": cfg.global.mtu.unwrap_or(DEFAULT_MTU),
             "dns_listen": cfg.global.dns_listen.map(|a| a.to_string()),
@@ -399,6 +434,10 @@ impl KernelHub {
             "fakeip_v4": fake_cfg.ipv4_cidr.to_string(),
             "fakeip_v6": fake_cfg.ipv6_cidr.map(|v| v.to_string()),
             "networks": nets,
+            "routes_v4": compiled.routes_v4,
+            "routes_v6": compiled.routes_v6,
+            "bypass_packages": compiled.bypass_packages,
+            "needs_proxy_capture": compiled.needs_proxy_capture,
         })
     }
 
@@ -541,8 +580,9 @@ impl KernelHub {
         let net_id = binding.network_id;
         let out_handle = tokio::spawn(async move {
             loop {
-                let mut buf =
-                    crate::protocol::transmission::TransmissionBytes::new_offset_zeroed(0);
+                let mut buf = crate::protocol::transmission::TransmissionBytes::new_offset_zeroed(
+                    crate::protocol::ip_packet_protocol::HEAD_LENGTH,
+                );
                 match ip_recv.recv(&mut buf).await {
                     Ok(len) => {
                         if buf.set_len(len).is_ok() {
@@ -639,6 +679,7 @@ impl KernelHub {
             dns_resolver: self.dns_resolver.clone(),
             conflict_notify: self.conflict_notify.clone(),
             gov_reload_notify: self.gov_reload_notify.clone(),
+            network_change_rx: self.network_change_tx.subscribe(),
         };
         let mut manager = NetworkManager::create_network_in_hub(
             Box::new(net_cfg),
@@ -1593,25 +1634,26 @@ fn apply_proxy_materials(
         }
     }
 
-    let mut l0_hosts: Vec<String> = all_nodes.iter().map(|n| n.server.clone()).collect();
-    for up in &config.proxy.dns_direct.upstreams {
-        if let Some(rest) = up
-            .strip_prefix("https://")
-            .or_else(|| up.strip_prefix("tls://"))
-        {
-            let h = rest
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("");
-            if !h.is_empty() {
-                l0_hosts.push(h.to_string());
-            }
+    let mut mesh_nets = Vec::new();
+    let mut mesh_suffixes = Vec::new();
+    for net in &config.networks {
+        if let Some(v4) = net.ip {
+            mesh_nets.push(ipnet::IpNet::V4(v4.network()));
+        }
+        if let Some(v6) = net.ula_prefix {
+            mesh_nets.push(ipnet::IpNet::V6(v6.trunc()));
+        }
+        for s in &net.private_dns_suffixes {
+            mesh_suffixes.push(s.clone());
         }
     }
-    rule_engine.update_layer0_bypass(l0_hosts, [], []);
+    if let Ok(nat_pool) = "100.124.0.0/14".parse::<ipnet::IpNet>() {
+        mesh_nets.push(nat_pool);
+    }
+    rule_engine.update_mesh_context(crate::rules::MeshMatchContext {
+        nets: mesh_nets,
+        dns_suffixes: mesh_suffixes,
+    });
 
     let l3_net_names: Vec<String> = config
         .networks
@@ -1752,7 +1794,6 @@ pub fn evaluate_rule_json(
         "action": outcome.action.as_str(),
         "stage": outcome.stage.as_str(),
         "matched_rule": outcome.matched_rule,
-        "layer0": outcome.is_layer0,
     })
 }
 

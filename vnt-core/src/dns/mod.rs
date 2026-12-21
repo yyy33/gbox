@@ -66,18 +66,20 @@ impl UnifiedDnsEngine {
         let outcome = self.rules.evaluate(Some(&qname), None, 53);
         match outcome.action {
             RuleAction::Reject => build_rcode_from_raw_query(raw, 3),
-            RuleAction::Direct | RuleAction::Bypass => match self.direct.resolve(raw).await {
-                Ok(mut resp) => {
-                    if resp.len() >= 2 {
-                        resp[0..2].copy_from_slice(&id.to_be_bytes());
+            RuleAction::Direct | RuleAction::Bypass | RuleAction::Mesh => {
+                match self.direct.resolve(raw).await {
+                    Ok(mut resp) => {
+                        if resp.len() >= 2 {
+                            resp[0..2].copy_from_slice(&id.to_be_bytes());
+                        }
+                        Some(resp)
                     }
-                    Some(resp)
+                    Err(err) => {
+                        log::debug!("Direct DNS resolve failed for {qname}: {err}");
+                        build_rcode_from_raw_query(raw, 2)
+                    }
                 }
-                Err(err) => {
-                    log::debug!("Direct DNS resolve failed for {qname}: {err}");
-                    build_rcode_from_raw_query(raw, 2)
-                }
-            },
+            }
             RuleAction::Target(ref target) => {
                 // L3 虚拟网 exit 节点模式需要真实目标 IP；普通代理优先 FakeIP 防 DNS 泄漏
                 let use_fakeip = self.fakeip.is_enabled()
